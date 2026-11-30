@@ -3399,7 +3399,7 @@ TEST(connect_v5_connack_scrubbed_from_tx_buf)
     MqttBroker_Free(&broker);
 }
 
-#ifndef WOLFMQTT_STATIC_MEMORY
+#if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_NONBLOCK)
 /* Same for a CONNACK whose write was deferred and finished on a later step. */
 TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf)
 {
@@ -3433,7 +3433,7 @@ TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
-#endif /* !WOLFMQTT_STATIC_MEMORY */
+#endif /* !WOLFMQTT_STATIC_MEMORY && WOLFMQTT_NONBLOCK */
 
 /* Build a v5 CONNECT with an empty ClientId and n_props minimal User
  * Properties. Returns the packet length, or 0 if it would not fit in out_sz. */
@@ -20199,7 +20199,7 @@ int main(int argc, char** argv)
 #ifdef WOLFMQTT_V5
     RUN_TEST(connect_v5_emptyid_assigned_id_emitted);
     RUN_TEST(connect_v5_connack_scrubbed_from_tx_buf);
-#ifndef WOLFMQTT_STATIC_MEMORY
+#if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_NONBLOCK)
     RUN_TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf);
 #endif
     RUN_TEST(connect_v5_emptyid_assigned_id_survives_prop_pool_pressure);
