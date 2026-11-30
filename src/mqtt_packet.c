@@ -2184,6 +2184,20 @@ int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len,
         connect_ack->flags = *rx_payload++;
         connect_ack->return_code = *rx_payload++;
 
+    #ifdef WOLFMQTT_V5
+        /* [MQTT-3.1.2-2] A v3.1.1-only server refuses a level 5 CONNECT with
+         * the two-byte v3.1.1 CONNACK carrying return code 0x01. Report that
+         * refusal as is (return_code 0x01, no properties) so the caller can
+         * retry at level 4; any other two-byte form stays malformed. */
+        if (connect_ack->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+                remain_len == 2 && connect_ack->flags == 0 &&
+                connect_ack->return_code ==
+                    MQTT_CONNECT_ACK_CODE_REFUSED_PROTO) {
+            connect_ack->props = NULL;
+            return header_len + remain_len;
+        }
+    #endif
+
         /* A code outside the table for this protocol version is a protocol
          * violation, not an ordinary refusal. */
     #ifdef WOLFMQTT_V5

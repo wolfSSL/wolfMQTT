@@ -1107,6 +1107,42 @@ TEST(connect_refused_connack_returns_connect_refused)
     ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_NOT_AUTH, connect.ack.return_code);
 }
 
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.1.2-2] A v3.1.1-only server refuses a level 5 CONNECT with the
+ * two-byte v3.1.1 CONNACK 0x20 0x02 0x00 0x01. A v5 client must report it as
+ * a refused connection the caller can retry at level 4, not as a malformed
+ * packet. */
+TEST(connect_v5_v311_protocol_level_refusal_returns_connect_refused)
+{
+    int rc;
+    int i;
+    MqttConnect connect;
+    static const byte connack[] = { 0x20, 0x02, 0x00, 0x01 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, connack, sizeof(connack));
+    g_canned_len = (int)sizeof(connack);
+    g_canned_pos = 0;
+
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.keep_alive_sec = 60;
+    connect.clean_session = 1;
+    connect.client_id = "test_client";
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Connect(&test_client, &connect);
+    }
+
+    ASSERT_EQ(MQTT_CODE_ERROR_CONNECT_REFUSED, rc);
+    ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_PROTO, connect.ack.return_code);
+}
+#endif /* WOLFMQTT_V5 */
+
 /* Counts deliveries through test_accept_message_cb (defined further down);
  * declared here, outside every feature guard, for all builds. */
 static int g_msg_cb_calls;
@@ -12099,6 +12135,9 @@ void run_mqtt_client_tests(void)
     RUN_TEST(connect_clean_session_present_mismatch_refused);
     RUN_TEST(connect_resume_session_present_accepted);
     RUN_TEST(connect_refused_connack_returns_connect_refused);
+#ifdef WOLFMQTT_V5
+    RUN_TEST(connect_v5_v311_protocol_level_refusal_returns_connect_refused);
+#endif
 #if defined(WOLFMQTT_V5)
     RUN_TEST(connect_accepted_connack_latches_v5_props);
     RUN_TEST(connect_v5_scrubs_connack_auth_data_from_rx_buf);

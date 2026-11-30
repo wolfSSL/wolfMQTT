@@ -2676,6 +2676,38 @@ TEST(decode_connack_v5_unassigned_reason_code_rejected)
     ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, rc);
     ASSERT_NULL(ack.props);
 }
+
+/* [MQTT-3.1.2-2] A v3.1.1-only server answers a level 5 CONNECT with the
+ * two-byte v3.1.1 CONNACK refusing the protocol level. A v5 client must read
+ * it as that refusal. Wire (MQTT 3.1.1 section 3.2): 0x20 CONNACK, Remaining
+ * Length 2, Connect Acknowledge Flags 0x00, return code 0x01. Every other
+ * two-byte CONNACK still lacks the v5 Property Length and stays rejected. */
+TEST(decode_connack_v5_accepts_v311_protocol_level_refusal)
+{
+    byte refusal[] = { 0x20, 0x02, 0x00, 0x01 };
+    byte accepted[] = { 0x20, 0x02, 0x00, 0x00 };
+    byte not_auth[] = { 0x20, 0x02, 0x00, 0x05 };
+    MqttConnectAck ack;
+    int rc;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(refusal, (int)sizeof(refusal), &ack);
+    ASSERT_EQ((int)sizeof(refusal), rc);
+    ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_PROTO, ack.return_code);
+    ASSERT_EQ(0, ack.flags);
+    ASSERT_NULL(ack.props);
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(accepted, (int)sizeof(accepted), &ack);
+    ASSERT_TRUE(rc < 0);
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(not_auth, (int)sizeof(not_auth), &ack);
+    ASSERT_TRUE(rc < 0);
+}
 #endif
 
 #ifdef WOLFMQTT_BROKER
@@ -8175,6 +8207,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_connack_v311_reserved_return_code_rejected);
 #ifdef WOLFMQTT_V5
     RUN_TEST(decode_connack_v5_unassigned_reason_code_rejected);
+    RUN_TEST(decode_connack_v5_accepts_v311_protocol_level_refusal);
 #endif
 #ifdef WOLFMQTT_BROKER
     RUN_TEST(encode_connack_refused_with_session_present_rejected);
