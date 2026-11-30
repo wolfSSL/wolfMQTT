@@ -7561,6 +7561,9 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
 /* Topic matching                                                              */
 /* -------------------------------------------------------------------------- */
 #ifdef WOLFMQTT_BROKER_WILDCARDS
+/* Match a Topic Name against a validated Topic Filter one level at a time
+ * (MQTT 3.1.1 section 4.7.1). '#' matches its parent level and any number of
+ * child levels; '+' matches exactly one level, which may be empty. */
 WOLFMQTT_LOCAL int BrokerTopicMatch(const char* filter, const char* topic)
 {
     const char* f = filter;
@@ -7575,43 +7578,41 @@ WOLFMQTT_LOCAL int BrokerTopicMatch(const char* filter, const char* topic)
         return 0;
     }
 
-    while (*f && *t) {
-        if (*f == '#') {
+    for (;;) {
+        /* f and t are at the start of a level */
+        if (f[0] == '#') {
             return (f[1] == '\0');
         }
-        if (*f == '+') {
-            while (*t && *t != '/') {
+        if (f[0] == '+' && (f[1] == '/' || f[1] == '\0')) {
+            f++;
+            while (*t != '\0' && *t != '/') {
                 t++;
             }
-            f++;
         }
         else {
-            if (*f != *t) {
-                return 0;
+            while (*f != '\0' && *f != '/' && *t != '\0' && *t != '/') {
+                if (*f != *t) {
+                    return 0;
+                }
+                f++;
+                t++;
             }
-            f++;
-            t++;
-        }
-        if (*t == '/' && *f == '/') {
-            t++;
-            f++;
-        }
-        else if (*t == '/' || *f == '/') {
-            /* [MQTT-4.7.1.2] 'topic/#' must also match 'topic' itself */
-            if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') {
-                return 1;
+            if ((*f != '\0' && *f != '/') || (*t != '\0' && *t != '/')) {
+                return 0; /* levels differ in length */
             }
-            return 0;
         }
-    }
 
-    if (*f == '#') {
-        return (f[1] == '\0');
+        /* f and t are at the end of a level */
+        if (*f == '\0') {
+            return (*t == '\0');
+        }
+        if (*t == '\0') {
+            /* [MQTT-4.7.1.2] 'topic/#' also matches 'topic' itself */
+            return (f[0] == '/' && f[1] == '#' && f[2] == '\0');
+        }
+        f++;
+        t++;
     }
-    if (*f == '+' && f[1] == '\0' && *t == '\0') {
-        return 1;
-    }
-    return (*f == '\0' && *t == '\0');
 }
 #else
 /* Exact match only when wildcards are disabled */

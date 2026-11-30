@@ -2408,6 +2408,143 @@ TEST(broker_v311_client_dollar_topic_publish_closes)
 #endif
 
 #ifdef WOLFMQTT_BROKER_WILDCARDS
+/* Independent reference matcher for the cases below: split both strings on
+ * '/' and compare level by level (MQTT 3.1.1 sections 4.7.1.2 and 4.7.1.3).
+ * '#' matches its parent level and any number of child levels; '+' matches
+ * exactly one level, which may be empty. Topics here never start with '$'. */
+#define REF_MAX_LEVELS 8
+static int ref_split(const char* s, const char** lv, int* ln)
+{
+    int n = 0;
+    const char* start = s;
+
+    for (;;) {
+        if (*s == '/' || *s == '\0') {
+            if (n >= REF_MAX_LEVELS) {
+                return -1;
+            }
+            lv[n] = start;
+            ln[n] = (int)(s - start);
+            n++;
+            if (*s == '\0') {
+                break;
+            }
+            start = s + 1;
+        }
+        s++;
+    }
+    return n;
+}
+
+static int ref_topic_match(const char* filter, const char* topic)
+{
+    const char* fl[REF_MAX_LEVELS];
+    const char* tl[REF_MAX_LEVELS];
+    int fn[REF_MAX_LEVELS];
+    int tn[REF_MAX_LEVELS];
+    int fc = ref_split(filter, fl, fn);
+    int tc = ref_split(topic, tl, tn);
+    int i;
+
+    if (fc < 0 || tc < 0) {
+        return -1;
+    }
+    for (i = 0; i < fc; i++) {
+        if (fn[i] == 1 && fl[i][0] == '#') {
+            return 1;
+        }
+        if (i >= tc) {
+            return 0;
+        }
+        if (fn[i] == 1 && fl[i][0] == '+') {
+            continue;
+        }
+        if (fn[i] != tn[i] || XMEMCMP(fl[i], tl[i], (size_t)fn[i]) != 0) {
+            return 0;
+        }
+    }
+    return (fc == tc);
+}
+
+/* Adding a trailing "/#" never removes a match, and '+' may match an empty
+ * last level. Fixed vectors from MQTT 3.1.1 sections 4.7.1.2 and 4.7.1.3,
+ * then every filter of up to three levels from {"a", "", "+"} (with and
+ * without "/#") against every non-empty topic of up to three levels from
+ * {"a", "b", ""}, compared with the reference matcher above. */
+TEST(broker_topic_match_plus_then_hash_matches_empty_level)
+{
+    static const char* flv[] = { "a", "", "+" };
+    static const char* tlv[] = { "a", "b", "" };
+    char filter[32];
+    char topic[32];
+    int nf, nt, fi, ti, hash, k, idx;
+    int ref;
+
+    ASSERT_EQ(1, BrokerTopicMatch("a/+", "a/"));
+    ASSERT_EQ(1, BrokerTopicMatch("a/+/#", "a/"));
+    ASSERT_EQ(1, BrokerTopicMatch("a/+/+/#", "a//"));
+    ASSERT_EQ(1, BrokerTopicMatch("+/+/#", "a/"));
+    ASSERT_EQ(0, BrokerTopicMatch("a/+/#", "a"));
+    ASSERT_EQ(0, BrokerTopicMatch("a/+", "a"));
+    ASSERT_EQ(1, BrokerTopicMatch("sport/tennis/player1/#",
+        "sport/tennis/player1"));
+
+    for (nf = 1; nf <= 3; nf++) {
+        for (fi = 0; fi < 27; fi++) {
+            if (nf < 3 && fi >= (nf == 1 ? 3 : 9)) {
+                continue;
+            }
+            for (hash = 0; hash <= 1; hash++) {
+                filter[0] = '\0';
+                idx = fi;
+                for (k = 0; k < nf; k++) {
+                    if (k > 0) {
+                        XSTRNCAT(filter, "/", sizeof(filter) -
+                            XSTRLEN(filter) - 1);
+                    }
+                    XSTRNCAT(filter, flv[idx % 3], sizeof(filter) -
+                        XSTRLEN(filter) - 1);
+                    idx /= 3;
+                }
+                if (hash) {
+                    XSTRNCAT(filter, "/#", sizeof(filter) -
+                        XSTRLEN(filter) - 1);
+                }
+                for (nt = 1; nt <= 3; nt++) {
+                    for (ti = 0; ti < 27; ti++) {
+                        if (nt < 3 && ti >= (nt == 1 ? 3 : 9)) {
+                            continue;
+                        }
+                        topic[0] = '\0';
+                        idx = ti;
+                        for (k = 0; k < nt; k++) {
+                            if (k > 0) {
+                                XSTRNCAT(topic, "/", sizeof(topic) -
+                                    XSTRLEN(topic) - 1);
+                            }
+                            XSTRNCAT(topic, tlv[idx % 3], sizeof(topic) -
+                                XSTRLEN(topic) - 1);
+                            idx /= 3;
+                        }
+                        /* [MQTT-4.7.3-1] Topic Names and Topic Filters
+                         * are at least one character long. */
+                        if (topic[0] == '\0' || filter[0] == '\0') {
+                            continue;
+                        }
+                        ref = ref_topic_match(filter, topic);
+                        ASSERT_TRUE(ref >= 0);
+                        if (BrokerTopicMatch(filter, topic) != ref) {
+                            PRINTF("filter \"%s\" topic \"%s\": expected %d",
+                                filter, topic, ref);
+                        }
+                        ASSERT_EQ(ref, BrokerTopicMatch(filter, topic));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* [MQTT-4.7.2-1] A Topic Filter starting with a wildcard must not match a
  * Topic Name starting with '$'; a filter that names the '$' level still does.
  * Clients cannot produce such a message (the broker refuses $ Topic Names on
@@ -19790,6 +19927,7 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_BROKER_WILDCARDS
     RUN_TEST(broker_dollar_topic_not_matched_by_leading_wildcard);
+    RUN_TEST(broker_topic_match_plus_then_hash_matches_empty_level);
 #endif
 #if defined(WOLFMQTT_BROKER_WILL) && !defined(BROKER_ALLOW_CLIENT_DOLLAR_TOPICS)
     RUN_TEST(broker_v311_dollar_will_topic_refused);
