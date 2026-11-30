@@ -5149,6 +5149,66 @@ TEST(qos2_dedup_survives_live_takeover)
 }
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 
+/* [MQTT-3.2.2-2] / MQTT 3.1.1 section 4.1: Session state belongs to one
+ * ClientId. S subscribes to "x" with CleanSession=0 and disconnects, leaving
+ * its subscription orphaned. A different persistent client P must get Session
+ * Present 0 and must not pick up S's subscription: its own QoS 1 PUBLISH to
+ * "x" is acknowledged but not delivered back to it. */
+TEST(reconnect_different_client_does_not_inherit_orphaned_subs)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    /* PUBLISH QoS 1, "x", packet id 1, payload "hi" */
+    static const byte publish_x[] = {
+        0x32, 0x07, 0x00, 0x01, 'x', 0x00, 0x01, 'h', 'i'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    mock_client_input_append(1, publish_x, sizeof(publish_x));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    /* CONNACK: 0x20 0x02, Session Present byte 0x00, return code 0x00 */
+    ASSERT_TRUE(g_clients[1].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[1].out_buf[0]);
+    ASSERT_EQ(0x00, g_clients[1].out_buf[2]);
+    ASSERT_EQ(0x00, g_clients[1].out_buf[3]);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+    ASSERT_EQ(0, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
 /* [MQTT-3.10.4-1] UNSUBSCRIBE removes the sender's own subscriptions only. A
  * client that never subscribed to "x" unsubscribes from it; A and B, which
  * did, must each still receive the next PUBLISH to "x". */
@@ -19782,6 +19842,7 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
     RUN_TEST(publish_larger_than_rx_buf_closes_without_ack);
     RUN_TEST(unsubscribe_does_not_remove_other_clients_subscription);
+    RUN_TEST(reconnect_different_client_does_not_inherit_orphaned_subs);
 #if WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(qos2_dedup_survives_live_takeover);
 #endif
