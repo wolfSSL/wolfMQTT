@@ -466,11 +466,8 @@ int MqttSocket_Peek(MqttClient *client, byte* buf, int buf_len, int timeout_ms)
         return MQTT_CODE_ERROR_BAD_ARG;
     }
 
-    /* check for buffer position overflow */
-    if (client->read.pos >= buf_len) {
-        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-    }
-
+    /* A peek always fills buf from offset 0 and starts a new packet, so
+     * read.pos does not bound it; it is reset below. */
     rc = client->net->peek(client->net->context, buf, buf_len, timeout_ms);
     if (rc > 0) {
     #ifdef WOLFMQTT_DEBUG_SOCKET
