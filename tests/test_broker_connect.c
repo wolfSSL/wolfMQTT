@@ -5078,6 +5078,74 @@ TEST(qos2_publish_with_offline_durable_subscriber)
     MqttBroker_Free(&broker);
 }
 
+/* MQTT 3.1.1 section 2.2.3: a PUBLISH whose Remaining Length exceeds the
+ * broker receive buffer arrives truncated. It must be refused (the connection
+ * closed, no PUBACK) and never stored as retained, since the retained copy
+ * would read past the bytes actually received. Wire: QoS 1 RETAIN PUBLISH,
+ * Remaining Length BROKER_RX_BUF_SZ + 16, Topic "r", Packet Identifier 1. */
+TEST(publish_larger_than_rx_buf_closes_without_ack)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int vbi_len;
+    size_t n;
+    static byte publish_big[BROKER_RX_BUF_SZ + 32];
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+#ifdef WOLFMQTT_BROKER_RETAINED
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+#endif
+
+    n = 0;
+    publish_big[n++] = 0x33;
+    vbi_len = MqttEncode_Vbi(&publish_big[n], (word32)(BROKER_RX_BUF_SZ + 16));
+    ASSERT_TRUE(vbi_len > 0);
+    n += (size_t)vbi_len;
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01; publish_big[n++] = 'r';
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01;
+    XMEMSET(&publish_big[n], 'b', (size_t)(BROKER_RX_BUF_SZ + 16 - 5));
+    n += (size_t)(BROKER_RX_BUF_SZ + 16 - 5);
+    ASSERT_TRUE(n <= sizeof(publish_big));
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(0, publish_big, n);
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+
+#ifdef WOLFMQTT_BROKER_RETAINED
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_EQ(0, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH));
+#endif
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
 #ifdef WOLFMQTT_STATIC_MEMORY
 /* A queued PUBLISH drained to a reconnecting persistent subscriber must not
  * stay in its tx_buf when the write fails, as on the other static send paths.
@@ -19574,6 +19642,7 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_inbound_cap_v5_disconnect_receive_max_exceeded);
 #endif
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
+    RUN_TEST(publish_larger_than_rx_buf_closes_without_ack);
     RUN_TEST(qos2_publish_with_offline_durable_subscriber);
 #ifdef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(static_orphan_drain_write_failure_scrubs_tx_buf);
