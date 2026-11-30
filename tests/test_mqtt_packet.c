@@ -4868,6 +4868,7 @@ TEST(decode_connect_v5_props_freed_on_client_id_error)
  * MqttDecode_Subscribe (broker-side)
  * ============================================================================ */
 
+#ifdef WOLFMQTT_BROKER
 /* Build a v3.1.1 SUBSCRIBE (MQTT 3.1.1 section 3.8) or UNSUBSCRIBE (section
  * 3.10) with n one-letter Topic Filters and Packet Identifier 1. SUBSCRIBE
  * filters carry a Requested QoS byte of 0. Returns the frame length. */
@@ -4958,6 +4959,7 @@ TEST(decode_unsubscribe_topic_count_bound)
     ASSERT_TRUE(unsub.topic_count <= MAX_MQTT_TOPICS);
     ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
 }
+#endif /* WOLFMQTT_BROKER */
 
 #ifdef WOLFMQTT_BROKER
 /* Hand-built v3.1.1 SUBSCRIBE wire buffer serves as an independent oracle.
