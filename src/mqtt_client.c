@@ -472,6 +472,15 @@ WOLFMQTT_LOCAL void MqttReadStop(MqttClient* client, MqttMsgStat* stat)
     }
 }
 
+/* The receive stream can no longer be trusted to start on a packet
+ * boundary: report the connection as down and refuse further reads and
+ * sends until a new transport is opened. */
+static void MqttClient_StreamLost(MqttClient* client)
+{
+    (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED,
+        MQTT_CLIENT_FLAG_STREAM_LOST);
+}
+
 #ifdef WOLFMQTT_V5
 /* Serialize the v5 Receive Maximum counter: the reserve runs on the send
  * path (lockSend) and the release on the read path (lockRecv), so the shared
@@ -2774,6 +2783,13 @@ wait_again:
             }
         #endif
 
+            /* Unread bytes of a lost stream may sit mid-packet; never parse
+             * them as a new fixed header (MQTT 3.1.1 section 2.2.3). */
+            if ((MqttClient_Flags(client, 0, 0) &
+                    MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+            }
+
             if ((rc = MqttReadStart(client, mms_stat)) != 0) {
                 return rc;
             }
@@ -2821,8 +2837,7 @@ wait_again:
                     (client->packet.stat > MQTT_PK_BEGIN ||
                      client->read.pos > 0)) {
                     rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
-                    (void)MqttClient_Flags(client,
-                        MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+                    MqttClient_StreamLost(client);
                 }
             #endif
                 break;
@@ -3357,7 +3372,7 @@ read_cleanup:
          * on recvFatal so a local ack-encode failure (e.g. an out-of-table
          * Reason Code) does not disconnect an otherwise healthy peer. */
         if (recvFatal && (frameLost || MqttClient_IsFatalProtoError(rc))) {
-            (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+            MqttClient_StreamLost(client);
         }
         return rc;
     }
@@ -4067,6 +4082,9 @@ static int MqttClient_CheckConnectSent(MqttClient *client)
         return rc;
     }
 
+    if ((flags & MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+    }
     if ((flags & MQTT_CLIENT_FLAG_CONNECT_SENT) == 0) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_STAT);
     }
@@ -4090,6 +4108,9 @@ static int MqttClient_CheckSendAllowed(MqttClient *client)
     rc = MqttClient_ReadFlags(client, &flags);
     if (rc != MQTT_CODE_SUCCESS) {
         return rc;
+    }
+    if ((flags & MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
     }
     if ((flags & MQTT_CLIENT_FLAG_CONNECT_SENT) == 0 ||
             (flags & MQTT_CLIENT_FLAG_DISCONNECT_SENT) != 0 ||
@@ -4777,7 +4798,7 @@ static void MqttClient_Publish_AbandonPayload(MqttClient* client,
     byte msg_done)
 {
     if (!msg_done) {
-        (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+        MqttClient_StreamLost(client);
     }
 }
 
@@ -5716,8 +5737,7 @@ int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
          * requested topic; too few would be read as granted QoS 0 (fail-open). */
         if (subscribe->ack.return_code_count != subscribe->topic_count) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
-            (void)MqttClient_Flags(client,
-                MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+            MqttClient_StreamLost(client);
         }
         else {
             for (i = 0; i < subscribe->topic_count && i < MAX_MQTT_TOPICS; i++) {
@@ -5879,8 +5899,7 @@ int MqttClient_Unsubscribe(MqttClient *client, MqttUnsubscribe *unsubscribe)
                 (unsubscribe->ack.reason_code_count > 0 &&
                  unsubscribe->ack.reason_codes == NULL)) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
-            (void)MqttClient_Flags(client,
-                MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+            MqttClient_StreamLost(client);
         }
         else {
             for (i = 0; i < unsubscribe->ack.reason_code_count; i++) {

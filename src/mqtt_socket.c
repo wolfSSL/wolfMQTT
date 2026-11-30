@@ -519,7 +519,8 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_CONNECT_SENT |
              MQTT_CLIENT_FLAG_DISCONNECT_SENT |
-             MQTT_CLIENT_FLAG_AUTH_PENDING),
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST),
             MQTT_CLIENT_FLAG_IS_CONNECTED);
     }
 
@@ -744,7 +745,8 @@ int MqttSocket_Disconnect(MqttClient *client)
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT |
              MQTT_CLIENT_FLAG_DISCONNECT_SENT |
-             MQTT_CLIENT_FLAG_AUTH_PENDING), 0);
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST), 0);
 
     #ifdef ENABLE_MQTT_CURL
         if (client->curl_initialized) {

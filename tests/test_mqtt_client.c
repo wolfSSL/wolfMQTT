@@ -10481,6 +10481,66 @@ static int test_accept_message_cb(MqttClient* client, MqttMessage* msg,
     return MQTT_CODE_SUCCESS;
 }
 
+/* MQTT 3.1.1 section 2.2.3: once a PUBLISH is abandoned mid-payload, the
+ * bytes left on the transport are not a packet boundary. Here they hold a
+ * forged complete PUBLISH (stream bytes 16-21: 0x30 0x04 0x00 0x01 'z' '!')
+ * inside the real 30-byte payload. After the callback error the client must
+ * refuse to read or send on this stream until it reconnects, so the forged
+ * packet is never parsed or delivered. */
+TEST(wait_message_after_lost_stream_refuses_io)
+{
+    static byte small_rx_buf[16];
+    int rc;
+    int i;
+    int frames;
+    static const byte stream[] = {
+        0x30, 0x21, 0x00, 0x01, 'a',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
+        0x30, 0x04, 0x00, 0x01, 'z', '!',
+        '7', '8', '9',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'
+    };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_Init(&test_client, &test_net,
+        test_failing_message_cb, test_tx_buf, TEST_TX_BUF_SIZE, small_rx_buf,
+        (int)sizeof(small_rx_buf), TEST_CMD_TIMEOUT_MS));
+    test_client_inited = 1;
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT);
+    g_msg_cb_fail_calls = 0;
+    g_msg_cb_fail_on = 1;
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, stream, sizeof(stream));
+    g_canned_len = (int)sizeof(stream);
+    g_canned_pos = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+    ASSERT_EQ(MQTT_CODE_ERROR_CALLBACK, rc);
+    ASSERT_EQ(16, g_canned_pos);
+
+    test_client.msg_cb = test_accept_message_cb;
+    g_msg_cb_calls = 0;
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+    ASSERT_TRUE(rc < 0);
+    ASSERT_EQ(16, g_canned_pos);
+    ASSERT_EQ(0, g_msg_cb_calls);
+
+    frames = g_frames_written;
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_EQ(frames, g_frames_written);
+}
+
 /* MqttClient_WaitMessage waits on the client's shared msg object. Once a
  * packet that needs no reply (here an unsolicited PUBACK, MQTT 3.1.1 section
  * 3.4) has been handled, the next call must read the next packet, not handle
@@ -12449,6 +12509,7 @@ void run_mqtt_client_tests(void)
 #endif
     RUN_TEST(wait_message_cb_error_first_chunk_clears_connected);
     RUN_TEST(wait_message_cb_error_later_chunk_clears_connected);
+    RUN_TEST(wait_message_after_lost_stream_refuses_io);
 #if (WOLFMQTT_MAX_QOS >= 2) && (MQTT_MAX_RECV_QOS2 < 65535)
     RUN_TEST(wait_message_qos2_full_dedup_table_v311_errors_no_ack);
 #ifdef WOLFMQTT_V5

@@ -219,7 +219,13 @@ enum MqttClientFlags {
      * Clean Start = 1 ([MQTT-3.2.2-4]). Off by default: Session State lives
      * only in memory, so a restarted client always lacks it. Needs a build
      * that tracks the Session ClientId (session replay or QoS 2). */
-    MQTT_CLIENT_FLAG_STRICT_SESSION = 0x01 << 13
+    MQTT_CLIENT_FLAG_STRICT_SESSION = 0x01 << 13,
+    /* The receive stream lost its packet framing (or a fatal protocol error
+     * ended the connection), so unread bytes may sit mid-packet. Reads and
+     * sends are refused with MQTT_CODE_ERROR_NETWORK until a new transport
+     * is opened. Managed by the library - cleared by MqttSocket_Connect and
+     * MqttSocket_Disconnect. */
+    MQTT_CLIENT_FLAG_STREAM_LOST = 0x01 << 14
 };
 /*! \brief      Sets flags in the MqttClient structure. To be used from
                 the application before calling MqttClient_NetConnect.
