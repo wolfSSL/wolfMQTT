@@ -6799,7 +6799,9 @@ int MqttClient_NetDisconnect(MqttClient *client)
     }
 
 #ifdef WOLFMQTT_MULTITHREAD
-    /* Get client lock on to ensure no other threads are active */
+    /* Hold lockClient only to protect the pending-response list and client
+     * state. This does not wait for threads inside a read or write; see
+     * MqttClient_NetDisconnect_Wait. */
     rc = wm_SemLock(&client->lockClient);
     if (rc == 0) {
     #ifdef WOLFMQTT_DEBUG_CLIENT
@@ -7052,7 +7054,7 @@ word32 MqttClient_Flags(MqttClient *client,  word32 mask, word32 flags)
     word32 ret = 0;
     if (client != NULL) {
 #ifdef WOLFMQTT_MULTITHREAD
-        /* Get client lock on to ensure no other threads are active */
+        /* lockClient guards client->flags */
         if (wm_SemLock(&client->lockClient) == 0)
 #endif
         {
