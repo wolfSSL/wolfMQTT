@@ -13666,9 +13666,9 @@ TEST(connack_session_present_v5_set_on_resumed_session)
 /* The broker has no Shared Subscription routing, so it must not let a v5
  * client believe otherwise. MQTT 5.0 section 3.2.2.3.15: an absent Shared
  * Subscription Available property means "supported", so CONNACK must carry
- * it with value 0. A '$share/' filter (section 4.8.2) is then refused with
- * SUBACK Reason Code 0x9E (section 3.9.3) instead of being stored and matched
- * literally. */
+ * it with value 0. A '$share/' filter (section 4.8.2) is then a Protocol
+ * Error answered with DISCONNECT 0x9E and a close (sections 3.2.2.3.13 and
+ * 4.13.1), instead of being stored and matched literally. */
 TEST(broker_shared_subscription_not_supported_v5)
 {
     MqttBroker broker;
@@ -13727,8 +13727,13 @@ TEST(broker_shared_subscription_not_supported_v5)
     }
     ASSERT_EQ(0, shared_avail);
 
-    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+    /* DISCONNECT, Remaining Length 1, Reason Code 0x9E */
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
         g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_TRUE(g_clients[0].out_len >= 3);
+    ASSERT_EQ(0xE0, g_clients[0].out_buf[g_clients[0].out_len - 3]);
+    ASSERT_EQ(0x01, g_clients[0].out_buf[g_clients[0].out_len - 2]);
     last_byte = g_clients[0].out_buf[g_clients[0].out_len - 1];
     ASSERT_EQ(MQTT_REASON_SS_NOT_SUPPORTED, last_byte);
 
@@ -14061,10 +14066,10 @@ TEST(broker_no_wildcards_suback_grants_plain_filter)
 }
 
 #ifdef WOLFMQTT_V5
-/* v5 section 3.9.3: Wildcard Subscriptions not supported uses Reason Code
- * 0xA2 rather than the generic 0x80 Failure that v3.1.1 returns. The
- * broker must surface that distinction so v5 clients receive an
- * actionable diagnostic. */
+/* MQTT 5.0 section 3.2.2.3.11: a v5 SUBSCRIBE with a wildcard filter when the
+ * Server advertised Wildcard Subscription Available = 0 is a Protocol Error
+ * answered with DISCONNECT 0xA2 and a close (section 4.13.1), not the generic
+ * SUBACK 0x80 Failure that v3.1.1 returns. */
 TEST(broker_no_wildcards_suback_v5_reason_code)
 {
     MqttBroker broker;
@@ -14104,8 +14109,13 @@ TEST(broker_no_wildcards_suback_v5_reason_code)
         MqttBroker_Step(&broker);
     }
 
-    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+    /* DISCONNECT, Remaining Length 1, Reason Code 0xA2 */
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
         g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_TRUE(g_clients[0].out_len >= 3);
+    ASSERT_EQ(0xE0, g_clients[0].out_buf[g_clients[0].out_len - 3]);
+    ASSERT_EQ(0x01, g_clients[0].out_buf[g_clients[0].out_len - 2]);
     last_byte = g_clients[0].out_buf[g_clients[0].out_len - 1];
     ASSERT_EQ(MQTT_REASON_WILDCARD_SUB_NOT_SUP, last_byte);
 

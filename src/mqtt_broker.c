@@ -9053,6 +9053,42 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
         (void)BrokerSend_Disconnect(bc, MQTT_REASON_SUB_ID_NOT_SUP);
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
     }
+
+    /* Shared Subscriptions (and, without wildcard support, wildcards) are
+     * advertised as unavailable in CONNACK, so a filter using one is a
+     * Protocol Error: DISCONNECT 0x9E / 0xA2 and close (MQTT 5.0 sections
+     * 3.2.2.3.11, 3.2.2.3.13, [MQTT-4.13.1-1]). Checked before any filter
+     * is registered. */
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        byte unsup = 0;
+
+        for (i = 0; i < sub.topic_count && i < MAX_MQTT_TOPICS &&
+                unsup == 0; i++) {
+            const char* f = sub.topics[i].topic_filter;
+            word16 flen = 0;
+
+            if (f == NULL || MqttDecode_Num((byte*)f - MQTT_DATA_LEN_SIZE,
+                    &flen, MQTT_DATA_LEN_SIZE) != MQTT_DATA_LEN_SIZE) {
+                continue;
+            }
+            if (flen >= 7 && XMEMCMP(f, "$share/", 7) == 0) {
+                unsup = MQTT_REASON_SS_NOT_SUPPORTED;
+            }
+        #ifndef WOLFMQTT_BROKER_WILDCARDS
+            else if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
+                unsup = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
+            }
+        #endif
+        }
+        if (unsup != 0) {
+            WBLOG_ERR(broker, "broker: SUBSCRIBE uses unavailable feature "
+                "reason=0x%02X sock=%d", unsup, (int)bc->sock);
+            (void)MqttProps_Free(sub.props);
+            sub.props = NULL;
+            (void)BrokerSend_Disconnect(bc, unsup);
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
+        }
+    }
 #endif
 
     /* Register subscriptions and build return codes */
@@ -9076,33 +9112,13 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
         #ifndef WOLFMQTT_BROKER_WILDCARDS
             /* [MQTT-3.8.3-2] (v3.1.1 section 3.8.3): when the server does not
              * support wildcard subscriptions it MUST reject any
-             * Subscription request whose filter contains a wildcard.
-             * v5 section 3.2.2.3.20 advertises this via the Wildcard
-             * Subscription Available property and section 3.9.3 reserves
-             * reason code 0xA2 (Wildcard Subscriptions not supported)
-             * specifically for this case - use it on v5 connections so
-             * the client gets the actionable diagnostic the spec
-             * defines. The decoder already validated Topic Filter
-             * syntax via MqttPacket_TopicFilterValid, so any '#' or
-             * '+' byte here is necessarily a real wildcard. */
+             * Subscription request whose filter contains a wildcard. v5
+             * connections were already closed with DISCONNECT 0xA2 above.
+             * The decoder already validated Topic Filter syntax via
+             * MqttPacket_TopicFilterValid, so any '#' or '+' byte here is
+             * necessarily a real wildcard. */
             if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
                 sub_rc = MQTT_CODE_ERROR_BAD_ARG;
-            #ifdef WOLFMQTT_V5
-                if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
-                    fail_code = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
-                }
-            #endif
-            }
-            if (sub_rc == MQTT_CODE_SUCCESS)
-        #endif
-        #ifdef WOLFMQTT_V5
-            /* Shared Subscriptions are advertised as unavailable, so refuse
-             * a '$share/' filter rather than match it literally (MQTT 5.0
-             * sections 3.9.3 and 4.8.2). */
-            if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
-                    flen >= 7 && XMEMCMP(f, "$share/", 7) == 0) {
-                sub_rc = MQTT_CODE_ERROR_BAD_ARG;
-                fail_code = MQTT_REASON_SS_NOT_SUPPORTED;
             }
             if (sub_rc == MQTT_CODE_SUCCESS)
         #endif
