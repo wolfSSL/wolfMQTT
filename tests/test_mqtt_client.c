@@ -2953,6 +2953,19 @@ TEST(wait_message_fatal_property_clears_is_connected)
     }
 }
 
+/* A received v5 PUBLISH whose property Identifier (44) is past the property
+ * table is a fatal PROPERTY error and must clear IS_CONNECTED. Wire: PUBLISH
+ * QoS 0, Remaining Length 6, Topic "t", Property Length 2, Identifier 0x2C,
+ * one value byte. */
+TEST(wait_message_fatal_property_out_of_table_clears_is_connected)
+{
+    static const byte frame[] = {
+        0x30, 0x06, 0x00, 0x01, 't', 0x02, 0x2C, 0x00
+    };
+    drive_fatal_proto_teardown(frame, (int)sizeof(frame),
+        MQTT_CODE_ERROR_PROPERTY);
+}
+
 #ifdef WOLFMQTT_NONBLOCK
 TEST(wait_message_fatal_property_pending_ack_scrubs_rx_buf)
 {
@@ -12465,6 +12478,7 @@ void run_mqtt_client_tests(void)
     RUN_TEST(wait_message_stale_payload_state_restarts_read);
 #ifdef WOLFMQTT_V5
     RUN_TEST(wait_message_fatal_property_clears_is_connected);
+    RUN_TEST(wait_message_fatal_property_out_of_table_clears_is_connected);
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_fatal_property_pending_ack_scrubs_rx_buf);
 #endif

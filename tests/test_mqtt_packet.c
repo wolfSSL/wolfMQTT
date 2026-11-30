@@ -7817,6 +7817,40 @@ TEST(decode_props_connack_max_packet_size_zero_rejected)
     ASSERT_NULL(props);
 }
 
+/* MQTT 5.0 section 2.2.2.2: the property Identifier is a Variable Byte
+ * Integer, so a peer can send any value. Identifiers past the property table
+ * (44 and up) must be rejected before they index it; 43 is the table's
+ * sentinel row and is rejected as a type mismatch. */
+TEST(decode_props_identifier_out_of_table_rejected)
+{
+    byte id44[] = { 0x2C, 0x00 };
+    byte id127[] = { 0x7F, 0x00 };
+    byte id_max_vbi[] = { 0xFF, 0xFF, 0xFF, 0x7F };
+    byte id43[] = { 0x2B, 0x00 };
+    MqttProp* props = NULL;
+    int rc;
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id44,
+            (word32)sizeof(id44), (word32)sizeof(id44));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id127,
+            (word32)sizeof(id127), (word32)sizeof(id127));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id_max_vbi,
+            (word32)sizeof(id_max_vbi), (word32)sizeof(id_max_vbi));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id43,
+            (word32)sizeof(id43), (word32)sizeof(id43));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY_MISMATCH, rc);
+    ASSERT_NULL(props);
+}
+
 /* [MQTT-3.1.2.11.9/10] Auth Data without Auth Method is a Protocol Error. Today
  * only the CONNECT direction is exercised; the check lives in MqttDecode_Props
  * and must fire for the AUTH direction too. Wire: AUTH_DATA(0x16)="x". */
@@ -8336,6 +8370,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_props_auth_data_without_method_rejected);
     RUN_TEST(decode_props_identifier_past_prop_len_rejected);
     RUN_TEST(decode_props_identifier_zero_rejected);
+    RUN_TEST(decode_props_identifier_out_of_table_rejected);
 
     /* MqttEncode/Decode_Auth */
     RUN_TEST(encode_props_string_invalid_utf8_rejected);
