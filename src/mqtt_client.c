@@ -347,6 +347,9 @@ WOLFMQTT_LOCAL int MqttWriteStart(MqttClient* client, MqttMsgStat* stat)
 }
 WOLFMQTT_LOCAL void MqttWriteStop(MqttClient* client, MqttMsgStat* stat)
 {
+    if (client == NULL || stat == NULL) {
+        return;
+    }
 #ifdef WOLFMQTT_DEBUG_CLIENT
     if (!stat->isWriteActive) {
         MQTT_TRACE_MSG("Warning, send not locked!");
