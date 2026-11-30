@@ -2157,6 +2157,83 @@ TEST(broker_publish_scrubs_topic_copy)
 }
 #endif
 
+#if defined(WOLFMQTT_BROKER_PERSIST) && !defined(WOLFMQTT_STATIC_MEMORY)
+/* Each subscription keeps its own heap copy of the subscriber's ClientId.
+ * Like BrokerSubs_FreeAll, the per-operation teardown paths must wipe it
+ * before freeing. ClientId "subscriberZ" (11 bytes + NUL = 12) is the first
+ * 12-byte allocation after CONNECT: the subscription's copy. */
+static int broker_sub_client_id_scrub_run(int unsubscribe)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    size_t i;
+    int seen;
+    int zeroed = 1;
+    static const byte connect[] = {
+        0x10, 0x17, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x0B,
+        's', 'u', 'b', 's', 'c', 'r', 'i', 'b', 'e', 'r', 'Z'
+    };
+    /* SUBSCRIBE packet id 1, filter "f", QoS 0 */
+    static const byte subscribe_f[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'f', 0x00
+    };
+    /* UNSUBSCRIBE packet id 2, filter "f" */
+    static const byte unsubscribe_f[] = {
+        0xA2, 0x05, 0x00, 0x02, 0x00, 0x01, 'f'
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect, sizeof(connect));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    broker_test_capture_free(11 + 1);
+    mock_client_input_append(0, subscribe_f, sizeof(subscribe_f));
+    if (unsubscribe) {
+        mock_client_input_append(0, unsubscribe_f, sizeof(unsubscribe_f));
+    }
+    else {
+        mock_client_input_append(0, disconnect, sizeof(disconnect));
+    }
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    seen = g_capture_free_seen;
+    for (i = 0; i < g_capture_freed_len; i++) {
+        if (g_capture_freed[i] != 0) {
+            zeroed = 0;
+        }
+    }
+    broker_test_disable_free_capture();
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+
+    if (!seen) {
+        return -2;
+    }
+    return zeroed;
+}
+
+TEST(broker_unsubscribe_scrubs_sub_client_id)
+{
+    ASSERT_EQ(1, broker_sub_client_id_scrub_run(1));
+}
+
+TEST(broker_clean_session_close_scrubs_sub_client_id)
+{
+    ASSERT_EQ(1, broker_sub_client_id_scrub_run(0));
+}
+#endif
+
 #if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
 /* A packet rejected with a reason-coded DISCONNECT may carry sensitive data
  * (e.g. a PUBLISH payload). While that DISCONNECT write is deferred the client
@@ -19937,6 +20014,8 @@ int main(int argc, char** argv)
 #endif
 #if defined(WOLFMQTT_BROKER_PERSIST) && !defined(WOLFMQTT_STATIC_MEMORY)
     RUN_TEST(broker_publish_scrubs_topic_copy);
+    RUN_TEST(broker_unsubscribe_scrubs_sub_client_id);
+    RUN_TEST(broker_clean_session_close_scrubs_sub_client_id);
 #endif
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(broker_v5_unmatched_pubrec_pubrel_not_found);

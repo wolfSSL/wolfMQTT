@@ -4115,6 +4115,8 @@ WOLFMQTT_LOCAL void BrokerOrphan_DropFull(MqttBroker* broker,
                     WOLFMQTT_FREE(sp->filter);
                 }
                 if (sp->client_id) {
+                    BROKER_FORCE_ZERO(sp->client_id,
+                        XSTRLEN(sp->client_id) + 1);
                     WOLFMQTT_FREE(sp->client_id);
                 }
                 WOLFMQTT_FREE(sp);
@@ -4675,6 +4677,8 @@ static void BrokerSubs_RemoveClient(MqttBroker* broker, BrokerClient* bc)
                 WOLFMQTT_FREE(cur->filter);
             }
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
@@ -5005,6 +5009,8 @@ static int BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
             BROKER_FORCE_ZERO(cur->filter, XSTRLEN(cur->filter) + 1);
             WOLFMQTT_FREE(cur->filter);
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
@@ -5429,6 +5435,8 @@ static void BrokerSubs_RemoveByClientId(MqttBroker* broker,
                 WOLFMQTT_FREE(cur->filter);
             }
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
