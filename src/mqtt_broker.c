@@ -1190,6 +1190,13 @@ static int callback_broker_mqtt(struct lws *wsi,
 
     (void)user;
 
+    if (reason == LWS_CALLBACK_OPENSSL_PERFORM_CLIENT_CERT_VERIFICATION) {
+        /* lws replaces the TLS library's verdict with this return value
+         * (0 = accept), so keep preverify_ok (in len) to reject a client
+         * certificate that does not chain to ws_tls_ca. */
+        return (len != 0) ? 0 : 1;
+    }
+
     if (reason == LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION) {
         /* CSWSH defense: when an Origin allowlist is configured, reject a
          * browser-supplied Origin that does not match exactly. Requests with
@@ -1541,6 +1548,10 @@ static int BrokerWs_Init(MqttBroker* broker)
         info.ssl_cert_filepath = broker->ws_tls_cert;
         info.ssl_private_key_filepath = broker->ws_tls_key;
         if (broker->ws_tls_ca != NULL) {
+            /* Request a client certificate and fail the handshake when none
+             * is presented or it does not chain to ws_tls_ca, matching the
+             * native TLS listener's mutual TLS. */
+            info.options |= LWS_SERVER_OPTION_REQUIRE_VALID_OPENSSL_CLIENT_CERT;
             info.ssl_ca_filepath = broker->ws_tls_ca;
         }
     }
@@ -11284,6 +11295,17 @@ int MqttBroker_Start(MqttBroker* broker)
     }
 #endif
 
+#ifdef ENABLE_MQTT_WEBSOCKET
+    /* A WSS client CA without the server cert and key would silently run a
+     * plaintext WebSocket listener with no client authentication. */
+    if (broker->use_websocket && broker->ws_tls_ca != NULL &&
+            (broker->ws_tls_cert == NULL || broker->ws_tls_key == NULL)) {
+        WBLOG_ERR(broker, "broker: ws_tls_ca requires ws_tls_cert and "
+            "ws_tls_key");
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+#endif
+
 #if defined(ENABLE_MQTT_WEBSOCKET) && \
     defined(WOLFMQTT_BROKER_NO_INSECURE)
     /* TLS-only builds require WSS when WebSocket support is enabled. */
@@ -11625,7 +11647,7 @@ static void BrokerUsage(const char* prog)
            " [-t] [-s port] [-V ver] [-c cert] [-K key] [-A ca]"
 #endif
 #ifdef ENABLE_MQTT_WEBSOCKET
-           " [-w port]"
+           " [-w port] [-wc cert] [-wK key] [-wA ca]"
 #endif
            , prog);
     PRINTF("  -p <port>   Plain port (default: %d)", MQTT_DEFAULT_PORT);
@@ -11640,6 +11662,9 @@ static void BrokerUsage(const char* prog)
 #endif
 #ifdef ENABLE_MQTT_WEBSOCKET
     PRINTF("  -w <port>   WebSocket listen port (enables WebSocket)");
+    PRINTF("  -wc <file>  WSS server certificate file (PEM, enables WSS)");
+    PRINTF("  -wK <file>  WSS server private key file (PEM)");
+    PRINTF("  -wA <file>  CA certificate for WSS mutual TLS (PEM)");
 #endif
 #ifdef WOLFMQTT_BROKER_PERSIST
     PRINTF("  -D <dir>    Persistent storage directory (enables persistence)");
@@ -11855,6 +11880,15 @@ int wolfmqtt_broker(int argc, char** argv)
         else if (XSTRCMP(argv[i], "-w") == 0 && i + 1 < argc) {
             broker.ws_port = (word16)XATOI(argv[++i]);
             broker.use_websocket = 1;
+        }
+        else if (XSTRCMP(argv[i], "-wc") == 0 && i + 1 < argc) {
+            broker.ws_tls_cert = argv[++i];
+        }
+        else if (XSTRCMP(argv[i], "-wK") == 0 && i + 1 < argc) {
+            broker.ws_tls_key = argv[++i];
+        }
+        else if (XSTRCMP(argv[i], "-wA") == 0 && i + 1 < argc) {
+            broker.ws_tls_ca = argv[++i];
         }
 #endif
 #ifdef WOLFMQTT_BROKER_PERSIST

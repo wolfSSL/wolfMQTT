@@ -1731,6 +1731,33 @@ TEST(connect_auth_pass_only_start_rejected)
     MqttBroker_Free(&broker);
 }
 
+#ifdef ENABLE_MQTT_WEBSOCKET
+/* A WSS client CA without a server certificate and key would otherwise start
+ * a plaintext WebSocket listener with no client authentication at all. */
+TEST(broker_start_ws_ca_without_cert_rejected)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    broker.use_websocket = 1;
+    broker.ws_port = (word16)(broker.port + 1);
+    broker.ws_tls_ca = "ca-cert.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    broker.ws_tls_cert = "server-cert.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    MqttBroker_Free(&broker);
+}
+#endif /* ENABLE_MQTT_WEBSOCKET */
+
 #ifdef ENABLE_MQTT_TLS
 TEST(broker_start_partial_listener_failure_cleans_up)
 {
@@ -19175,6 +19202,9 @@ int main(int argc, char** argv)
     RUN_TEST(connect_unauth_client_id_does_not_take_over_victim);
     RUN_TEST(connect_auth_user_only_start_rejected);
     RUN_TEST(connect_auth_pass_only_start_rejected);
+#ifdef ENABLE_MQTT_WEBSOCKET
+    RUN_TEST(broker_start_ws_ca_without_cert_rejected);
+#endif
     RUN_TEST(connect_auth_partial_config_fails_closed);
     RUN_TEST(connect_auth_partial_pass_only_fails_closed);
     RUN_TEST(broker_set_auth_pass_valid);

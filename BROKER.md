@@ -50,7 +50,7 @@ Run `./src/mqtt_broker -h` to see the options compiled into your build.
 ```
 usage: mqtt_broker [-p port] [-v level] [-u user] [-P pass]
                    [-t] [-s port] [-V ver] [-c cert] [-K key] [-A ca]
-                   [-w port] [-D dir] [-E source]
+                   [-w port] [-wc cert] [-wK key] [-wA ca] [-D dir] [-E source]
 ```
 
 | Option | Available when | Description |
@@ -66,6 +66,9 @@ usage: mqtt_broker [-p port] [-v level] [-u user] [-P pass]
 | `-K <file>` | TLS build | Server private key file (PEM) |
 | `-A <file>` | TLS build | CA certificate for mutual TLS (PEM) |
 | `-w <port>` | WebSocket build | WebSocket listen port (enables WebSocket) |
+| `-wc <file>` | WebSocket build | WSS server certificate file (PEM, enables WSS) |
+| `-wK <file>` | WebSocket build | WSS server private key file (PEM) |
+| `-wA <file>` | WebSocket build | CA certificate for WSS mutual TLS (PEM); clients without a certificate chaining to it are refused |
 | `-D <dir>` | persist build | Persistent storage directory (enables persistence; default `/var/lib/wolfmqtt` on Linux or `/private/var/lib/wolfmqtt` on macOS) |
 | `-E <source>` | encrypt + dev-key build | Encryption key source. Only `dev` is recognized, selecting the development hard-coded key. NOT FOR PRODUCTION. |
 
