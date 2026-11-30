@@ -589,6 +589,59 @@ TEST(packet_read_write_clamp_over_reported_length)
     MqttClient_DeInit(&client);
 }
 
+#ifndef WOLFMQTT_NONBLOCK
+/* Like packet_read_fixture, but reports a zero-byte read (as an interrupted
+ * select or a peer close does) once the staged data runs out. */
+static int packet_read_fixture_zero_at_end(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    PacketReadFixture* fixture = (PacketReadFixture*)context;
+    int read_len = fixture->data_len - fixture->pos;
+
+    (void)timeout_ms;
+    fixture->calls++;
+    if (read_len > buf_len) {
+        read_len = buf_len;
+    }
+    if (read_len <= 0) {
+        return 0;
+    }
+    XMEMCPY(buf, &fixture->data[fixture->pos], (size_t)read_len);
+    fixture->pos += read_len;
+    return read_len;
+}
+
+/* MQTT 3.1.1 section 2.2.3: a packet ends after Remaining Length bytes. A
+ * zero-byte read partway through the body cannot resume in a blocking build,
+ * so it must fail as a network error (as it does while reading the fixed
+ * header) rather than return 0 and let the rest of the body be parsed as a
+ * new packet. Wire: PUBLISH QoS 0, Remaining Length 5, Topic "a", then only
+ * 1 of 2 payload bytes arrives. */
+TEST(packet_read_zero_byte_read_mid_body_is_network_error)
+{
+    static const byte partial[] = { 0x30, 0x05, 0x00, 0x01, 'a', 'x' };
+    byte client_rx[16];
+    byte client_tx[16];
+    byte rx[32];
+    MqttClient client;
+    MqttNet net;
+    PacketReadFixture fixture;
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, packet_io_client_init(&client, &net,
+        &fixture, client_tx, (int)sizeof(client_tx), client_rx,
+        (int)sizeof(client_rx)));
+    net.read = packet_read_fixture_zero_at_end;
+    fixture.data = partial;
+    fixture.data_len = (int)sizeof(partial);
+
+    rc = MqttPacket_Read(&client, rx, (int)sizeof(rx), 0);
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+
+    MqttClient_DeInit(&client);
+}
+#endif /* !WOLFMQTT_NONBLOCK */
+
 /* One byte per callback: blocking builds reassemble the packet in a single
  * MqttPacket_Read; non-blocking builds resume from read.pos on each call. */
 TEST(packet_read_reassembles_one_byte_reads)
@@ -7863,6 +7916,9 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(packet_read_write_reject_negative_socket_pos);
     RUN_TEST(packet_read_rejects_corrupt_resume_state);
     RUN_TEST(packet_read_write_total_saturates);
+#ifndef WOLFMQTT_NONBLOCK
+    RUN_TEST(packet_read_zero_byte_read_mid_body_is_network_error);
+#endif
     RUN_TEST(packet_read_write_clamp_over_reported_length);
     RUN_TEST(packet_read_reassembles_one_byte_reads);
 

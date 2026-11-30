@@ -4734,6 +4734,11 @@ int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
             if (client->packet.remain_len > 0) {
                 rc = MqttSocket_Read(client, &rx_buf[header_len],
                     remain_read, timeout_ms);
+                if (rc == 0) {
+                    /* A zero-byte read cannot resume the body, as while
+                     * reading the header (MQTT 3.1.1 section 2.2.3). */
+                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                }
                 if (rc <= 0) {
                     return MqttPacket_HandleNetError(client, rc);
                 }
