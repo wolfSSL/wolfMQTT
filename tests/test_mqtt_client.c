@@ -2859,6 +2859,81 @@ TEST(wait_message_fatal_packet_type_clears_is_connected)
         MQTT_CODE_ERROR_PACKET_TYPE);
 }
 
+/* A non-fatal decode error also releases lockRecv, so the wait object must be
+ * rewound; otherwise the next WaitMessage resumes mid-packet without
+ * MqttReadStart and reads without holding lockRecv. */
+TEST(wait_message_nonfatal_decode_error_resets_read_state)
+{
+    int rc;
+    int i;
+    /* PUBLISH QoS 0, Remaining Length 4: Topic Name length 16 (MQTT 3.1.1
+     * section 3.3.2.1) but only 2 bytes ('a','b') remain in the packet. */
+    static const byte frame[] = { 0x30, 0x04, 0x00, 0x10, 'a', 'b' };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, frame, sizeof(frame));
+    g_canned_len = (int)sizeof(frame);
+    g_canned_pos = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, rc);
+    ASSERT_EQ(0, test_client.msg.stat.isReadActive);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.msg.stat.read);
+}
+
+/* A wait object left in a read-phase state without holding lockRecv must
+ * restart at MQTT_MSG_BEGIN, reacquiring the lock and reading a new packet,
+ * instead of decoding whatever is in rx_buf as a PUBLISH payload. */
+TEST(wait_message_stale_payload_state_restarts_read)
+{
+    int rc;
+    int i;
+    MqttPing ping;
+    /* PINGRESP, Remaining Length 0 (MQTT 3.1.1 section 3.13). */
+    static const byte frame[] = { 0xD0, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, frame, sizeof(frame));
+    g_canned_len = (int)sizeof(frame);
+    g_canned_pos = 0;
+
+    test_client_connect_sent();
+
+    /* MqttClient_Ping_ex resets only the write state, so a read state left
+     * behind on this object reaches the wait as is. */
+    XMEMSET(&ping, 0, sizeof(ping));
+    ping.stat.read = MQTT_MSG_PAYLOAD;
+    ping.stat.isReadActive = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Ping_ex(&test_client, &ping);
+    }
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(g_canned_len, g_canned_pos);
+    ASSERT_EQ(0, ping.stat.isReadActive);
+    ASSERT_EQ(MQTT_MSG_BEGIN, ping.stat.read);
+}
+
 #ifdef WOLFMQTT_V5
 /* A received v5 AUTH carrying Authentication Data without an Authentication
  * Method is a fatal PROPERTY error and must clear IS_CONNECTED. */
@@ -12111,6 +12186,8 @@ void run_mqtt_client_tests(void)
     RUN_TEST(wait_message_pubcomp_emits_no_ack);
     RUN_TEST(wait_message_malformed_fixed_header_disconnects);
     RUN_TEST(wait_message_fatal_packet_type_clears_is_connected);
+    RUN_TEST(wait_message_nonfatal_decode_error_resets_read_state);
+    RUN_TEST(wait_message_stale_payload_state_restarts_read);
 #ifdef WOLFMQTT_V5
     RUN_TEST(wait_message_fatal_property_clears_is_connected);
 #ifdef WOLFMQTT_NONBLOCK

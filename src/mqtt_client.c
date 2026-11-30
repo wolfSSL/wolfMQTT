@@ -2555,6 +2555,18 @@ static int MqttClient_HandlePacket(MqttClient* client,
     return rc;
 }
 
+/* A read phase can only resume while this object still holds lockRecv; once
+ * released, restart at MQTT_MSG_BEGIN so MqttReadStart reacquires it. */
+static void MqttClient_ResetStaleRead(MqttMsgStat* stat)
+{
+    if (!stat->isReadActive &&
+            (stat->read == MQTT_MSG_HEADER ||
+             stat->read == MQTT_MSG_PAYLOAD ||
+             stat->read == MQTT_MSG_PAYLOAD2)) {
+        stat->read = MQTT_MSG_BEGIN;
+    }
+}
+
 /* [MQTT-4.13.1] Malformed/protocol-invalid data requires disconnect. */
 static int MqttClient_IsFatalProtoError(int rc)
 {
@@ -2727,6 +2739,7 @@ static int MqttClient_WaitType(MqttClient *client, void *packet_obj,
 
     /* all packet type structures must have MqttMsgStat at top */
     mms_stat = (wait_stat != NULL) ? wait_stat : (MqttMsgStat*)packet_obj;
+    MqttClient_ResetStaleRead(mms_stat);
 
 wait_again:
 
@@ -3291,6 +3304,12 @@ wait_again:
     if (rc == MQTT_CODE_CONTINUE && mms_stat->read > MQTT_MSG_WAIT) {
         return rc;
     }
+    /* A timeout or wake-up partway through a packet header is resumed by the
+     * next call, so keep lockRecv rather than resuming without it. */
+    if ((rc == MQTT_CODE_ERROR_TIMEOUT || rc == MQTT_CODE_STDIN_WAKE) &&
+            mms_stat->read == MQTT_MSG_HEADER && mms_stat->isReadActive) {
+        return rc;
+    }
 #endif
 
 read_cleanup:
@@ -3304,6 +3323,7 @@ read_cleanup:
         CLIENT_FORCE_ZERO(client->rx_buf, client->rx_buf_len);
     }
     MqttReadStop(client, mms_stat);
+    MqttClient_ResetStaleRead(mms_stat);
 
 #ifdef WOLFMQTT_NONBLOCK
     #ifdef WOLFMQTT_DEBUG_CLIENT
