@@ -5645,6 +5645,84 @@ TEST(static_publish_topic_length_boundary)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
+
+/* The static broker stores a filter with its NUL in the fixed
+ * BROKER_MAX_FILTER_LEN BrokerSub.filter array. A filter of exactly that
+ * length must be refused (SUBACK 0x80, no slot added); one byte shorter is
+ * granted QoS 1 and stored intact, owned by the subscriber. */
+TEST(static_subscribe_filter_length_boundary)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[BROKER_MAX_FILTER_LEN + 16];
+    size_t len;
+    int i;
+    int used_before;
+    int used_after;
+    BrokerClient* bc = NULL;
+    BrokerSub* sub = NULL;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    for (i = 0; i < BROKER_MAX_CLIENTS; i++) {
+        if (broker.clients[i].in_use &&
+                XSTRCMP(broker.clients[i].client_id, "S") == 0) {
+            bc = &broker.clients[i];
+        }
+    }
+    ASSERT_NOT_NULL(bc);
+    used_before = 0;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        used_before += broker.subs[i].in_use ? 1 : 0;
+    }
+
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_FILTER_LEN);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    /* SUBACK: 0x90 0x03, packet id 0x0001, return code */
+    ASSERT_TRUE(g_clients[0].out_len >= 5);
+    ASSERT_EQ(0x90, g_clients[0].out_buf[g_clients[0].out_len - 5]);
+    ASSERT_EQ(MQTT_SUBSCRIBE_ACK_CODE_FAILURE,
+        g_clients[0].out_buf[g_clients[0].out_len - 1]);
+    used_after = 0;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        used_after += broker.subs[i].in_use ? 1 : 0;
+    }
+    ASSERT_EQ(used_before, used_after);
+
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_FILTER_LEN - 1);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0x90, g_clients[0].out_buf[g_clients[0].out_len - 5]);
+    ASSERT_EQ(MQTT_QOS_1, g_clients[0].out_buf[g_clients[0].out_len - 1]);
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (broker.subs[i].in_use && broker.subs[i].client == bc) {
+            sub = &broker.subs[i];
+        }
+    }
+    ASSERT_NOT_NULL(sub);
+    ASSERT_EQ(BROKER_MAX_FILTER_LEN - 1, (int)XSTRLEN(sub->filter));
+    ASSERT_EQ(0, XSTRCMP(sub->client_id, "S"));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
 #endif /* WOLFMQTT_STATIC_MEMORY */
 
 #ifdef WOLFMQTT_STATIC_MEMORY
@@ -20158,6 +20236,7 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(static_publish_topic_length_boundary);
+    RUN_TEST(static_subscribe_filter_length_boundary);
 #endif
     RUN_TEST(qos2_publish_then_abrupt_close_offline_subscriber);
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
