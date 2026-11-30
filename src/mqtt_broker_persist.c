@@ -41,7 +41,11 @@
  * flips it (or flips rec_kind) fails the tag check. The AAD also carries
  * the namespace and exact storage key, so a ciphertext copied to another
  * key fails too. Stores written before the key was bound fail the META
- * tag check and go through the schema-mismatch wipe on the next start.
+ * tag check and go through the schema-mismatch path on the next start.
+ *
+ * The schema-mismatch path wipes every persisted record in dynamic memory
+ * builds. WOLFMQTT_STATIC_MEMORY builds skip the wipe: they re-stamp META
+ * and leave the stale records in place.
  */
 
 #ifdef HAVE_CONFIG_H
@@ -104,8 +108,8 @@
 
 /* Build's expected wrap_mode (byte 7 of every record header). Toggling
  * --enable-broker-persist-encrypt changes this value so a directory
- * written by the other build is rejected via the schema-mismatch wipe
- * path on next startup. */
+ * written by the other build is rejected via the schema-mismatch path on
+ * next startup (a wipe in dynamic memory builds only; see above). */
 #ifdef WOLFMQTT_BROKER_PERSIST_ENCRYPT
     #define WMQB_WRAP_MODE WOLFMQTT_BROKER_PERSIST_WRAP_AES_GCM
 #else
