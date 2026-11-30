@@ -8985,6 +8985,21 @@ send_connack:
     return rc;
 }
 
+/* A decoder reports a length field that runs past a fully received packet
+ * as OUT_OF_BUFFER; that is a Malformed Packet (MQTT 5.0 section 4.13.1).
+ * A packet cut short by the receive buffer, or one over the per-packet
+ * topic limit (at_topic_limit), is not, so those keep OUT_OF_BUFFER. */
+static int BrokerDecodeRc(const BrokerClient* bc, int rx_len, int rc,
+    int at_topic_limit)
+{
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER && !at_topic_limit &&
+            bc->client.packet.header_len + bc->client.packet.remain_len <=
+                rx_len) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    return rc;
+}
+
 static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
@@ -9007,6 +9022,8 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: SUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Subscribe(bc->rx_buf, rx_len, &sub);
+    rc = BrokerDecodeRc(bc, rx_len, rc,
+        sub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: SUBSCRIBE decode failed rc=%d", rc);
         return rc;
@@ -9215,6 +9232,8 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: UNSUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Unsubscribe(bc->rx_buf, rx_len, &unsub);
+    rc = BrokerDecodeRc(bc, rx_len, rc,
+        unsub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: UNSUBSCRIBE decode failed rc=%d", rc);
         return rc;
@@ -9318,6 +9337,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
 #endif
     WBLOG_DBG(broker, "broker: PUBLISH recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Publish(bc->rx_buf, rx_len, &pub);
+    rc = BrokerDecodeRc(bc, rx_len, rc, 0);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: PUBLISH decode failed rc=%d", rc);
         return rc;

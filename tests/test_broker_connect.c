@@ -8267,6 +8267,49 @@ TEST(v5_invalid_fixed_header_flags_sends_malformed_disconnect)
     ASSERT_TRUE(closed);
 }
 
+/* MQTT 5.0 section 1.5.4: a length prefix that runs past the end of the
+ * packet is a Malformed Packet. PUBLISH QoS 0, Remaining Length 4, Topic Name
+ * length 16 with only 'a' and the Property Length byte left. */
+TEST(v5_publish_topic_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte publish[] = { 0x30, 0x04, 0x00, 0x10, 'a', 0x00 };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(publish, sizeof(publish), &closed));
+    ASSERT_TRUE(closed);
+}
+
+/* SUBSCRIBE packet id 1, Property Length 0, Topic Filter length 16 with only
+ * "ab" left in the packet. */
+TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte subscribe[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x10, 'a', 'b'
+    };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(subscribe, sizeof(subscribe),
+            &closed));
+    ASSERT_TRUE(closed);
+}
+
+/* UNSUBSCRIBE packet id 1, Property Length 0, Topic Filter length 16 with only
+ * "ab" left in the packet. */
+TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte unsubscribe[] = {
+        0xA2, 0x07, 0x00, 0x01, 0x00, 0x00, 0x10, 'a', 'b'
+    };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(unsubscribe, sizeof(unsubscribe),
+            &closed));
+    ASSERT_TRUE(closed);
+}
+
 /* [MQTT-3.1.0-2] A second CONNECT is a Protocol Error. */
 TEST(v5_second_connect_sends_protocol_error_disconnect)
 {
@@ -19713,6 +19756,9 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_session_expiry_raise_sends_protocol_error);
 #endif
     RUN_TEST(v5_invalid_fixed_header_flags_sends_malformed_disconnect);
+    RUN_TEST(v5_publish_topic_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect);
     RUN_TEST(v5_second_connect_sends_protocol_error_disconnect);
     RUN_TEST(v5_pingreq_with_body_sends_malformed_disconnect);
     RUN_TEST(v5_unexpected_auth_sends_protocol_error_disconnect);
