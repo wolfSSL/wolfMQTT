@@ -2543,6 +2543,17 @@ static int ref_topic_match(const char* filter, const char* topic)
     return (fc == tc);
 }
 
+/* Append src to the NUL-terminated dst of capacity cap, truncating. */
+static void ref_append(char* dst, size_t cap, const char* src)
+{
+    size_t len = XSTRLEN(dst);
+
+    while (*src != '\0' && len + 1 < cap) {
+        dst[len++] = *src++;
+    }
+    dst[len] = '\0';
+}
+
 /* Adding a trailing "/#" never removes a match, and '+' may match an empty
  * last level. Fixed vectors from MQTT 3.1.1 sections 4.7.1.2 and 4.7.1.3,
  * then every filter of up to three levels from {"a", "", "+"} (with and
@@ -2576,16 +2587,13 @@ TEST(broker_topic_match_plus_then_hash_matches_empty_level)
                 idx = fi;
                 for (k = 0; k < nf; k++) {
                     if (k > 0) {
-                        XSTRNCAT(filter, "/", sizeof(filter) -
-                            XSTRLEN(filter) - 1);
+                        ref_append(filter, sizeof(filter), "/");
                     }
-                    XSTRNCAT(filter, flv[idx % 3], sizeof(filter) -
-                        XSTRLEN(filter) - 1);
+                    ref_append(filter, sizeof(filter), flv[idx % 3]);
                     idx /= 3;
                 }
                 if (hash) {
-                    XSTRNCAT(filter, "/#", sizeof(filter) -
-                        XSTRLEN(filter) - 1);
+                    ref_append(filter, sizeof(filter), "/#");
                 }
                 for (nt = 1; nt <= 3; nt++) {
                     for (ti = 0; ti < 27; ti++) {
@@ -2596,11 +2604,9 @@ TEST(broker_topic_match_plus_then_hash_matches_empty_level)
                         idx = ti;
                         for (k = 0; k < nt; k++) {
                             if (k > 0) {
-                                XSTRNCAT(topic, "/", sizeof(topic) -
-                                    XSTRLEN(topic) - 1);
+                                ref_append(topic, sizeof(topic), "/");
                             }
-                            XSTRNCAT(topic, tlv[idx % 3], sizeof(topic) -
-                                XSTRLEN(topic) - 1);
+                            ref_append(topic, sizeof(topic), tlv[idx % 3]);
                             idx /= 3;
                         }
                         /* [MQTT-4.7.3-1] Topic Names and Topic Filters
