@@ -925,17 +925,22 @@ int BrokerPersist_DelSubs(MqttBroker* broker, const char* client_id)
  * Body layout:
  *   off  size   field
  *     0    1    qos
- *     1    1    _reserved
+ *     1    1    flags        (bit 0 = WMQB_RETAINED_FLAG_PROPS: a Properties
+ *                             block follows the payload; v5 builds only)
  *     2    8    store_time   (big endian, seconds since epoch)
  *    10    4    expiry_sec   (big endian, 0 == no expiry)
  *    14    2    topic_len    (big endian)
  *    16    N    topic
  *    16+N 4     payload_len  (big endian)
  *    20+N M     payload
+ *    20+N+M 2   props_len    (big endian; only when flag bit 0 is set)
+ *    22+N+M P   props        (encoded v5 PUBLISH Properties, no Property
+ *                             Length prefix)
  *
  * Key is the topic bytes. */
 #ifdef WOLFMQTT_BROKER_RETAINED
-/* Retained record flags byte (formerly reserved, written as 0) */
+/* Retained record flags byte (formerly reserved); 0 unless the record
+ * carries Properties */
 #define WMQB_RETAINED_FLAG_PROPS 0x01
 
 #ifdef WOLFMQTT_V5
