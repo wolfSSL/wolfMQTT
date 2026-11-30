@@ -7769,8 +7769,14 @@ static void BrokerClient_ScrubConnect(BrokerClient* bc, int rx_len)
 #endif
 }
 
-/* Returns: > 0 success, 0 auth rejected (CONNACK sent with refused),
- *          < 0 error */
+/* Returns: > 0 when an accepted CONNACK was fully written.
+ *          0 when the CONNECT was refused for any reason (authentication,
+ *            protocol level, ClientId, quota); the refusal CONNACK has been
+ *            sent, or is still pending when bc->connack_pending_len != 0.
+ *          MQTT_CODE_CONTINUE (dynamic memory builds) when an accepted
+ *            CONNACK is only partly written and bc->connack_pending_len is
+ *            set; the client is kept.
+ *          Any other value < 0 is an error. */
 static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
@@ -8887,7 +8893,7 @@ send_connack:
     }
 #endif
 
-    /* Return 0 if auth rejected so caller can disconnect */
+    /* Return 0 for any refused CONNECT so the caller can disconnect */
     if (ack.return_code != MQTT_CONNECT_ACK_CODE_ACCEPTED) {
 #ifndef WOLFMQTT_STATIC_MEMORY
         if (rc == MQTT_CODE_CONTINUE) {
