@@ -668,7 +668,8 @@ WOLFMQTT_API void MqttClient_DeInit(MqttClient *client);
 #ifdef WOLFMQTT_DISCONNECT_CB
 /*! \brief      Sets a disconnect callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      discb       Pointer to disconnect callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -683,7 +684,8 @@ WOLFMQTT_API int MqttClient_SetDisconnectCallback(
 #ifdef WOLFMQTT_PROPERTY_CB
 /*! \brief      Sets a property callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      propCb      Pointer to property callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
