@@ -6054,7 +6054,7 @@ int MqttClient_Ping(MqttClient *client)
     if (client == NULL) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
-    return MqttClient_Ping_ex(client, &client->msg.ping);
+    return MqttClient_Ping_ex(client, &client->ping);
 }
 
 int MqttClient_Disconnect(MqttClient *client)

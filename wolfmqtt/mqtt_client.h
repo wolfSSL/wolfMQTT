@@ -610,6 +610,9 @@ typedef struct _MqttClient {
      * instead of a non-owner scrubbing its frame and unlocking its lockSend. */
     byte replay_cancel;
 #endif
+    /* Request object for MqttClient_Ping. Separate from msg, which every
+     * read resets, because its pending response stays linked while waiting. */
+    MqttPing ping;
 } MqttClient;
 
 #ifdef WOLFMQTT_SN

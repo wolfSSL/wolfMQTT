@@ -3366,6 +3366,64 @@ TEST(subscribe_broker_rejection_returns_subscribe_rejected)
         subscribe.topics[0].return_code);
 }
 
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
+/* MqttClient_Ping links its request into the pending response list while it
+ * waits for PINGRESP. Reading another packet, such as a SUBACK, resets the
+ * shared client->msg scratch object; that must not clobber the linked ping
+ * entry, or a PINGRESP read by another thread is no longer routed to it. */
+TEST(ping_pending_response_survives_suback_read)
+{
+    int rc;
+    int i;
+    int found;
+    MqttSubscribe subscribe;
+    MqttTopic topics[1];
+    MqttPendResp* resp;
+    /* SUBACK v3.1.1: type=0x90, remain=3, packet_id=42, return_code=0x00. */
+    static const byte suback[] = { 0x90, 0x03, 0x00, 0x2A, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    g_canned_len = 0;
+    g_canned_pos = 0;
+
+    /* PINGREQ goes out; no PINGRESP yet, so the ping stays pending. */
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+
+    XMEMCPY(g_canned_buf, suback, sizeof(suback));
+    g_canned_len = (int)sizeof(suback);
+    g_canned_pos = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(topics, 0, sizeof(topics));
+    topics[0].topic_filter = "test/topic";
+    topics[0].qos = MQTT_QOS_0;
+    subscribe.packet_id = 42;
+    subscribe.topic_count = 1;
+    subscribe.topics = topics;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+
+    found = 0;
+    for (resp = test_client.firstPendResp; resp != NULL; resp = resp->next) {
+        if (resp->packet_type == MQTT_PACKET_TYPE_PING_RESP) {
+            found = 1;
+        }
+    }
+    ASSERT_TRUE(found);
+}
+#endif /* WOLFMQTT_MULTITHREAD && WOLFMQTT_NONBLOCK */
+
 /* MqttClient_Connect resets its ack wait state so one object can be reused
  * across exchanges; Subscribe, Unsubscribe and Publish leave their ack wait
  * state at PAYLOAD after a completed exchange. A second request on the same
@@ -11999,6 +12057,9 @@ void run_mqtt_client_tests(void)
     RUN_TEST(subscribe_null_client);
     RUN_TEST(subscribe_null_subscribe);
     RUN_TEST(subscribe_broker_rejection_returns_subscribe_rejected);
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
+    RUN_TEST(ping_pending_response_survives_suback_read);
+#endif
     RUN_TEST(subscribe_too_few_return_codes_clears_connected);
     RUN_TEST(subscribe_reused_object_reads_new_suback);
     RUN_TEST(unsubscribe_reused_object_reads_new_unsuback);
