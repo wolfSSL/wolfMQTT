@@ -5078,6 +5078,83 @@ TEST(qos2_publish_with_offline_durable_subscriber)
     MqttBroker_Free(&broker);
 }
 
+#ifdef WOLFMQTT_STATIC_MEMORY
+/* A queued PUBLISH drained to a reconnecting persistent subscriber must not
+ * stay in its tx_buf when the write fails, as on the other static send paths.
+ * S subscribes to "x" at QoS 1 and disconnects; P publishes "ZQXJ" at QoS 1
+ * so it is queued for S; S reconnects and the drained PUBLISH write fails. */
+TEST(static_orphan_drain_write_failure_scrubs_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    BrokerClient* bc = NULL;
+    int i;
+    int j;
+    int found = 0;
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    /* PUBLISH QoS 1, packet_id 7, topic "x", payload "ZQXJ". */
+    static const byte publish[] = {
+        0x32, 0x09, 0x00, 0x01, 'x', 0x00, 0x07, 'Z', 'Q', 'X', 'J'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+
+    mock_client_input_append(0, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    mock_client_input_append(1, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, publish, sizeof(publish));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+
+    g_clients[2].write_err_on_publish = 1;
+    mock_client_input_append(2, connect_sub, sizeof(connect_sub));
+    for (i = 0; i < 16 && g_clients[2].publish_writes == 0; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, g_clients[2].publish_writes);
+    for (j = 0; j < BROKER_MAX_CLIENTS; j++) {
+        if (broker.clients[j].in_use &&
+                XSTRCMP(broker.clients[j].client_id, "S") == 0) {
+            bc = &broker.clients[j];
+        }
+    }
+    ASSERT_NOT_NULL(bc);
+    for (j = 0; j + 4 <= (int)sizeof(bc->tx_buf); j++) {
+        if (XMEMCMP(&bc->tx_buf[j], "ZQXJ", 4) == 0) {
+            found = 1;
+        }
+    }
+    ASSERT_FALSE(found);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_STATIC_MEMORY */
+
 /* Same crash scenario as above but the publisher's TCP goes away abruptly
  * (read returns network error) instead of sending a clean DISCONNECT.
  * Exercises the BrokerClient_AbnormalClose branch. */
@@ -19498,6 +19575,9 @@ int main(int argc, char** argv)
 #endif
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
     RUN_TEST(qos2_publish_with_offline_durable_subscriber);
+#ifdef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(static_orphan_drain_write_failure_scrubs_tx_buf);
+#endif
     RUN_TEST(qos2_publish_then_abrupt_close_offline_subscriber);
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 #ifndef WOLFMQTT_STATIC_MEMORY

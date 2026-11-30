@@ -3750,8 +3750,10 @@ static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
             /* Static memory has no connection-owned staging buffer. Any
              * incomplete frame is abandoned and replayed with DUP after the
              * connection is orphaned; retaining it on this socket or
-             * scrubbing a TLS WANT_WRITE buffer would corrupt the stream. */
+             * scrubbing a TLS WANT_WRITE buffer would corrupt the stream.
+             * Once the connection is closed the frame can be scrubbed. */
             BrokerStaticClient_Close(broker, bc);
+            BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
             return;
         }
         BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
