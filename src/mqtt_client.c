@@ -3902,13 +3902,6 @@ static int MqttClient_ReplaySession(MqttClient* client, MqttMsgStat* stat)
 #ifdef WOLFMQTT_V5
 static int MqttClient_CheckConnectSent(MqttClient *client);
 
-/* Re-send resumed-Session messages a v5 replay left pending because the
- * server's Receive Maximum had no unit free [MQTT-4.9.0-2]. Called before a
- * new PUBLISH, so the original order is kept [MQTT-4.6.0-1], and from
- * MqttClient_WaitMessage_ex, so they go out as acknowledgements return units
- * even when the application publishes nothing new. One caller at a time;
- * returns MQTT_CODE_SUCCESS when nothing is pending or another caller is
- * already doing it. */
 /* May this caller resume the deferred replay's unfinished write? Only a
  * nonblocking write is left unfinished (a blocking replay always stops its
  * write before returning, so an active one belongs to a thread inside it),
@@ -3970,6 +3963,13 @@ static void MqttClient_Replay_ReapCancelled(MqttClient* client)
 }
 #endif
 
+/* Re-send resumed-Session messages a v5 replay left pending because the
+ * server's Receive Maximum had no unit free [MQTT-4.9.0-2]. Called before a
+ * new PUBLISH, so the original order is kept [MQTT-4.6.0-1], and from
+ * MqttClient_WaitMessage_ex, so they go out as acknowledgements return units
+ * even when the application publishes nothing new. One caller at a time;
+ * returns MQTT_CODE_SUCCESS when nothing is pending or another caller is
+ * already doing it. */
 static int MqttClient_Replay_Flush(MqttClient* client)
 {
     int rc = MQTT_CODE_SUCCESS;
