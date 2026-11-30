@@ -59,12 +59,9 @@
 #endif
 
 /* WOLFMQTT_NO_UTF8_VALIDATION
- *   Define to disable RFC 3629 UTF-8 well-formedness validation on the
- *   encode side (MqttEncode_Utf8Ok). Decode-side validation in
- *   MqttDecode_String is mandatory per [MQTT-1.5.3-1] and cannot be
- *   disabled. The independent embedded-NUL check ([MQTT-1.5.3-2]) also
- *   remains active either way because it also guards downstream
- *   C-string handling. */
+ *   No longer has any effect. [MQTT-1.5.3-1] requires every MQTT UTF-8
+ *   Encoded String to be well-formed, so RFC 3629 validation is always
+ *   applied on both the encode and decode sides. */
 
 #ifdef WOLFMQTT_V5
 

@@ -752,7 +752,6 @@ static int Utf8WellFormed(const byte* s, word16 len)
     return 1;
 }
 
-#ifndef WOLFMQTT_NO_UTF8_VALIDATION
 /* [MQTT-1.5.3-1] Returns 1 if an MQTT UTF-8 string field is well-formed
  * (RFC 3629) and therefore safe for the encoder to emit, 0 otherwise. Empty
  * strings are well-formed. Encoders call this in their length-computation pass
@@ -763,7 +762,6 @@ static int MqttEncode_Utf8Ok(const char* str, size_t len)
     return (len == 0) ||
            ((str != NULL) && Utf8WellFormed((const byte*)str, (word16)len));
 }
-#endif /* !WOLFMQTT_NO_UTF8_VALIDATION */
 
 /* Returns pointer to string (which is not guaranteed to be null terminated).
  * [MQTT-1.5.3-1] Rejects ill-formed UTF-8 with MQTT_CODE_ERROR_MALFORMED_DATA;
@@ -977,7 +975,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                      * Alias allowance is for PUBLISH Topic Names only. */
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #ifndef WOLFMQTT_NO_UTF8_VALIDATION
                 /* [MQTT-1.5.3-1] The property value is an MQTT UTF-8 string;
                  * reject ill-formed UTF-8 before emitting so it round-trips
                  * through MqttDecode_Props. */
@@ -985,7 +982,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                         cur_prop->data_str.len)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #endif
                 tmp = MqttEncode_Data(buf,
                         (const byte*)cur_prop->data_str.str,
                         cur_prop->data_str.len);
@@ -1027,7 +1023,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
             {
                 /* String is prefixed with a Two Byte Integer length field that
                    gives the number of bytes */
-            #ifndef WOLFMQTT_NO_UTF8_VALIDATION
                 /* [MQTT-1.5.3-1] Both the name and value of a User Property are
                  * MQTT UTF-8 strings; reject ill-formed UTF-8 before emitting. */
                 if (!MqttEncode_Utf8Ok(cur_prop->data_str.str,
@@ -1036,7 +1031,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                         cur_prop->data_str2.len)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #endif
                 tmp = MqttEncode_Data(buf,
                         (const byte*)cur_prop->data_str.str,
                         cur_prop->data_str.len);
@@ -1519,12 +1513,10 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         if (str_len > (size_t)0xFFFF) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] Client Identifier is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->client_id, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         /* [MQTT-3.1.3-7] A Client that supplies a zero-byte ClientId MUST
          * also set CleanSession to 1. There is no ClientId for a Server to
          * key a persistent session on, so [MQTT-3.1.3-8] requires a
@@ -1563,12 +1555,10 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
                 (word16)str_len, mc_connect->protocol_level)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] Will Topic is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->lwt_msg->topic_name, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         if (mc_connect->lwt_msg->qos > MQTT_QOS_2) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
@@ -1620,12 +1610,10 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         if (str_len > (size_t)0xFFFF) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] User Name is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->username, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         remain_len += (int)str_len + MQTT_DATA_LEN_SIZE;
     }
     if (mc_connect->password) {
@@ -2415,12 +2403,10 @@ int MqttEncode_Publish(byte *tx_buf, int tx_buf_len, MqttPublish *publish,
                                        (word16)str_len, level)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] PUBLISH Topic Name is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(publish->topic_name, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
     #ifdef WOLFMQTT_V5
         /* [MQTT-3.3.2-8] An empty v5 Topic Name requires a Topic Alias so the
          * decoder (and any conformant broker) can resolve the topic. */
@@ -3014,12 +3000,10 @@ int MqttEncode_Subscribe(byte *tx_buf, int tx_buf_len,
         #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #ifndef WOLFMQTT_NO_UTF8_VALIDATION
             /* [MQTT-1.5.3-1] Topic Filter is an MQTT UTF-8 string. */
             if (!MqttEncode_Utf8Ok(topic->topic_filter, str_len)) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #endif
             /* MQTT 3.1.1 section 2.2.3 / MQTT 5.0 section 2.1.4: keep the
              * sum within the Remaining Length limit so it cannot overflow */
             if ((word32)remain_len > MQTT_PACKET_MAX_REMAIN_LEN -
@@ -3496,12 +3480,10 @@ int MqttEncode_Unsubscribe(byte *tx_buf, int tx_buf_len,
         #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #ifndef WOLFMQTT_NO_UTF8_VALIDATION
             /* [MQTT-1.5.3-1] Topic Filter is an MQTT UTF-8 string. */
             if (!MqttEncode_Utf8Ok(topic->topic_filter, str_len)) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #endif
             /* MQTT 3.1.1 section 2.2.3 / MQTT 5.0 section 2.1.4: keep the
              * sum within the Remaining Length limit so it cannot overflow */
             if ((word32)remain_len > MQTT_PACKET_MAX_REMAIN_LEN -
