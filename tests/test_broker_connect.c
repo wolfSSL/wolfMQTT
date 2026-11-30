@@ -3068,6 +3068,81 @@ TEST(connect_v5_emptyid_assigned_id_emitted)
     MqttBroker_Free(&broker);
 }
 
+/* Return 1 if the first len bytes of buf are all zero. */
+static int buf_is_zero(const byte* buf, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if (buf[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The CONNACK carrying an Assigned Client Identifier must not stay in the
+ * client's tx_buf once it has been written. */
+TEST(connect_v5_connack_scrubbed_from_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    byte connect[64];
+    size_t connect_len;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    connect_len = build_v5_connect_emptyid(connect, 0x02);
+    reset_mock_state(connect, connect_len);
+    run_broker_one_connect(&broker);
+
+    ASSERT_TRUE(g_out_len >= 8);
+    ASSERT_EQ(MQTT_PROP_ASSIGNED_CLIENT_ID, g_out_buf[5]);
+    ASSERT_NOT_NULL(broker.clients);
+    ASSERT_TRUE(buf_is_zero(broker.clients->tx_buf, g_out_len));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Same for a CONNACK whose write was deferred and finished on a later step. */
+TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    byte connect[64];
+    size_t connect_len;
+    int pending_len;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    connect_len = build_v5_connect_emptyid(connect, 0x02);
+    reset_mock_state(connect, connect_len);
+    g_clients[0].write_limit_once = 1;
+    run_broker_one_connect(&broker);
+
+    ASSERT_NOT_NULL(broker.clients);
+    pending_len = broker.clients->connack_pending_len;
+    ASSERT_TRUE(pending_len >= 8);
+
+    (void)MqttBroker_Step(&broker);
+    ASSERT_NOT_NULL(broker.clients);
+    ASSERT_EQ(0, broker.clients->connack_pending_len);
+    ASSERT_EQ((size_t)pending_len, g_out_len);
+    ASSERT_EQ(MQTT_PROP_ASSIGNED_CLIENT_ID, g_out_buf[5]);
+    ASSERT_TRUE(buf_is_zero(broker.clients->tx_buf, (size_t)pending_len));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* !WOLFMQTT_STATIC_MEMORY */
+
 /* Build a v5 CONNECT with an empty ClientId and n_props minimal User
  * Properties. Returns the packet length, or 0 if it would not fit in out_sz. */
 static size_t build_v5_connect_emptyid_userprops(byte* out, size_t out_sz,
@@ -19271,6 +19346,10 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(connect_v5_emptyid_assigned_id_emitted);
+    RUN_TEST(connect_v5_connack_scrubbed_from_tx_buf);
+#ifndef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf);
+#endif
     RUN_TEST(connect_v5_emptyid_assigned_id_survives_prop_pool_pressure);
     RUN_TEST(connect_v5_emptyid_clean0_accepted);
     RUN_TEST(unsubscribe_v5_reason_codes);

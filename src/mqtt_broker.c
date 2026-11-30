@@ -7777,9 +7777,8 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #ifdef WOLFMQTT_STATIC_MEMORY
     BrokerStaticOrphanSession* orphan = NULL;
     int had_static_session = 0;
-#else
-    int ack_len = 0;
 #endif
+    int ack_len = 0;
     /* [MQTT-3.2.2-2] Session Present is set when an accepted
      * CleanSession=0 connection resumes stored Session state for the
      * client_id. A resumed Session can carry subscriptions, queued and
@@ -8861,12 +8860,14 @@ send_connack:
     }
     rc = MqttEncode_ConnectAck(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc), &ack);
     if (rc > 0) {
-    #ifndef WOLFMQTT_STATIC_MEMORY
         ack_len = rc;
-    #endif
         WBLOG_INFO(broker, "broker: CONNACK send sock=%d code=%d", (int)bc->sock,
             ack.return_code);
         rc = MqttPacket_Write(&bc->client, bc->tx_buf, rc);
+        if (rc != MQTT_CODE_CONTINUE) {
+            /* A v5 CONNACK can carry the Assigned Client Identifier. */
+            BROKER_FORCE_ZERO(bc->tx_buf, (word32)ack_len);
+        }
     }
 
 #ifdef WOLFMQTT_V5
@@ -10214,6 +10215,7 @@ static int BrokerClient_ResumeConnAck(MqttBroker* broker, BrokerClient* bc)
     if (rc == MQTT_CODE_CONTINUE) {
         return rc;
     }
+    BROKER_FORCE_ZERO(bc->tx_buf, (word32)bc->connack_pending_len);
     if (rc != bc->connack_pending_len) {
         WBLOG_ERR(broker, "broker: CONNACK write failed sock=%d rc=%d",
             (int)bc->sock, rc);
@@ -10880,6 +10882,7 @@ check_timeouts:
                 (WOLFMQTT_BROKER_TIME_T)BROKER_CONNECT_TIMEOUT_SEC) {
             WBLOG_ERR(broker, "broker: CONNACK write timeout sock=%d",
                 (int)bc->sock);
+            BROKER_FORCE_ZERO(bc->tx_buf, (word32)bc->connack_pending_len);
             bc->connack_pending_len = 0;
             if (bc->connack_refused) {
                 bc->connack_refused = 0;
