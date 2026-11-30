@@ -5078,6 +5078,77 @@ TEST(qos2_publish_with_offline_durable_subscriber)
     MqttBroker_Free(&broker);
 }
 
+#if WOLFMQTT_MAX_QOS >= 2
+/* [MQTT-4.3.3-10] / MQTT 3.1.1 section 4.3.3: until PUBREL arrives the
+ * receiver must not deliver a QoS 2 PUBLISH with the same Packet Identifier
+ * again. When a persistent client takes over its own live connection, that
+ * awaiting-PUBREL state moves to the new connection, so the DUP retransmit
+ * is answered with PUBREC but not routed a second time. */
+TEST(qos2_dedup_survives_live_takeover)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte connect_sub[] = {
+        0x10, 0x0F, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x03, 'S', 'u', 'b'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x02
+    };
+    /* "Pub", CleanSession=0 */
+    static const byte connect_pub[] = {
+        0x10, 0x0F, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x03, 'P', 'u', 'b'
+    };
+    /* PUBLISH QoS 2, "x", packet id 7, payload "first" */
+    static const byte publish_x[] = {
+        0x34, 0x0A, 0x00, 0x01, 'x', 0x00, 0x07, 'f', 'i', 'r', 's', 't'
+    };
+    /* Same PUBLISH with DUP set */
+    static const byte publish_x_dup[] = {
+        0x3C, 0x0A, 0x00, 0x01, 'x', 0x00, 0x07, 'f', 'i', 'r', 's', 't'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, publish_x, sizeof(publish_x));
+    for (i = 0; i < 16 &&
+            count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+                MQTT_PACKET_TYPE_PUBLISH) == 0; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(2, publish_x_dup, sizeof(publish_x_dup));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    ASSERT_TRUE(g_clients[1].closed);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_MAX_QOS >= 2 */
+
 /* [MQTT-3.10.4-1] UNSUBSCRIBE removes the sender's own subscriptions only. A
  * client that never subscribed to "x" unsubscribes from it; A and B, which
  * did, must each still receive the next PUBLISH to "x". */
@@ -19711,6 +19782,9 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
     RUN_TEST(publish_larger_than_rx_buf_closes_without_ack);
     RUN_TEST(unsubscribe_does_not_remove_other_clients_subscription);
+#if WOLFMQTT_MAX_QOS >= 2
+    RUN_TEST(qos2_dedup_survives_live_takeover);
+#endif
     RUN_TEST(qos2_publish_with_offline_durable_subscriber);
 #ifdef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(static_orphan_drain_write_failure_scrubs_tx_buf);
