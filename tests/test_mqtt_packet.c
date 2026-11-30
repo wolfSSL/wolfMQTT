@@ -6633,6 +6633,35 @@ TEST(decode_unsuback_v5_too_many_reason_codes_rejected)
     ASSERT_NULL(ack.props);
 }
 
+/* MQTT 5.0 section 3.11.3: one reason code per Topic Filter. A count of
+ * 65537 must be rejected as too many, not narrowed to 16 bits (1) and
+ * accepted. Wire: UNSUBACK, Remaining Length 65540 (VBI 0x84 0x80 0x04),
+ * packet id 1, props_len 0, then 65537 Success codes. */
+TEST(decode_unsuback_v5_reason_code_count_not_truncated)
+{
+    static byte buf[1 + 3 + 3 + 65537];
+    MqttUnsubscribeAck ack;
+    int pos = 0;
+    int vbi;
+
+    XMEMSET(buf, 0, sizeof(buf));
+    buf[pos++] = 0xB0;
+    vbi = MqttEncode_Vbi(&buf[pos], 3 + 65537);
+    ASSERT_EQ(3, vbi);
+    pos += vbi;
+    buf[pos++] = 0x00;
+    buf[pos++] = 0x01;                         /* packet_id = 1 */
+    buf[pos++] = 0x00;                         /* props_len = 0 */
+    pos += 65537;                              /* Success codes */
+    ASSERT_EQ((int)sizeof(buf), pos);
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, MqttDecode_UnsubscribeAck(buf,
+        (int)sizeof(buf), &ack));
+    ASSERT_NULL(ack.props);
+}
+
 TEST(decode_unsuback_v5_reason_codes_survive_rx_buf_reuse)
 {
     byte buf[] = {
@@ -8442,6 +8471,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_unsuback_v5_reason_codes);
     RUN_TEST(decode_unsuback_v5_reason_codes_survive_rx_buf_reuse);
     RUN_TEST(decode_unsuback_v5_too_many_reason_codes_rejected);
+    RUN_TEST(decode_unsuback_v5_reason_code_count_not_truncated);
     RUN_TEST(decode_unsuback_v5_props_past_remain_len_rejected);
     RUN_TEST(decode_unsuback_v5_missing_props_len_rejected);
 #endif

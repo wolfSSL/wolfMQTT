@@ -3775,7 +3775,8 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
              * here would push rx_payload past this packet and underflow
              * reason_code_count to a huge word16. */
             byte* packet_end = &rx_buf[header_len + remain_len];
-            word16 rc_idx;
+            word32 rc_idx;
+            word32 rc_len;
 
             if (remain_len > MQTT_DATA_LEN_SIZE) {
                 word32 props_len = 0;
@@ -3809,13 +3810,13 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
             if (rx_payload > packet_end) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
-            unsubscribe_ack->reason_code_count =
-                (word16)(packet_end - rx_payload);
+            /* Count the codes at full width; narrowing first would wrap a
+             * count of 65536 or more and skip the checks below. */
+            rc_len = (word32)(packet_end - rx_payload);
 
             /* [MQTT-4.8.0-1] Reject reserved UNSUBACK reason codes, mirroring
              * the SUBACK path; free any decoded v5 props before returning. */
-            for (rc_idx = 0; rc_idx < unsubscribe_ack->reason_code_count;
-                    rc_idx++) {
+            for (rc_idx = 0; rc_idx < rc_len; rc_idx++) {
                 if (!MqttPacket_UnsubAckReasonCodeValid(rx_payload[rc_idx])) {
                     if (unsubscribe_ack->props != NULL) {
                         (void)MqttProps_Free(unsubscribe_ack->props);
@@ -3829,13 +3830,14 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
              * reader before the waiting thread looks at the codes. The ack
              * holds MAX_MQTT_TOPICS codes, so more cannot be represented and
              * reason_code_count must never exceed what is stored. */
-            if (unsubscribe_ack->reason_code_count > MAX_MQTT_TOPICS) {
+            if (rc_len > MAX_MQTT_TOPICS) {
                 if (unsubscribe_ack->props != NULL) {
                     (void)MqttProps_Free(unsubscribe_ack->props);
                     unsubscribe_ack->props = NULL;
                 }
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
+            unsubscribe_ack->reason_code_count = (word16)rc_len;
             XMEMSET(unsubscribe_ack->reason_codes_buf, 0,
                 sizeof(unsubscribe_ack->reason_codes_buf));
             XMEMCPY(unsubscribe_ack->reason_codes_buf, rx_payload,
