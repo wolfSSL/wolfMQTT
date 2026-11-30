@@ -7631,6 +7631,64 @@ TEST(publish_stream_cb_nonblock_resume_no_tail_drop)
 }
 #endif /* WOLFMQTT_NONBLOCK */
 
+#ifdef WOLFMQTT_NONBLOCK
+static int g_nb_wire_len;
+
+static int mock_net_write_count(void *context, const byte* buf, int buf_len,
+    int timeout_ms)
+{
+    (void)context; (void)buf; (void)timeout_ms;
+    if (buf_len > 0) {
+        g_nb_wire_len += buf_len;
+    }
+    return buf_len;
+}
+
+/* A nonblocking, non-callback PUBLISH whose buffer_len is the buffer capacity
+ * (larger than total_len) is complete once total_len payload bytes are sent,
+ * the length its Remaining Length was encoded from (MQTT 3.1.1 section
+ * 2.2.3). It must then report success and release the writer, not return
+ * MQTT_CODE_PUB_CONTINUE. Wire: 0x30, VBI 0xDB 0x04 (603), Topic "t", 600
+ * payload bytes. */
+TEST(publish_nonblock_buffer_len_above_total_len_completes)
+{
+    int rc;
+    int i;
+    MqttPublish publish;
+    static byte payload[800];
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_count;
+    test_net.read = mock_net_read;
+    g_nb_wire_len = 0;
+
+    XMEMSET(payload, 'F', sizeof(payload));
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_0;
+    publish.topic_name = "t";
+    publish.buffer = payload;
+    publish.total_len = 600;
+    publish.buffer_len = (word32)sizeof(payload);
+
+    rc = MQTT_CODE_PUB_CONTINUE;
+    for (i = 0; i < 20 && (rc == MQTT_CODE_CONTINUE ||
+            rc == MQTT_CODE_PUB_CONTINUE); i++) {
+        rc = MqttClient_Publish(&test_client, &publish);
+        if (g_nb_wire_len == 1 + 2 + 603) {
+            break;
+        }
+    }
+    ASSERT_EQ(1 + 2 + 603, g_nb_wire_len);
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(0, test_client.write.isActive);
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
 #ifndef WOLFMQTT_NONBLOCK
 static int g_count_wire_len;
 static int g_count_wire_guard;
@@ -12283,6 +12341,9 @@ void run_mqtt_client_tests(void)
     RUN_TEST(publish_header_fills_tx_buf_sends_payload);
 #ifndef WOLFMQTT_NONBLOCK
     RUN_TEST(publish_blocking_buffer_len_above_total_len_sends_total_len);
+#endif
+#ifdef WOLFMQTT_NONBLOCK
+    RUN_TEST(publish_nonblock_buffer_len_above_total_len_completes);
 #endif
     RUN_TEST(wait_message_qos0_publish_no_ack);
 #if WOLFMQTT_MAX_QOS >= 1

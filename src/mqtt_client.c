@@ -5017,11 +5017,12 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
              * Otherwise, MqttPacket_Write() will resume where it left off. */
             publish->buffer_pos += client->write.len;
 
-            /* Check if we are done sending publish message */
-            if (publish->buffer_pos < publish->buffer_len) {
+            /* Check if we are done sending publish message. The payload
+             * ends at total_len, which the Remaining Length counts. */
+            if (publish->buffer_pos < publish->total_len) {
             #ifdef WOLFMQTT_DEBUG_CLIENT
                 PRINTF("Publish Write: not done (%d remain)",
-                    publish->buffer_len - publish->buffer_pos);
+                    publish->total_len - publish->buffer_pos);
             #endif
                 return MQTT_CODE_PUB_CONTINUE;
             }
