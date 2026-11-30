@@ -2721,6 +2721,84 @@ TEST(broker_v5_retained_deferred_delete_frees_properties)
 }
 #endif
 
+#if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
+    (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
+/* [MQTT-3.3.1-5] a new RETAIN=1 PUBLISH replaces the retained message for its
+ * topic. A replacement whose payload exceeds BROKER_MAX_PAYLOAD_LEN cannot be
+ * stored, but the old message must still not be served in its place. P
+ * retains "a" on "r", then retains a BROKER_MAX_PAYLOAD_LEN + 1 byte payload;
+ * S then subscribes and must not receive the old frame (v3.1.1, RETAIN set
+ * [MQTT-3.3.1-9]): 0x31 0x04 0x00 0x01 'r' 'a'. */
+TEST(broker_retained_oversize_replacement_never_serves_stale)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int vbi_len;
+    size_t pos;
+    size_t n;
+    int found = 0;
+    static byte publish_big[BROKER_MAX_PAYLOAD_LEN + 16];
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* v3.1.1 PUBLISH QoS 0 RETAIN, Topic "r", payload "a" */
+    static const byte publish_a[] = { 0x31, 0x04, 0x00, 0x01, 'r', 'a' };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+
+    /* v3.1.1 PUBLISH QoS 0 RETAIN "r", Remaining Length = 3 (topic) +
+     * BROKER_MAX_PAYLOAD_LEN + 1 (payload of 'b'). */
+    n = 0;
+    publish_big[n++] = 0x31;
+    vbi_len = MqttEncode_Vbi(&publish_big[n],
+        (word32)(3 + BROKER_MAX_PAYLOAD_LEN + 1));
+    ASSERT_TRUE(vbi_len > 0);
+    n += (size_t)vbi_len;
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01; publish_big[n++] = 'r';
+    XMEMSET(&publish_big[n], 'b', BROKER_MAX_PAYLOAD_LEN + 1);
+    n += BROKER_MAX_PAYLOAD_LEN + 1;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(0, publish_a, sizeof(publish_a));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(0, publish_big, n);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    for (pos = 0; pos + sizeof(publish_a) <= g_clients[1].out_len; pos++) {
+        if (XMEMCMP(&g_clients[1].out_buf[pos], publish_a,
+                sizeof(publish_a)) == 0) {
+            found = 1;
+        }
+    }
+    ASSERT_FALSE(found);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif
+
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
 /* [MQTT-3.3.1-5] a new RETAIN=1 PUBLISH replaces the retained message for its
  * topic. When the broker cannot keep the new one (static builds bound the
@@ -19304,6 +19382,10 @@ int main(int argc, char** argv)
     RUN_TEST(broker_dyn_client_admission_cap);
 #endif
     RUN_TEST(connect_takeover_of_empty_persistent_session_reports_present);
+#if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
+    (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
+    RUN_TEST(broker_retained_oversize_replacement_never_serves_stale);
+#endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
     RUN_TEST(broker_v5_retained_delivery_keeps_properties);
     RUN_TEST(broker_v5_retained_replacement_never_serves_stale);

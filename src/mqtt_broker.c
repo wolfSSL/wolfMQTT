@@ -5705,6 +5705,11 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
             rc = MQTT_CODE_ERROR_OUT_OF_BUFFER;
         }
         else if (payload_len > BROKER_MAX_PAYLOAD_LEN) {
+            /* This message still replaces the one before it
+             * [MQTT-3.3.1-5], so that one must not be served in its place. */
+            WBLOG_ERR(broker, "broker: retained payload too large (max %d) "
+                "topic=%s", BROKER_MAX_PAYLOAD_LEN, BrokerLog_Sanitize(topic));
+            BrokerRetained_Delete(broker, topic);
             rc = MQTT_CODE_ERROR_OUT_OF_BUFFER;
         }
         if (rc == MQTT_CODE_SUCCESS) {
