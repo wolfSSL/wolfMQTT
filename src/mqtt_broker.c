@@ -5618,7 +5618,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
 #endif
 }
 
-#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_STATIC_MEMORY)
+#ifdef WOLFMQTT_STATIC_MEMORY
 static void BrokerRetained_Delete(MqttBroker* broker, const char* topic);
 #endif
 #ifdef WOLFMQTT_V5
