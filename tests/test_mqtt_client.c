@@ -2553,8 +2553,9 @@ static int mock_net_write_partial_then_block(void *context, const byte* buf,
 /* Abandoning a connection with MqttClient_NetDisconnect while a nonblocking
  * CONNECT is only partly written must not leave the serialized credentials
  * in tx_buf, nor received peer data in rx_buf, once the transport is gone.
- * With multiple threads the still-active write owns tx_buf, so NetDisconnect
- * leaves it and releasing the write with MqttClient_CancelMessage scrubs it. */
+ * With multiple threads this holds when the disconnecting thread owns the
+ * paused write; without thread identities the active write's owner keeps
+ * tx_buf and releasing it with MqttClient_CancelMessage scrubs it. */
 TEST(net_disconnect_scrubs_partial_connect_credentials)
 {
     int rc;
@@ -2596,8 +2597,8 @@ TEST(net_disconnect_scrubs_partial_connect_credentials)
             tx_clear = 0;
         }
     }
-#ifdef WOLFMQTT_MULTITHREAD
-    /* The active write's owner still holds tx_buf. */
+#if defined(WOLFMQTT_MULTITHREAD) && !defined(WOLFMQTT_THREAD_ID_T)
+    /* The owner of the active write cannot be identified; it keeps tx_buf. */
     ASSERT_FALSE(tx_clear);
 #else
     ASSERT_TRUE(tx_clear);

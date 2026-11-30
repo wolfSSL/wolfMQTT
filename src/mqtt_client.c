@@ -6850,14 +6850,27 @@ int MqttClient_NetDisconnect(MqttClient *client)
      * nonblocking CONNECT, can leave credentials in tx_buf or peer data in
      * rx_buf. Nothing on this connection can resume, so wipe both. With
      * multiple threads a buffer whose read or write is still active belongs
-     * to that operation's owner (lockRecv/lockSend, not lockClient), so it is
-     * left for MqttClient_CancelMessage, which scrubs it on release. */
+     * to that operation's owner (lockRecv/lockSend, not lockClient). It is
+     * wiped here when that owner is this thread, and otherwise left for
+     * MqttClient_CancelMessage, which scrubs it on release. */
 #ifdef WOLFMQTT_MULTITHREAD
     if (wm_SemLock(&client->lockClient) == 0) {
-        if (!client->write.isActive) {
+        if (!client->write.isActive
+        #ifdef WOLFMQTT_THREAD_ID_T
+            || (client->write_owner_valid &&
+                WOLFMQTT_THREAD_EQUAL(client->write_owner,
+                    WOLFMQTT_THREAD_SELF()))
+        #endif
+            ) {
             CLIENT_FORCE_ZERO(client->tx_buf, client->tx_buf_len);
         }
-        if (!client->read.isActive) {
+        if (!client->read.isActive
+        #ifdef WOLFMQTT_THREAD_ID_T
+            || (client->read_owner_valid &&
+                WOLFMQTT_THREAD_EQUAL(client->read_owner,
+                    WOLFMQTT_THREAD_SELF()))
+        #endif
+            ) {
             CLIENT_FORCE_ZERO(client->rx_buf, client->rx_buf_len);
         }
         wm_SemUnlock(&client->lockClient);
