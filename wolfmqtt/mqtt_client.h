@@ -132,8 +132,11 @@ struct _MqttClient;
                             name / len is provided and valid.
  *  \param      msg_done    If non-zero value then we have received the entire
                             message and payload.
- *  \return     MQTT_CODE_SUCCESS to remain connected (other values will cause
-                net disconnect - see enum MqttPacketResponseCodes)
+ *  \return     MQTT_CODE_SUCCESS to continue. Any other value is returned
+                to the caller of MqttClient_WaitMessage, and the connected
+                flag is cleared if payload bytes remain unread. The library
+                does not close the transport; the application must call
+                MqttClient_NetDisconnect (see enum MqttPacketResponseCodes)
  */
 typedef int (*MqttMsgCb)(struct _MqttClient *client, MqttMessage *message,
     byte msg_new, byte msg_done);
