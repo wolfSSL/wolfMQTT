@@ -11694,6 +11694,7 @@ TEST(wait_message_nonblock_returns_continue_for_deferred_ping)
      * visible liveness handoff that the blocking build deliberately hides. */
     test_client.keep_alive_sec = 3600;
     test_client.last_tx_time = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_ping_sent = test_client.last_tx_time;
     test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
 
     rc = MqttClient_WaitMessage(&test_client, 0);
@@ -11705,6 +11706,41 @@ TEST(wait_message_nonblock_returns_continue_for_deferred_ping)
 
     /* Restore so the state machine is clean for later assertions. */
     test_client.keep_alive_ping.stat.write = MQTT_MSG_BEGIN;
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
+/* MQTT 3.1.1 and 5.0 section 3.1.2.10: a Client that does not receive a
+ * PINGRESP within a reasonable time should close the Network Connection. An
+ * auto keep-alive PINGREQ sent two Keep Alive periods ago with no PINGRESP
+ * since must end the connection, not return MQTT_CODE_CONTINUE forever. */
+TEST(wait_message_nonblock_expired_keepalive_ping_disconnects)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(1, g_disconnect_calls);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
 }
 #endif /* WOLFMQTT_NONBLOCK */
 
@@ -12451,6 +12487,7 @@ void run_mqtt_client_tests(void)
     RUN_TEST(wait_message_resumes_inflight_ping);
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_nonblock_returns_continue_for_deferred_ping);
+    RUN_TEST(wait_message_nonblock_expired_keepalive_ping_disconnects);
 #endif
     RUN_TEST(connect_arms_keepalive_and_disconnect_disarms);
     RUN_TEST(connect_refused_leaves_keepalive_disarmed);

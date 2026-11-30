@@ -6453,6 +6453,21 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
      * Drive it to completion here so a later ping is not entered with stale
      * state, which would skip the PINGREQ and stretch the real ping interval. */
     if (client->keep_alive_ping.stat.write != MQTT_MSG_BEGIN) {
+        /* A nonblocking wait never times out on its own. MQTT 3.1.1 and 5.0
+         * section 3.1.2.10: with no PINGRESP a full Keep Alive period after
+         * the PINGREQ, close the Network Connection. */
+        now = WOLFMQTT_GET_TIME_S();
+        if (now < client->keep_alive_ping_sent) {
+            /* Clock stepped backward: re-baseline instead of expiring. */
+            client->keep_alive_ping_sent = now;
+        }
+        else if (now - client->keep_alive_ping_sent >=
+                (word32)client->keep_alive_sec) {
+            (void)MqttClient_CancelMessage(client,
+                (MqttObject*)&client->keep_alive_ping);
+            (void)MqttClient_NetDisconnect_Wait(client);
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+        }
         rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
         if (rc == MQTT_CODE_ERROR_TIMEOUT) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
@@ -6514,6 +6529,7 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
     elapsed = now - client->last_tx_time;
     if (elapsed >= threshold) {
         /* MqttPacket_Write refreshes last_tx_time as the PINGREQ is sent. */
+        client->keep_alive_ping_sent = now;
         rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
         if (rc == MQTT_CODE_ERROR_TIMEOUT) {
             /* No PINGRESP within cmd_timeout_ms: the link is unresponsive, not

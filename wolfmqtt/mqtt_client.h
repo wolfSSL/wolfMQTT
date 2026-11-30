@@ -616,6 +616,10 @@ typedef struct _MqttClient {
     /* Request object for MqttClient_Ping. Separate from msg, which every
      * read resets, because its pending response stays linked while waiting. */
     MqttPing ping;
+#ifndef WOLFMQTT_NO_TIME
+    /* WOLFMQTT_GET_TIME_S() when the auto keep-alive PINGREQ was sent */
+    word32 keep_alive_ping_sent;
+#endif
 } MqttClient;
 
 #ifdef WOLFMQTT_SN
