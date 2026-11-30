@@ -648,8 +648,11 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
         MqttClient_Flags(client, 0, MQTT_CLIENT_FLAG_IS_TLS);
         rc = wolfSSL_connect(client->tls.ssl);
         if (rc != WOLFSSL_SUCCESS) {
+            /* Keep IS_TLS while the handshake is only paused (WANT_READ or
+             * WANT_WRITE) so nothing written meanwhile goes out in plaintext
+             * on the connected socket. A hard failure clears it in
+             * MqttSocket_Disconnect below. */
             rc = MQTT_CODE_ERROR_TLS_CONNECT;
-            MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_TLS, 0);
             goto exit;
         }
 
