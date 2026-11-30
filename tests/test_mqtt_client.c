@@ -3320,6 +3320,59 @@ TEST(connect_accepted_connack_rejects_illegal_retain_available)
 }
 #endif /* WOLFMQTT_V5 */
 
+/* MQTT 3.1.1 section 3.9.3 [MQTT-3.9.3-1]: SUBACK carries one return code per
+ * Topic Filter, but only MAX_MQTT_TOPICS of them are kept and checked. A
+ * SUBSCRIBE with more filters must be refused up front instead of reporting
+ * success while a rejection past that index goes unseen. SUBACK fixture:
+ * 0x90, Remaining Length 2 + MAX_MQTT_TOPICS + 1, packet id 0x002F,
+ * MAX_MQTT_TOPICS codes of 0x00, then 0x80 (failure) for the last filter. */
+TEST(subscribe_topic_count_above_max_rejected)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topics[MAX_MQTT_TOPICS + 1];
+    int pos = 0;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    g_frames_written = 0;
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    g_canned_buf[pos++] = 0x90;
+    g_canned_buf[pos++] = (byte)(2 + MAX_MQTT_TOPICS + 1);
+    g_canned_buf[pos++] = 0x00;
+    g_canned_buf[pos++] = 0x2F;
+    for (i = 0; i < MAX_MQTT_TOPICS; i++) {
+        g_canned_buf[pos++] = 0x00;
+    }
+    g_canned_buf[pos++] = 0x80;
+    g_canned_len = pos;
+    g_canned_pos = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(topics, 0, sizeof(topics));
+    for (i = 0; i < MAX_MQTT_TOPICS + 1; i++) {
+        topics[i].topic_filter = "t";
+        topics[i].qos = MQTT_QOS_0;
+    }
+    subscribe.packet_id = 0x2F;
+    subscribe.topic_count = MAX_MQTT_TOPICS + 1;
+    subscribe.topics = topics;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+
+    ASSERT_NE(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_EQ(0, g_frames_written);
+}
+
 /* A broker that rejects a subscription returns a SUBACK whose
  * per-topic return code has the high bit set (0x80 in v3.1.1, any reason
  * code >= 0x80 in v5). MqttClient_Subscribe must surface this as
@@ -12174,6 +12227,7 @@ void run_mqtt_client_tests(void)
     RUN_TEST(subscribe_null_client);
     RUN_TEST(subscribe_null_subscribe);
     RUN_TEST(subscribe_broker_rejection_returns_subscribe_rejected);
+    RUN_TEST(subscribe_topic_count_above_max_rejected);
 #if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
     RUN_TEST(ping_pending_response_survives_suback_read);
 #endif

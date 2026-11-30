@@ -5581,6 +5581,11 @@ int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
     if (client == NULL || subscribe == NULL) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
+    /* [MQTT-3.9.3-1] SUBACK returns one code per Topic Filter, and the ack
+     * keeps and checks at most MAX_MQTT_TOPICS of them. */
+    if (subscribe->topic_count > MAX_MQTT_TOPICS) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+    }
 
     /* [MQTT-3.1.0-1] CONNECT must be the first packet on the connection. */
     rc = MqttClient_CheckSendAllowed(client);
