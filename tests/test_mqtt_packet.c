@@ -4836,6 +4836,97 @@ TEST(decode_connect_v5_props_freed_on_client_id_error)
  * MqttDecode_Subscribe (broker-side)
  * ============================================================================ */
 
+/* Build a v3.1.1 SUBSCRIBE (MQTT 3.1.1 section 3.8) or UNSUBSCRIBE (section
+ * 3.10) with n one-letter Topic Filters and Packet Identifier 1. SUBSCRIBE
+ * filters carry a Requested QoS byte of 0. Returns the frame length. */
+static int build_v311_filter_packet(byte* out, int is_subscribe, int n)
+{
+    int pos = 0;
+    int i;
+    int remain = 2 + n * (is_subscribe ? 4 : 3);
+
+    out[pos++] = is_subscribe ? 0x82 : 0xA2;
+    pos += MqttEncode_Vbi(&out[pos], (word32)remain);
+    out[pos++] = 0x00;
+    out[pos++] = 0x01;
+    for (i = 0; i < n; i++) {
+        out[pos++] = 0x00;
+        out[pos++] = 0x01;
+        out[pos++] = (byte)('a' + i);
+        if (is_subscribe) {
+            out[pos++] = 0x00;
+        }
+    }
+    return pos;
+}
+
+/* The decoder fills at most MAX_MQTT_TOPICS caller entries. One more filter
+ * than that must fail without writing past them: the entry after the last
+ * one is a 0xA5 sentinel that must survive. */
+TEST(decode_subscribe_topic_count_bound)
+{
+    byte rx_buf[8 + (MAX_MQTT_TOPICS + 1) * 4];
+    MqttTopic t[MAX_MQTT_TOPICS + 1];
+    MqttSubscribe sub;
+    byte sentinel[sizeof(MqttTopic)];
+    int len;
+    int rc;
+
+    XMEMSET(sentinel, 0xA5, sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 1, MAX_MQTT_TOPICS);
+    XMEMSET(&sub, 0, sizeof(sub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    sub.topics = t;
+    rc = MqttDecode_Subscribe(rx_buf, len, &sub);
+    ASSERT_EQ(len, rc);
+    ASSERT_EQ(MAX_MQTT_TOPICS, sub.topic_count);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 1, MAX_MQTT_TOPICS + 1);
+    XMEMSET(&sub, 0, sizeof(sub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    sub.topics = t;
+    rc = MqttDecode_Subscribe(rx_buf, len, &sub);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_TRUE(sub.topic_count <= MAX_MQTT_TOPICS);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+}
+
+TEST(decode_unsubscribe_topic_count_bound)
+{
+    byte rx_buf[8 + (MAX_MQTT_TOPICS + 1) * 3];
+    MqttTopic t[MAX_MQTT_TOPICS + 1];
+    MqttUnsubscribe unsub;
+    byte sentinel[sizeof(MqttTopic)];
+    int len;
+    int rc;
+
+    XMEMSET(sentinel, 0xA5, sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 0, MAX_MQTT_TOPICS);
+    XMEMSET(&unsub, 0, sizeof(unsub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    unsub.topics = t;
+    rc = MqttDecode_Unsubscribe(rx_buf, len, &unsub);
+    ASSERT_EQ(len, rc);
+    ASSERT_EQ(MAX_MQTT_TOPICS, unsub.topic_count);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 0, MAX_MQTT_TOPICS + 1);
+    XMEMSET(&unsub, 0, sizeof(unsub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    unsub.topics = t;
+    rc = MqttDecode_Unsubscribe(rx_buf, len, &unsub);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_TRUE(unsub.topic_count <= MAX_MQTT_TOPICS);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+}
+
 #ifdef WOLFMQTT_BROKER
 /* Hand-built v3.1.1 SUBSCRIBE wire buffer serves as an independent oracle.
  * Wire: type|flags=0x82, remaining=6, packet_id=0x0001, topic_len=0x0001,
@@ -8209,6 +8300,8 @@ void run_mqtt_packet_tests(void)
 
     /* MqttDecode_Subscribe */
     RUN_TEST(decode_subscribe_v311_single_topic);
+    RUN_TEST(decode_subscribe_topic_count_bound);
+    RUN_TEST(decode_unsubscribe_topic_count_bound);
     RUN_TEST(decode_subscribe_v311_qos3_rejected);
     RUN_TEST(decode_subscribe_v311_options_reserved_bits_qos0_rejected);
     RUN_TEST(decode_subscribe_v311_options_reserved_bits_qos1_rejected);
