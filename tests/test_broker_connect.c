@@ -5559,6 +5559,95 @@ TEST(publish_larger_than_rx_buf_closes_without_ack)
 }
 
 #ifdef WOLFMQTT_STATIC_MEMORY
+/* Build a v3.1.1 frame carrying one n-byte topic of 't' (MQTT 3.1.1 sections
+ * 3.3 and 3.8): a QoS 0 PUBLISH with payload "p", or a SUBSCRIBE (packet id
+ * 1) for that filter at QoS 1. Returns the frame length. */
+static size_t build_static_topic_frame(byte* out, int is_subscribe, int n)
+{
+    size_t pos = 0;
+    int vbi;
+
+    out[pos++] = is_subscribe ? 0x82 : 0x30;
+    vbi = MqttEncode_Vbi(&out[pos],
+        (word32)(is_subscribe ? (2 + 2 + n + 1) : (2 + n + 1)));
+    pos += (size_t)vbi;
+    if (is_subscribe) {
+        out[pos++] = 0x00;
+        out[pos++] = 0x01;
+    }
+    out[pos++] = (byte)(n >> 8);
+    out[pos++] = (byte)(n & 0xFF);
+    XMEMSET(&out[pos], 't', (size_t)n);
+    pos += (size_t)n;
+    out[pos++] = is_subscribe ? 0x01 : 'p';
+    return pos;
+}
+
+/* The static broker copies a PUBLISH Topic Name into a BROKER_MAX_TOPIC_LEN
+ * stack buffer with its NUL. A Topic Name of exactly BROKER_MAX_TOPIC_LEN
+ * bytes must be refused (the publisher closed, nothing delivered); one byte
+ * shorter is delivered to a subscriber of that exact topic. */
+TEST(static_publish_topic_length_boundary)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[BROKER_MAX_TOPIC_LEN + 16];
+    size_t len;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_q[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'Q'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_TOPIC_LEN - 1);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    len = build_static_topic_frame(frame, 0, BROKER_MAX_TOPIC_LEN);
+    mock_client_input_append(1, frame, len);
+    for (i = 0; i < 8 && !g_clients[1].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[1].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    mock_client_input_append(2, connect_q, sizeof(connect_q));
+    len = build_static_topic_frame(frame, 0, BROKER_MAX_TOPIC_LEN - 1);
+    mock_client_input_append(2, frame, len);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_FALSE(g_clients[2].closed);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_STATIC_MEMORY */
+
+#ifdef WOLFMQTT_STATIC_MEMORY
 /* A queued PUBLISH drained to a reconnecting persistent subscriber must not
  * stay in its tx_buf when the write fails, as on the other static send paths.
  * S subscribes to "x" at QoS 1 and disconnects; P publishes "ZQXJ" at QoS 1
@@ -20066,6 +20155,9 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_publish_with_offline_durable_subscriber);
 #ifdef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(static_orphan_drain_write_failure_scrubs_tx_buf);
+#endif
+#ifdef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(static_publish_topic_length_boundary);
 #endif
     RUN_TEST(qos2_publish_then_abrupt_close_offline_subscriber);
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
