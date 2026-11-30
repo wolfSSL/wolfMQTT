@@ -10731,6 +10731,32 @@ TEST(wait_message_blocking_timeout_mid_body_fails_connection)
         MQTT_CLIENT_FLAG_IS_CONNECTED));
 }
 
+/* Same for a timeout partway through a streamed payload larger than rx_buf:
+ * the rest of the payload would be read as packets. Wire: v3.1.1 QoS 0
+ * PUBLISH, Remaining Length 403 (VBI 0x93 0x03), Topic "a", 400 payload
+ * bytes; only the first 300 stream bytes arrive before the timeout. */
+TEST(wait_message_blocking_timeout_mid_payload_fails_connection)
+{
+    static byte frame[2 + 3 + 400];
+    int rc;
+
+    frame[0] = 0x30;
+    frame[1] = 0x93;
+    frame[2] = 0x03;
+    frame[3] = 0x00;
+    frame[4] = 0x01;
+    frame[5] = 'a';
+    XMEMSET(&frame[6], 'p', sizeof(frame) - 6);
+
+    rc = run_wait_timeout_after(frame, 300);
+
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST));
+}
+
 /* A timeout before any byte of a packet arrives is an ordinary idle wait and
  * leaves the connection up. */
 TEST(wait_message_blocking_idle_timeout_keeps_connection)
@@ -12538,6 +12564,7 @@ void run_mqtt_client_tests(void)
 #else
     RUN_TEST(wait_message_blocking_timeout_mid_header_fails_connection);
     RUN_TEST(wait_message_blocking_timeout_mid_body_fails_connection);
+    RUN_TEST(wait_message_blocking_timeout_mid_payload_fails_connection);
     RUN_TEST(wait_message_blocking_idle_timeout_keeps_connection);
 #endif
     RUN_TEST(wait_message_reads_each_packet_once);

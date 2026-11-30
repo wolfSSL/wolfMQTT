@@ -4880,6 +4880,17 @@ static int MqttClient_Publish_ReadPayload(MqttClient* client,
                 if (rc == 0) {
                     rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
                 }
+            #ifndef WOLFMQTT_NONBLOCK
+                /* A blocking read cannot resume the payload: its unread rest
+                 * would be parsed as packets (MQTT 3.1.1 section 2.2.3), so
+                 * any failure, a timeout included, loses the stream. */
+                if (rc < 0) {
+                    if (rc == MQTT_CODE_ERROR_TIMEOUT) {
+                        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                    }
+                    MqttClient_Publish_AbandonPayload(client, 0);
+                }
+            #endif
                 if (rc < 0) {
                     break;
                 }
