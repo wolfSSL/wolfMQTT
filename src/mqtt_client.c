@@ -5040,21 +5040,23 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
             publish->intBuf_pos += publish->intBuf_len;
             publish->intBuf_len = 0;
 
-            /* Check if we are done sending publish message */
-            if (publish->intBuf_pos >= publish->buffer_len) {
+            /* Check if we are done sending publish message. The payload
+             * ends at total_len, which the Remaining Length counts; buffer_len
+             * may be the larger buffer capacity (MQTT 3.1.1 section 2.2.3). */
+            if (publish->intBuf_pos >= publish->total_len) {
                 rc = MQTT_CODE_SUCCESS;
                 break;
             }
 
             /* Build packet payload to send */
-            client->write.len = (publish->buffer_len - publish->intBuf_pos);
+            client->write.len = (publish->total_len - publish->intBuf_pos);
             if (client->write.len > client->tx_buf_len) {
                 client->write.len = client->tx_buf_len;
             }
             publish->intBuf_len = client->write.len;
             XMEMCPY(client->tx_buf, &publish->buffer[publish->intBuf_pos],
                 client->write.len);
-        } while (publish->intBuf_pos < publish->buffer_len);
+        } while (publish->intBuf_pos < publish->total_len);
     #endif
 
         if (rc >= 0) {
