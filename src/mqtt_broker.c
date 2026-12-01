@@ -6478,6 +6478,12 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
             delay_sec = bc->session_expiry_sec;
         }
     #endif
+        /* [MQTT-3.1.2-8] The clock counts whole seconds and the connection
+         * ended somewhere within the current one, so a non-zero delay waits
+         * one extra tick: the Will is then never published early. */
+        if (delay_sec > 0 && delay_sec < 0xFFFFFFFFu) {
+            delay_sec++;
+        }
         /* Saturate rather than wrap: on a 32-bit WOLFMQTT_BROKER_TIME_T a
          * huge Will Delay could push now+delay below now and make the sweep
          * fire the Will immediately. */

@@ -9046,6 +9046,71 @@ TEST(disconnect_v5_reason_error_publishes_will)
     ASSERT_TRUE(closed);
 }
 
+/* [MQTT-3.1.2-8] A delayed Will is published only after the Will Delay
+ * Interval has passed. The broker clock counts whole seconds, so a
+ * connection lost at t=100 (anywhere within that second) has a Will Delay of
+ * 2 elapsed for certain only at t=103; at t=102 as little as 1 s may have
+ * passed. Wire: v5 CONNECT, Will Flag and Clean Start, Session Expiry 300,
+ * ClientId "P", Will Delay 2, Will Topic "lwt", Will Payload "bye". */
+TEST(will_delay_never_published_early)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    static const byte pub_connect[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[1].read_err = 1;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[1].closed);
+
+    g_broker_time_s = 102;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    g_broker_time_s = 103;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+}
+
 /* Connect a v3.1.1 subscriber to "lwt" and a v5 client "P" with a Will on
  * "lwt", then take over "P" from a second v5 connection. Returns the number
  * of PUBLISH packets the subscriber received by the time the Will Delay of
@@ -16028,8 +16093,9 @@ TEST(pending_will_publish_time_uses_min_of_delay_and_session_expiry)
     ASSERT_TRUE(pw != NULL);
     /* Pre-fix, BrokerPendingWill_Add computed publish_time from
      * will_delay_sec alone (now + 3600); Session Expiry was never
-     * consulted. */
-    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)30, pw->publish_time);
+     * consulted. The deadline is the 30 s Session Expiry plus the one-tick
+     * round-up that keeps a whole-second clock from firing early. */
+    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)(30 + 1), pw->publish_time);
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -16176,8 +16242,9 @@ TEST(will_delay_interval_capped)
     }
     ASSERT_TRUE(pw != NULL);
     /* 4600 exceeds the 3600 cap; with mock time pinned at 0 and an infinite
-     * Session Expiry the publish time is the clamped delay. */
-    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)BROKER_MAX_WILL_DELAY_SEC,
+     * Session Expiry the publish time is the clamped delay plus the one-tick
+     * round-up that keeps a whole-second clock from firing early. */
+    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)BROKER_MAX_WILL_DELAY_SEC + 1,
         pw->publish_time);
 
     MqttBroker_Stop(&broker);
@@ -21062,6 +21129,7 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_reason_0_discards_will);
     RUN_TEST(disconnect_v5_reason_4_publishes_will);
     RUN_TEST(disconnect_v5_reason_error_publishes_will);
+    RUN_TEST(will_delay_never_published_early);
     RUN_TEST(takeover_v5_zero_will_delay_publishes_will);
     RUN_TEST(takeover_v5_own_will_not_sent_after_disconnect);
 #if !defined(WOLFMQTT_STATIC_MEMORY) && WOLFMQTT_MAX_QOS >= 1
