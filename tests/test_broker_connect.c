@@ -9894,6 +9894,160 @@ TEST(disconnect_v5_props_over_count_discards_will)
 }
 #endif /* WOLFMQTT_BROKER_WILL */
 
+/* Subscriptions held for ClientId client_id, live or orphaned. */
+static int count_subs_for(MqttBroker* broker, const char* client_id)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (broker->subs[i].in_use &&
+                XSTRCMP(broker->subs[i].client_id, client_id) == 0) {
+            n++;
+        }
+    }
+#else
+    BrokerSub* sub;
+    for (sub = broker->subs; sub != NULL; sub = sub->next) {
+        if (sub->client_id != NULL &&
+                XSTRCMP(sub->client_id, client_id) == 0) {
+            n++;
+        }
+    }
+#endif
+    return n;
+}
+
+/* Connect v5 ClientId "P" with Session Expiry conn_expiry (0 sends no
+ * Property), subscribe to "x", then send DISCONNECT Reason 0x00 carrying a
+ * Session Expiry Interval of disc_expiry followed by MQTT_MAX_PROPS User
+ * Properties, one more Property than the decoder keeps. Reports the
+ * subscriptions "P" still holds and whether the broker sent a DISCONNECT
+ * (and its Reason Code). */
+static int disconnect_v5_over_count_expiry(word32 conn_expiry,
+    word32 disc_expiry, int* subs_left, int* disc_reason)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte disconnect[24 + 7 * MQTT_MAX_PROPS];
+    static const byte one_prop[] = { 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v' };
+    byte connect[24];
+    byte props_vbi[4];
+    byte remain_vbi[4];
+    int props_len;
+    int props_vbi_len;
+    int remain_vbi_len;
+    int pos = 0;
+    int cpos = 0;
+    int i;
+    static const byte subscribe[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x00
+    };
+
+    /* v5 CONNECT, Clean Start 1, Keep Alive 60, ClientId "P" */
+    connect[cpos++] = 0x10;
+    connect[cpos++] = (byte)(conn_expiry != 0 ? 0x13 : 0x0E);
+    connect[cpos++] = 0x00; connect[cpos++] = 0x04;
+    connect[cpos++] = 'M'; connect[cpos++] = 'Q';
+    connect[cpos++] = 'T'; connect[cpos++] = 'T';
+    connect[cpos++] = 0x05;
+    connect[cpos++] = 0x02;
+    connect[cpos++] = 0x00; connect[cpos++] = 0x3C;
+    if (conn_expiry != 0) {
+        connect[cpos++] = 0x05;
+        connect[cpos++] = 0x11;
+        connect[cpos++] = (byte)(conn_expiry >> 24);
+        connect[cpos++] = (byte)(conn_expiry >> 16);
+        connect[cpos++] = (byte)(conn_expiry >> 8);
+        connect[cpos++] = (byte)conn_expiry;
+    }
+    else {
+        connect[cpos++] = 0x00;
+    }
+    connect[cpos++] = 0x00; connect[cpos++] = 0x01; connect[cpos++] = 'P';
+
+    /* MQTT 5.0 section 3.14: Reason Code, Property Length, Properties. */
+    props_len = 5 + MQTT_MAX_PROPS * (int)sizeof(one_prop);
+    props_vbi_len = MqttEncode_Vbi(props_vbi, (word32)props_len);
+    remain_vbi_len = MqttEncode_Vbi(remain_vbi,
+        (word32)(1 + props_vbi_len + props_len));
+    disconnect[pos++] = 0xE0;
+    XMEMCPY(&disconnect[pos], remain_vbi, (size_t)remain_vbi_len);
+    pos += remain_vbi_len;
+    disconnect[pos++] = 0x00;
+    XMEMCPY(&disconnect[pos], props_vbi, (size_t)props_vbi_len);
+    pos += props_vbi_len;
+    disconnect[pos++] = 0x11; /* Session Expiry Interval, Four Byte Integer */
+    disconnect[pos++] = (byte)(disc_expiry >> 24);
+    disconnect[pos++] = (byte)(disc_expiry >> 16);
+    disconnect[pos++] = (byte)(disc_expiry >> 8);
+    disconnect[pos++] = (byte)disc_expiry;
+    for (i = 0; i < MQTT_MAX_PROPS; i++) {
+        XMEMCPY(&disconnect[pos], one_prop, sizeof(one_prop));
+        pos += (int)sizeof(one_prop);
+    }
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect, (size_t)cpos);
+    mock_client_input_append(0, subscribe, sizeof(subscribe));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (count_subs_for(&broker, "P") != 1) {
+        MqttBroker_Stop(&broker);
+        MqttBroker_Free(&broker);
+        return -1;
+    }
+    g_clients[0].out_len = 0;
+    mock_client_input_append(0, disconnect, (size_t)pos);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    *subs_left = count_subs_for(&broker, "P");
+    *disc_reason = -1;
+    if (g_clients[0].out_len >= 3 && g_clients[0].out_buf[0] == 0xE0) {
+        *disc_reason = g_clients[0].out_buf[2];
+    }
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return 0;
+}
+
+/* MQTT 5.0 section 3.14.2.2.2: the DISCONNECT Session Expiry Interval
+ * replaces the CONNECT value. It must still be applied when the DISCONNECT
+ * carries more Properties than MQTT_MAX_PROPS: 0 ends the Session, and a
+ * change from 0 to non-zero is a Protocol Error [MQTT-3.14.2-1]. */
+TEST(disconnect_v5_props_over_count_applies_session_expiry)
+{
+    int subs_left = -1;
+    int reason = -1;
+
+    /* 60 -> 0: the Session and its subscription end. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(60, 0, &subs_left,
+        &reason));
+    ASSERT_EQ(0, subs_left);
+    ASSERT_EQ(-1, reason);
+
+    /* 60 -> 120: the Session is kept. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(60, 120, &subs_left,
+        &reason));
+    ASSERT_EQ(1, subs_left);
+    ASSERT_EQ(-1, reason);
+
+    /* 0 -> 30: Protocol Error, and the Session still ends. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(0, 30, &subs_left,
+        &reason));
+    ASSERT_EQ(MQTT_REASON_PROTOCOL_ERR, reason);
+    ASSERT_EQ(0, subs_left);
+}
+
 #ifndef WOLFMQTT_DYN_PROP
 /* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
  * topic, leave the shared property pool one slot short of the publisher's
@@ -21674,6 +21828,7 @@ int main(int argc, char** argv)
     RUN_TEST(takeover_v5_clean_start_publishes_will);
     RUN_TEST(takeover_v5_zero_session_expiry_publishes_will);
     RUN_TEST(disconnect_v5_props_over_count_discards_will);
+    RUN_TEST(disconnect_v5_props_over_count_applies_session_expiry);
 #ifndef WOLFMQTT_DYN_PROP
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_0_discards_will);
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_4_publishes_will);
