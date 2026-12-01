@@ -2071,7 +2071,9 @@ WOLFMQTT_LOCAL int BrokerOutPub_DecodeProps(BrokerOutPub* e, const byte* buf,
 
 /* MQTT 5.0 section 3.3.2.3.3: has the copy's Message Expiry Interval passed?
  * Time is in whole seconds, so an explicit zero interval has passed once a
- * second has: a copy whose delivery starts at once still goes out. */
+ * second has: a copy whose delivery starts at once still goes out. A
+ * non-zero interval has passed for certain only once the elapsed count
+ * exceeds it, since enq_time is truncated to its second. */
 static int BrokerOutPub_Expired(const BrokerOutPub* e,
     WOLFMQTT_BROKER_TIME_T now)
 {
@@ -2084,7 +2086,7 @@ static int BrokerOutPub_Expired(const BrokerOutPub* e,
     if (e->expiry_sec == 0) {
         return (elapsed > 0) ? 1 : 0;
     }
-    return (elapsed >= e->expiry_sec) ? 1 : 0;
+    return (elapsed > e->expiry_sec) ? 1 : 0;
 }
 
 /* Free a single queue entry (topic, payload, props, the entry itself). */
@@ -3137,7 +3139,7 @@ static int BrokerStaticOutPub_Expired(const BrokerStaticOutPub* entry,
     if (entry->expiry_sec == 0) {
         return (elapsed > 0) ? 1 : 0;
     }
-    return (elapsed >= entry->expiry_sec) ? 1 : 0;
+    return (elapsed > entry->expiry_sec) ? 1 : 0;
 }
 
 static void BrokerStaticOrphan_RemoveExpiredQueued(
@@ -5607,7 +5609,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
          * clock step reads as "not expired" instead of wrapping huge. */
         if (rm->in_use && rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec) {
+            (now - rm->store_time) > rm->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(rm->topic));
             BrokerRetained_PersistExpired(broker, rm->topic);
@@ -5627,7 +5629,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
         BrokerRetainedMsg* next = cur->next;
         if (cur->expiry_sec > 0 &&
             now >= cur->store_time &&
-            (now - cur->store_time) >= cur->expiry_sec) {
+            (now - cur->store_time) > cur->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(cur->topic));
             BrokerRetained_PersistExpired(broker, cur->topic);
@@ -6808,7 +6810,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
         /* Skip expired messages (now >= store_time guards clock rollback) */
         if (rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec) {
+            (now - rm->store_time) > rm->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(rm->topic));
             BrokerRetained_PersistExpired(broker, rm->topic);
@@ -6950,7 +6952,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
         if (rm->pending_delete ||
             (rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec)) {
+            (now - rm->store_time) > rm->expiry_sec)) {
             /* A pending_delete node already had its record retired by
              * BrokerRetained_Delete; expiry has to retire its own. Done ahead
              * of the deferral below so the flag keeps that one meaning. */

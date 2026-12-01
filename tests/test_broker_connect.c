@@ -3004,6 +3004,74 @@ TEST(broker_v5_retain_as_published_forwards_retain_flag)
 #endif /* WOLFMQTT_V5 */
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
+/* Store a retained v5 PUBLISH on "r" with Message Expiry 2 at t=100, then
+ * subscribe at t=sub_at and return how many PUBLISH packets arrive. */
+static int retained_expiry_delivered_at(unsigned long sub_at)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int n;
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* v5 PUBLISH QoS 0 RETAIN "r", Properties: Message Expiry Interval 2,
+     * payload "p". Remaining Length 3 + 1 + 5 + 1 = 10. */
+    static const byte publish_r[] = {
+        0x31, 0x0A, 0x00, 0x01, 'r',
+        0x05, 0x02, 0x00, 0x00, 0x00, 0x02,
+        'p'
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    g_clients_active = 1;
+    mock_client_input_append(0, connect_p, sizeof(connect_p));
+    mock_client_input_append(0, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_broker_time_s = sub_at;
+    g_clients_active = 2;
+    mock_client_input_append(1, connect_s, sizeof(connect_s));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    n = count_packets_of_type(g_clients[1].out_buf, g_clients[1].out_len,
+        MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return n;
+}
+
+/* [MQTT-3.3.2-5] A retained message is served until its Message Expiry
+ * Interval has passed. Stored within t=100 with an interval of 2, it has
+ * expired for certain only at t=103 on the whole-second clock. */
+TEST(broker_v5_retained_not_expired_at_interval)
+{
+    ASSERT_EQ(1, retained_expiry_delivered_at(102));
+    ASSERT_EQ(0, retained_expiry_delivered_at(103));
+}
+#endif
+
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
 /* MQTT 5.0 section 1.2: Properties are part of the Application Message, and
  * [MQTT-3.3.2-17] (User Properties) / section 3.3.2.3 require the Server to
  * forward them unaltered, including when it delivers a retained message to a
@@ -11082,6 +11150,18 @@ TEST(queued_publish_expired_before_delivery_dropped)
     long wire_expiry;
 
     ASSERT_EQ(0, queued_publish_after_wait(11, 10, &wire_expiry));
+}
+
+/* [MQTT-3.3.2-5] The copy may only be deleted once its Message Expiry
+ * Interval has passed. The broker clock counts whole seconds, so a wait of
+ * exactly the interval (10 s by the clock) may be less than 10 s in real
+ * time: the copy is still delivered, with 0 s left. */
+TEST(queued_publish_not_expired_at_interval)
+{
+    long wire_expiry = -1;
+
+    ASSERT_EQ(1, queued_publish_after_wait(10, 10, &wire_expiry));
+    ASSERT_EQ(0, wire_expiry);
 }
 
 /* [MQTT-3.3.2-6] A queued copy is delivered with the received Message Expiry
@@ -21033,6 +21113,7 @@ int main(int argc, char** argv)
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
     RUN_TEST(broker_v5_retained_delivery_keeps_properties);
+    RUN_TEST(broker_v5_retained_not_expired_at_interval);
     RUN_TEST(broker_v5_retained_replacement_never_serves_stale);
 #ifndef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(broker_v5_retained_deferred_delete_frees_properties);
@@ -21264,6 +21345,7 @@ int main(int argc, char** argv)
 #endif
 #if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_V5)
     RUN_TEST(queued_publish_expired_before_delivery_dropped);
+    RUN_TEST(queued_publish_not_expired_at_interval);
     RUN_TEST(queued_publish_expiry_reduced_by_wait);
     RUN_TEST(queued_publish_zero_expiry_dropped);
     RUN_TEST(queued_publish_expired_behind_inflight_cap_dropped);

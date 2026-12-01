@@ -1751,8 +1751,9 @@ static int wmqb_retained_expired(const byte* blob, word32 blob_len)
         return 0;
     }
     now = WOLFMQTT_BROKER_GET_TIME_S();
+    /* Whole-second clock: passed for certain once the count exceeds it. */
     return (now >= (WOLFMQTT_BROKER_TIME_T)store_time &&
-        (now - (WOLFMQTT_BROKER_TIME_T)store_time) >= expiry);
+        (now - (WOLFMQTT_BROKER_TIME_T)store_time) > expiry);
 }
 
 /* Allocate and insert a retained-message node from a decoded NS_RETAINED
