@@ -239,6 +239,7 @@ static void BrokerSubs_EndClientSession(MqttBroker* broker,
     #define BrokerClient_ClearWill(bc)                  do {} while(0)
     #define BrokerClient_PublishWill(b, bc)             do {} while(0)
     #define BrokerPendingWill_Cancel(b, id)             do {} while(0)
+    #define BrokerPendingWill_PublishNow(b, id)         do {} while(0)
     #define BrokerPendingWill_Process(b)                (0)
     #define BrokerPendingWill_FreeAll(b)                do {} while(0)
 #endif
@@ -6724,6 +6725,43 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
 
     return activity;
 }
+
+/* A reconnect with Clean Start 1 ends client_id's old Session, so a Will
+ * still waiting on its Will Delay Interval is published now (MQTT 5.0
+ * section 3.1.3.2.2) instead of being discarded. */
+static void BrokerPendingWill_PublishNow(MqttBroker* broker,
+    const char* client_id)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+#else
+    BrokerPendingWill* pw;
+#endif
+    int found = 0;
+
+    if (broker == NULL || client_id == NULL) {
+        return;
+    }
+#ifdef WOLFMQTT_STATIC_MEMORY
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        if (broker->pending_wills[i].in_use &&
+                XSTRCMP(broker->pending_wills[i].client_id, client_id) == 0) {
+            broker->pending_wills[i].publish_time = 0;
+            found = 1;
+        }
+    }
+#else
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        if (pw->client_id != NULL && XSTRCMP(pw->client_id, client_id) == 0) {
+            pw->publish_time = 0;
+            found = 1;
+        }
+    }
+#endif
+    if (found) {
+        (void)BrokerPendingWill_Process(broker);
+    }
+}
 #endif /* WOLFMQTT_BROKER_WILL */
 
 #ifdef WOLFMQTT_V5
@@ -8818,8 +8856,15 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
     if (rc > 0 && BROKER_STR_VALID(bc->client_id)) {
         BrokerClient* old;
 
-        /* Cancel any pending will for this client_id (reconnect) */
-        BrokerPendingWill_Cancel(broker, bc->client_id);
+        /* A pending Will for this client_id is cancelled when its Session is
+         * resumed [MQTT-3.1.3-9], and published when Clean Start 1 ends that
+         * Session (MQTT 5.0 section 3.1.3.2.2), as on takeover. */
+        if (mc.clean_session) {
+            BrokerPendingWill_PublishNow(broker, bc->client_id);
+        }
+        else {
+            BrokerPendingWill_Cancel(broker, bc->client_id);
+        }
 
         old = BrokerClient_FindByClientId(broker, bc->client_id, bc);
         if (old != NULL) {

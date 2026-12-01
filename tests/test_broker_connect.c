@@ -9189,6 +9189,81 @@ TEST(will_delay_never_published_early)
     g_broker_time_s = 0;
 }
 
+/* S subscribes to "lwt"; v5 client P with Will Delay 60 and Session Expiry
+ * 300 drops its connection, leaving a pending Will; P then reconnects with
+ * Clean Start clean_start. Returns how many PUBLISH (Will) packets S got. */
+static int pending_will_reconnect_publishes(int clean_start)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int n;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT, Will Flag, Clean Start 0, Session Expiry 300, ClientId
+     * "P", Will Delay 60, Will Topic "lwt", Will Payload "bye". */
+    static const byte pub_connect[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x04, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+    /* v5 CONNECT, no Will, ClientId "P"; flags byte set below. */
+    byte reconnect[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+
+    reconnect[9] = clean_start ? 0x02 : 0x00;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[1].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[1].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients_active = 3;
+    mock_client_input_append(2, reconnect, sizeof(reconnect));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    n = count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+        MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return n;
+}
+
+/* MQTT 5.0 section 3.1.3.2.2: a reconnect with Clean Start 1 ends the old
+ * Session, so a Will still waiting on its Will Delay is sent then (as the
+ * takeover path already does); a reconnect with Clean Start 0 resumes the
+ * Session and cancels it [MQTT-3.1.3-9]. */
+TEST(pending_will_published_on_clean_start_reconnect)
+{
+    ASSERT_EQ(1, pending_will_reconnect_publishes(1));
+    ASSERT_EQ(0, pending_will_reconnect_publishes(0));
+}
+
 /* Connect v5 client "E" with Session Expiry 2 and a subscription, close it
  * normally at t=100, reconnect with Clean Start 0 at t=reconnect_at and
  * return the CONNACK Session Present flag (-1 on error). */
@@ -21429,6 +21504,7 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_reason_error_publishes_will);
     RUN_TEST(will_delay_never_published_early);
     RUN_TEST(session_expiry_never_discarded_early);
+    RUN_TEST(pending_will_published_on_clean_start_reconnect);
     RUN_TEST(takeover_v5_zero_will_delay_publishes_will);
     RUN_TEST(takeover_v5_own_will_not_sent_after_disconnect);
 #if !defined(WOLFMQTT_STATIC_MEMORY) && WOLFMQTT_MAX_QOS >= 1
