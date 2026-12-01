@@ -12099,10 +12099,18 @@ int MqttBroker_Start(MqttBroker* broker)
 #endif
 
 #ifdef ENABLE_MQTT_WEBSOCKET
+    /* The WSS server certificate and key are a pair: with only one set, the
+     * WebSocket listener would silently run in plaintext and ignore it. */
+    if (broker->use_websocket &&
+            ((broker->ws_tls_cert == NULL) != (broker->ws_tls_key == NULL))) {
+        WBLOG_ERR(broker, "broker: ws_tls_cert and ws_tls_key must be set "
+            "together");
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
     /* A WSS client CA without the server cert and key would silently run a
      * plaintext WebSocket listener with no client authentication. */
     if (broker->use_websocket && broker->ws_tls_ca != NULL &&
-            (broker->ws_tls_cert == NULL || broker->ws_tls_key == NULL)) {
+            broker->ws_tls_cert == NULL) {
         WBLOG_ERR(broker, "broker: ws_tls_ca requires ws_tls_cert and "
             "ws_tls_key");
         return MQTT_CODE_ERROR_BAD_ARG;

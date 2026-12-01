@@ -66,8 +66,8 @@ usage: mqtt_broker [-p port] [-v level] [-u user] [-P pass]
 | `-K <file>` | TLS build | Server private key file (PEM) |
 | `-A <file>` | TLS build | CA certificate for mutual TLS (PEM) |
 | `-w <port>` | WebSocket build | WebSocket listen port (enables WebSocket) |
-| `-wc <file>` | WebSocket build | WSS server certificate file (PEM, enables WSS) |
-| `-wK <file>` | WebSocket build | WSS server private key file (PEM) |
+| `-wc <file>` | WebSocket build | WSS server certificate file (PEM, enables WSS; requires `-wK`) |
+| `-wK <file>` | WebSocket build | WSS server private key file (PEM; requires `-wc`) |
 | `-wA <file>` | WebSocket build | CA certificate for WSS mutual TLS (PEM); clients without a certificate chaining to it are refused |
 | `-D <dir>` | persist build | Persistent storage directory (enables persistence; default `/var/lib/wolfmqtt` on Linux or `/private/var/lib/wolfmqtt` on macOS) |
 | `-E <source>` | encrypt + dev-key build | Encryption key source. Only `dev` is recognized, selecting the development hard-coded key. NOT FOR PRODUCTION. |
