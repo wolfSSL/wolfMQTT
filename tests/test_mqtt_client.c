@@ -694,7 +694,7 @@ TEST(publish_v5_alias_only_qos1_persistent_session_rejected)
     (void)MqttClient_Flags(&test_client, 0,
         MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_PERSISTENT_SESSION);
     test_net.write = mock_net_write_accept;
-    test_net.read = mock_net_read_wouldblock;
+    test_net.read = mock_net_read;
     g_frames_written = 0;
 
     XMEMSET(&alias, 0, sizeof(alias));
