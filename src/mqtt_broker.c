@@ -10412,12 +10412,16 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         #endif
             {
                 /* v3.1.1 has no failure acknowledgement; close instead.
-                 * Known limitation: a QoS 2 Packet Identifier recorded
-                 * above stays recorded, so on a resumed Session the
-                 * retransmission is treated as a duplicate and the
-                 * subscribers that missed this fan-out do not receive it.
-                 * Removing it would instead re-deliver to subscribers
-                 * already served, breaking exactly-once for them. */
+                 * No PUBREC was sent, so ownership was never accepted
+                 * (MQTT 3.1.1 section 4.3.3): release the QoS 2 Packet
+                 * Identifier so the retransmission on a resumed Session
+                 * [MQTT-4.4.0-1] is routed, as the v5 path does. A
+                 * subscriber already served may then receive it twice. */
+            #if WOLFMQTT_MAX_QOS >= 2
+                if (pub.qos == MQTT_QOS_2 && !qos2_duplicate) {
+                    BrokerInboundQos2_Remove(bc, pub.packet_id);
+                }
+            #endif
                 rc = MQTT_CODE_ERROR_MEMORY;
                 goto publish_cleanup;
             }

@@ -12763,6 +12763,88 @@ TEST(publish_offline_fanout_alloc_failure_v311_not_acked)
     MqttBroker_Free(&broker);
 }
 
+#if WOLFMQTT_MAX_QOS >= 2
+/* MQTT 3.1.1 section 4.3.3: the receiver sends PUBREC only after accepting
+ * ownership. A v3.1.1 QoS 2 PUBLISH whose fan-out fails is not acknowledged
+ * and the connection is closed, so its Packet Identifier must not stay marked
+ * as awaiting PUBREL: the DUP retransmission after reconnect [MQTT-4.4.0-1]
+ * must then be routed, not dropped as a duplicate. */
+TEST(publish_fanout_alloc_failure_v311_qos2_retransmit_routed)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    size_t sub_mark;
+    int i;
+    /* v3.1.1 CONNECT, CleanSession=0, ClientId "P". */
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* SUBSCRIBE packet_id 1, filter "x", QoS 2. */
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x02
+    };
+    /* PUBLISH QoS 2, topic "x", packet_id 7, payload "p". */
+    static const byte publish_x[] = {
+        0x34, 0x06, 0x00, 0x01, 'x', 0x00, 0x07, 'p'
+    };
+    /* Same PUBLISH with DUP set. */
+    static const byte publish_x_dup[] = {
+        0x3C, 0x06, 0x00, 0x01, 'x', 0x00, 0x07, 'p'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+    sub_mark = g_clients[1].out_len;
+
+    /* Let the inbound QoS 2 record and the topic copy succeed, then fail
+     * the subscriber's queued copy. */
+    mock_client_input_append(0, publish_x, sizeof(publish_x));
+    broker_test_fail_alloc_after(2);
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+    broker_test_disable_alloc_failure();
+
+    ASSERT_EQ(1, g_alloc_failure_count);
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ((int)sub_mark, (int)g_clients[1].out_len);
+
+    /* P resumes its Session and resends the unacknowledged PUBLISH. */
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(2, publish_x_dup, sizeof(publish_x_dup));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+
+    ASSERT_EQ(1, count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf + sub_mark,
+        g_clients[1].out_len - sub_mark, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_MAX_QOS >= 2 */
+
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
 /* A v5 publisher is told with a failure Reason Code instead (MQTT 5.0
  * section 3.5.2.1). A PUBREC with a Reason Code of 0x80 or greater ends the
@@ -21285,6 +21367,9 @@ int main(int argc, char** argv)
     RUN_TEST(publish_fanout_alloc_failure_v311_not_acked);
     RUN_TEST(publish_offline_fanout_alloc_failure_v311_not_acked);
     RUN_TEST(disconnected_established_client_keeps_session);
+#if WOLFMQTT_MAX_QOS >= 2
+    RUN_TEST(publish_fanout_alloc_failure_v311_qos2_retransmit_routed);
+#endif
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(publish_fanout_alloc_failure_v5_qos2_pubrec_failure);
 #endif
