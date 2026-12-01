@@ -3220,9 +3220,13 @@ static int BrokerStaticOrphan_IsExpired(BrokerStaticOrphanSession* orphan,
     if (orphan == NULL || !orphan->in_use) {
         return 0;
     }
+    /* [MQTT-3.1.2-23] Whole-second clock: an interval has passed for certain
+     * only one tick after it would by the clock, so compare with >. A zero
+     * interval ends the Session at once. */
     return orphan->session_expiry_sec != 0xFFFFFFFFu &&
         now >= orphan->orphan_since &&
-        now - orphan->orphan_since >= orphan->session_expiry_sec;
+        (orphan->session_expiry_sec == 0 ||
+         now - orphan->orphan_since > orphan->session_expiry_sec);
 }
 
 static int BrokerStaticOrphan_HasLiveClient(MqttBroker* broker,
@@ -4510,10 +4514,13 @@ static void BrokerOrphan_ExpireSweep(MqttBroker* broker)
             /* Compare in WOLFMQTT_BROKER_TIME_T (may be wider than word32)
              * rather than narrowing the elapsed delta down to compare
              * against session_expiry_sec. */
+            /* [MQTT-3.1.2-23] On the whole-second clock the interval has
+             * passed for certain only once the elapsed count exceeds it. */
             if (cur->session_expiry_sec != 0xFFFFFFFFu &&
                     now >= cur->orphan_since &&
-                    (now - cur->orphan_since) >=
-                        (WOLFMQTT_BROKER_TIME_T)cur->session_expiry_sec) {
+                    (cur->session_expiry_sec == 0 ||
+                     (now - cur->orphan_since) >
+                        (WOLFMQTT_BROKER_TIME_T)cur->session_expiry_sec)) {
                 WBLOG_INFO(broker,
                     "broker: orphan session expired client_id=%s",
                     BrokerLog_Sanitize(BROKER_STR_VALID(cur->client_id)

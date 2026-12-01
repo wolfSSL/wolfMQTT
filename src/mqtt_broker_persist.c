@@ -1539,7 +1539,7 @@ static int wmqb_static_find_expired_session_cb(const byte* key,
     if (session_expiry != 0 &&
             (session_expiry == 0xFFFFFFFFu || orphan_since == 0 ||
             (word64)ctx->now < orphan_since ||
-            (word64)ctx->now - orphan_since <
+            (word64)ctx->now - orphan_since <=
                 (word64)session_expiry)) {
         return 0;
     }
@@ -2318,8 +2318,11 @@ static int wmqb_decode_and_insert_session(MqttBroker* broker,
     }
     if (session_expiry != 0xFFFFFFFFu && orphan_since != 0) {
         WOLFMQTT_BROKER_TIME_T now = WOLFMQTT_BROKER_GET_TIME_S();
+        /* [MQTT-3.1.2-23] Expired only once the whole-second elapsed count
+         * exceeds the interval; a zero interval ended at disconnect. */
         if ((word64)now >= orphan_since &&
-                (word64)now - orphan_since >= (word64)session_expiry) {
+                (session_expiry == 0 ||
+                 (word64)now - orphan_since > (word64)session_expiry)) {
             return MQTT_CODE_ERROR_NOT_FOUND;
         }
     }
@@ -2783,8 +2786,9 @@ static void wmqb_restore_expiry_sweep(MqttBroker* broker)
          * jump never causes a spurious expiry. */
         if (cur->session_expiry_sec != 0xFFFFFFFFu &&
                 now >= cur->orphan_since &&
-                (word64)(now - cur->orphan_since) >=
-                    (word64)cur->session_expiry_sec) {
+                (cur->session_expiry_sec == 0 ||
+                 (word64)(now - cur->orphan_since) >
+                    (word64)cur->session_expiry_sec)) {
             WMQB_LOG_INFO(broker,
                 "broker: persist expired session client_id=%s "
                 "(expiry=%us)",
@@ -2811,8 +2815,9 @@ static void wmqb_restore_expiry_sweep(MqttBroker* broker)
         BrokerStaticOrphanSession* orphan = &broker->static_orphans[i];
         if (!orphan->in_use || orphan->session_expiry_sec == 0xFFFFFFFFu ||
                 now < orphan->orphan_since ||
-                (word64)(now - orphan->orphan_since) <
-                    (word64)orphan->session_expiry_sec) {
+                (orphan->session_expiry_sec != 0 &&
+                 (word64)(now - orphan->orphan_since) <=
+                    (word64)orphan->session_expiry_sec)) {
             continue;
         }
         BrokerStaticOrphan_DropFull(broker, orphan);

@@ -9111,6 +9111,70 @@ TEST(will_delay_never_published_early)
     g_broker_time_s = 0;
 }
 
+/* Connect v5 client "E" with Session Expiry 2 and a subscription, close it
+ * normally at t=100, reconnect with Clean Start 0 at t=reconnect_at and
+ * return the CONNACK Session Present flag (-1 on error). */
+static int session_expiry_present_at(unsigned long reconnect_at)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int present;
+    /* v5 CONNECT, Clean Start 0, Session Expiry Interval 2, ClientId "E" */
+    static const byte connect_e[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x01, 'E'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    g_clients_active = 1;
+    mock_client_input_append(0, connect_e, sizeof(connect_e));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_broker_time_s = reconnect_at;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients_active = 2;
+    mock_client_input_append(1, connect_e, sizeof(connect_e));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    present = (g_clients[1].out_len >= 4 && g_clients[1].out_buf[0] == 0x20) ?
+        (g_clients[1].out_buf[2] & 0x01) : -1;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return present;
+}
+
+/* [MQTT-3.1.2-23] The Session is kept until its Session Expiry Interval has
+ * passed. The broker clock counts whole seconds and the connection closed
+ * somewhere within t=100, so an interval of 2 has passed for certain only at
+ * t=103; at t=102 the Session must still be there. */
+TEST(session_expiry_never_discarded_early)
+{
+    ASSERT_EQ(1, session_expiry_present_at(102));
+    ASSERT_EQ(0, session_expiry_present_at(103));
+}
+
 /* Connect a v3.1.1 subscriber to "lwt" and a v5 client "P" with a Will on
  * "lwt", then take over "P" from a second v5 connection. Returns the number
  * of PUBLISH packets the subscriber received by the time the Will Delay of
@@ -21130,6 +21194,7 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_reason_4_publishes_will);
     RUN_TEST(disconnect_v5_reason_error_publishes_will);
     RUN_TEST(will_delay_never_published_early);
+    RUN_TEST(session_expiry_never_discarded_early);
     RUN_TEST(takeover_v5_zero_will_delay_publishes_will);
     RUN_TEST(takeover_v5_own_will_not_sent_after_disconnect);
 #if !defined(WOLFMQTT_STATIC_MEMORY) && WOLFMQTT_MAX_QOS >= 1
