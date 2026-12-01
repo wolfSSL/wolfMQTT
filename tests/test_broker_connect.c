@@ -9647,8 +9647,10 @@ TEST(takeover_v5_zero_session_expiry_publishes_will)
 #ifdef WOLFMQTT_BROKER_WILL
 /* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
  * topic, then send a DISCONNECT with Reason Code 0x00 and n_props User
- * Properties (identifier 0x26, "k" / "v"). With bad_last set, the last one
- * is instead a Server Reference (0x1C) "s", which a Client must not send.
+ * Properties (identifier 0x26, "k" / "v"). With bad_last 1, the last one
+ * is instead a Server Reference (0x1C) "s", which a Client must not send;
+ * with bad_last 2 it is a User Property whose name length (65535) runs past
+ * the end of the packet.
  * Returns the number of PUBLISH packets (the Will) the subscriber received. */
 static int disconnect_v5_many_props_wills(int n_props, int bad_last)
 {
@@ -9657,6 +9659,7 @@ static int disconnect_v5_many_props_wills(int n_props, int bad_last)
     static byte disconnect[16 + 7 * (MQTT_MAX_PROPS + 1)];
     static const byte one_prop[] = { 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v' };
     static const byte bad_prop[] = { 0x1C, 0x00, 0x01, 's' };
+    static const byte short_prop[] = { 0x26, 0xFF, 0xFF, 'k' };
     byte props_vbi[4];
     byte remain_vbi[4];
     int props_len;
@@ -9699,9 +9702,13 @@ static int disconnect_v5_many_props_wills(int n_props, int bad_last)
         XMEMCPY(&disconnect[pos], one_prop, sizeof(one_prop));
         pos += (int)sizeof(one_prop);
     }
-    if (bad_last) {
+    if (bad_last == 1) {
         XMEMCPY(&disconnect[pos], bad_prop, sizeof(bad_prop));
         pos += (int)sizeof(bad_prop);
+    }
+    else if (bad_last == 2) {
+        XMEMCPY(&disconnect[pos], short_prop, sizeof(short_prop));
+        pos += (int)sizeof(short_prop);
     }
 
     install_mock_net(&net);
@@ -9739,6 +9746,7 @@ TEST(disconnect_v5_props_over_count_discards_will)
     ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS, 0));
     ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 0));
     ASSERT_EQ(1, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 1));
+    ASSERT_EQ(1, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 2));
 }
 #endif /* WOLFMQTT_BROKER_WILL */
 

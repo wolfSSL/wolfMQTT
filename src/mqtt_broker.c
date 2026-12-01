@@ -10942,7 +10942,13 @@ static int BrokerDisconnect_PropsOverCount(BrokerClient* bc, int rx_len)
         q = p + n;
         strings = 0;
         if (id == MQTT_PROP_SESSION_EXPIRY_INTERVAL && seen_expiry++ == 0) {
-            q += MQTT_DATA_INT_SIZE;
+            /* Check the room before advancing so q never passes end. */
+            if ((end - q) < MQTT_DATA_INT_SIZE) {
+                ok = 0;
+            }
+            else {
+                q += MQTT_DATA_INT_SIZE;
+            }
         }
         else if (id == MQTT_PROP_REASON_STR && seen_reason++ == 0) {
             strings = 1;
@@ -10954,8 +10960,9 @@ static int BrokerDisconnect_PropsOverCount(BrokerClient* bc, int rx_len)
             ok = 0;
         }
         while (ok && strings-- > 0) {
-            if (q > end || MqttDecode_Num(q, &len, (word32)(end - q)) !=
-                    MQTT_DATA_LEN_SIZE) {
+            if (MqttDecode_Num(q, &len, (word32)(end - q)) !=
+                    MQTT_DATA_LEN_SIZE ||
+                    (word32)(end - q) - MQTT_DATA_LEN_SIZE < (word32)len) {
                 ok = 0;
             }
             else {
@@ -10963,7 +10970,7 @@ static int BrokerDisconnect_PropsOverCount(BrokerClient* bc, int rx_len)
             }
         }
         /* The decoder checks the Property itself (type, UTF-8). */
-        if (ok && (q > end || MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
+        if (ok && (MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
                 &one, p, (word32)(q - p), (word32)(q - p)) !=
                 (int)(q - p))) {
             ok = 0;
