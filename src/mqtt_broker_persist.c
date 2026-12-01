@@ -795,7 +795,10 @@ int BrokerPersist_DelSession(MqttBroker* broker, const char* client_id)
  *     0    2    count   (big endian; 0 == "no subs", caller may DelSubs instead)
  *     2   ...   N entries, each:
  *                  1    qos
- *                  1    options (reserved for v5 NL/RAP/RH bits)
+ *                  1    options (v5 No Local and Retain As Published bits,
+ *                         MQTT_SUBSCRIBE_NO_LOCAL and
+ *                         MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED; 0 in records
+ *                         written before they were kept)
  *                  2    filter_len  (big endian)
  *                  N    filter      (no NUL)
  */
@@ -886,7 +889,7 @@ int BrokerPersist_PutSubs(MqttBroker* broker, const char* client_id)
         }
         flen = (word16)XSTRLEN(s->filter);
         *p++ = (byte)s->qos;
-        *p++ = 0; /* reserved */
+        *p++ = s->options;
         wmqb_w_u16(p, flen); p += 2;
         XMEMCPY(p, s->filter, flen); p += flen;
     }
@@ -900,7 +903,7 @@ int BrokerPersist_PutSubs(MqttBroker* broker, const char* client_id)
         }
         flen = (word16)XSTRLEN(sub->filter);
         *p++ = (byte)sub->qos;
-        *p++ = 0; /* reserved */
+        *p++ = sub->options;
         wmqb_w_u16(p, flen); p += 2;
         XMEMCPY(p, sub->filter, flen); p += flen;
     }
@@ -2121,6 +2124,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
 
     for (i = 0; i < count; i++) {
         byte qos;
+        byte options;
         word16 flen;
 
         if ((word32)(end - p) < 4) {
@@ -2128,7 +2132,13 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             goto rollback;
         }
         qos = *p++;
-        p++; /* options reserved */
+    #ifdef WOLFMQTT_V5
+        options = (byte)(*p & (MQTT_SUBSCRIBE_NO_LOCAL |
+            MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED));
+    #else
+        options = 0;
+    #endif
+        p++;
         flen = wmqb_r_u16(p); p += 2;
         if ((word32)(end - p) < flen) {
             rc = MQTT_CODE_ERROR_MALFORMED_DATA;
@@ -2165,6 +2175,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             slot->client_id[key_len] = '\0';
             slot->client = NULL; /* orphan until reconnect */
             slot->qos = (MqttQoS)qos;
+            slot->options = options;
         }
         p += flen;
 #else
@@ -2199,6 +2210,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             sub->client_id = cid;
             sub->client = NULL; /* orphan until reconnect */
             sub->qos = (MqttQoS)qos;
+            sub->options = options;
             sub->next = NULL;
 
             /* Append to local list (preserve decode order so the

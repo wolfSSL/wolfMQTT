@@ -805,6 +805,9 @@ typedef struct BrokerSub {
 #endif
     struct BrokerClient* client; /* NULL if client disconnected (session persisted) */
     MqttQoS qos;
+    /* v5 subscription options kept for fan-out: MQTT_SUBSCRIBE_NO_LOCAL and
+     * MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED. 0 for v3.1.1. */
+    byte    options;
 } BrokerSub;
 
 /* -------------------------------------------------------------------------- */

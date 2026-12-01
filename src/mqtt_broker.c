@@ -4756,6 +4756,7 @@ static int BrokerClients_StillLinked(const MqttBroker* broker,
 typedef struct BrokerFanoutTarget {
     BrokerClient* client;
     MqttQoS       qos;      /* already narrowed against the subscription */
+    byte          retain;   /* RETAIN to forward (Retain As Published) */
 } BrokerFanoutTarget;
 
 /* Destinations a fan-out can hold without allocating. Sized for the common
@@ -4787,7 +4788,7 @@ static void BrokerFanout_Init(BrokerFanoutList* fl, BrokerFanoutTarget* stack,
 }
 
 static void BrokerFanout_Add(BrokerFanoutList* fl, BrokerClient* client,
-    MqttQoS qos)
+    MqttQoS qos, byte retain)
 {
     if (fl->truncated) {
         return;
@@ -4811,6 +4812,7 @@ static void BrokerFanout_Add(BrokerFanoutList* fl, BrokerClient* client,
     }
     fl->items[fl->count].client = client;
     fl->items[fl->count].qos = qos;
+    fl->items[fl->count].retain = retain;
     fl->count++;
 }
 
@@ -4826,8 +4828,37 @@ static void BrokerFanout_Free(BrokerFanoutList* fl)
 }
 #endif
 
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.8.3-3] No Local: never forward an Application Message to a
+ * subscription owned by the ClientID that published it. */
+static int BrokerSub_NoLocalSkip(const BrokerSub* sub, const BrokerClient* pub)
+{
+    if ((sub->options & MQTT_SUBSCRIBE_NO_LOCAL) == 0 || pub == NULL) {
+        return 0;
+    }
+    if (sub->client == pub) {
+        return 1;
+    }
+    return (BROKER_STR_VALID(sub->client_id) &&
+            BROKER_STR_VALID(pub->client_id) &&
+            XSTRCMP(sub->client_id, pub->client_id) == 0);
+}
+
+/* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] RETAIN on a forwarded PUBLISH is 0 unless
+ * the subscription set Retain As Published. */
+static byte BrokerSub_FwdRetain(const BrokerSub* sub, byte retain)
+{
+    return ((sub->options & MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED) != 0 &&
+            retain != 0) ? 1 : 0;
+}
+#else
+/* v3.1.1 has no subscription options: forward everything with RETAIN 0. */
+#define BrokerSub_NoLocalSkip(sub, pub) 0
+#define BrokerSub_FwdRetain(sub, retain) ((byte)0)
+#endif
+
 static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
-    const char* filter, word16 filter_len, MqttQoS qos)
+    const char* filter, word16 filter_len, MqttQoS qos, byte options)
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
     int i;
@@ -4844,6 +4875,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
             (word16)XSTRLEN(broker->subs[i].filter) == filter_len &&
             XMEMCMP(broker->subs[i].filter, filter, filter_len) == 0) {
             broker->subs[i].qos = qos;
+            broker->subs[i].options = options;
             WBLOG_INFO(broker, "broker: sub update sock=%d filter=%s qos=%d",
                 (int)bc->sock, BrokerLog_Sanitize(broker->subs[i].filter), qos);
             return MQTT_CODE_SUCCESS;
@@ -4855,6 +4887,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
             (word16)XSTRLEN(cur->filter) == filter_len &&
             XMEMCMP(cur->filter, filter, filter_len) == 0) {
             cur->qos = qos;
+            cur->options = options;
             WBLOG_INFO(broker, "broker: sub update sock=%d filter=%s qos=%d",
                 (int)bc->sock, BrokerLog_Sanitize(cur->filter), qos);
             return MQTT_CODE_SUCCESS;
@@ -4913,6 +4946,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
     if (rc == MQTT_CODE_SUCCESS) {
         sub->client = bc;
         sub->qos = qos;
+        sub->options = options;
         /* Store client_id for session persistence */
 #ifdef WOLFMQTT_STATIC_MEMORY
         if (BROKER_STR_VALID(bc->client_id)) {
@@ -7269,7 +7303,8 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         continue;
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
-                        orphan, topic, payload, payload_len, eff_qos, 0, 0
+                        orphan, topic, payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain), 0
                     #ifdef WOLFMQTT_V5
                         , props
                     #endif
@@ -7289,12 +7324,12 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 XMEMSET(&out_pub, 0, sizeof(out_pub));
                 out_pub.topic_name = (char*)topic;
                 out_pub.qos = eff_qos;
-                out_pub.retain = 0;
+                out_pub.retain = BrokerSub_FwdRetain(sub, retain);
                 out_pub.duplicate = 0;
                 out_pub.buffer = (payload_len > 0) ? (byte*)payload : NULL;
                 out_pub.total_len = payload_len;
                 enc_rc = BrokerStaticLive_Admit(broker, wc, topic, payload,
-                    payload_len, eff_qos, 0
+                    payload_len, eff_qos, out_pub.retain
                 #ifdef WOLFMQTT_V5
                     , props
                 #endif
@@ -7367,7 +7402,8 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                     BrokerStaticOrphan_Find(broker, sub->client_id);
                 if (orphan != NULL) {
                     int enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
-                        orphan, topic, payload, payload_len, eff_qos, 0, 0
+                        orphan, topic, payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain), 0
                     #ifdef WOLFMQTT_V5
                         , props
                     #endif
@@ -7398,7 +7434,8 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
             BROKER_STR_VALID(sub->filter) &&
             BrokerTopicMatch(sub->filter, topic)) {
             BrokerFanout_Add(&targets, sub->client,
-                (qos < sub->qos) ? qos : sub->qos);
+                (qos < sub->qos) ? qos : sub->qos,
+                BrokerSub_FwdRetain(sub, retain));
         }
         /* Offline persistent Session: queue QoS 1/2 for delivery on
          * reconnect, as the PUBLISH fan-out does. */
@@ -7411,7 +7448,8 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 BrokerOrphanSession* o = BrokerOrphan_Find(broker,
                     sub->client_id);
                 if (o != NULL && BrokerOrphan_Enqueue(broker, o, topic,
-                        payload, payload_len, eff_qos, 0
+                        payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain)
                     #ifdef WOLFMQTT_V5
                         , props
                     #endif
@@ -7507,7 +7545,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         }
                     }
                     if (e != NULL) {
-                        e->retain = 0;
+                        e->retain = targets.items[t].retain;
                         e->state = BROKER_OUTQ_QUEUED;
                 #ifdef WOLFMQTT_V5
                         e->protocol_level = wc->protocol_level;
@@ -7527,7 +7565,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
             XMEMSET(&out_pub, 0, sizeof(out_pub));
             out_pub.topic_name = (char*)topic;
             out_pub.qos = eff_qos;
-            out_pub.retain = 0;
+            out_pub.retain = targets.items[t].retain;
             out_pub.duplicate = 0;
             out_pub.buffer = (payload_len > 0) ? (byte*)payload : NULL;
             out_pub.total_len = payload_len;
@@ -9123,7 +9161,16 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
             if (sub_rc == MQTT_CODE_SUCCESS)
         #endif
             {
-                sub_rc = BrokerSubs_Add(broker, bc, f, flen, topic_qos);
+                byte options = 0;
+            #ifdef WOLFMQTT_V5
+                if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                    options = (byte)(sub.topics[i].sub_options &
+                        (MQTT_SUBSCRIBE_NO_LOCAL |
+                         MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED));
+                }
+            #endif
+                sub_rc = BrokerSubs_Add(broker, bc, f, flen, topic_qos,
+                    options);
             #ifdef WOLFMQTT_BROKER_PERSIST
                 if (sub_rc >= 0) {
                     subs_changed = 1;
@@ -9623,6 +9670,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         for (i = 0; i < BROKER_MAX_SUBS; i++) {
             sub = &broker->subs[i];
             if (!sub->in_use) continue;
+            if (BrokerSub_NoLocalSkip(sub, bc)) continue;
             if (sub->client != NULL &&
                 sub->client->protocol_level != 0 &&
                 sub->client->connected &&
@@ -9647,7 +9695,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
                         queued_session, topic, payload, pub.total_len,
-                        eff_qos, 0, 0
+                        eff_qos, BrokerSub_FwdRetain(sub, pub.retain), 0
                     #ifdef WOLFMQTT_V5
                         , pub.props
                     #endif
@@ -9669,7 +9717,8 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                 out_pub.topic_name = topic;
                 out_pub.qos = eff_qos;
                 enqueue_rc = BrokerStaticLive_Admit(broker, sub->client,
-                    topic, payload, pub.total_len, eff_qos, 0
+                    topic, payload, pub.total_len, eff_qos,
+                    BrokerSub_FwdRetain(sub, pub.retain)
                 #ifdef WOLFMQTT_V5
                     , pub.props
                 #endif
@@ -9696,7 +9745,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                         (int)sub->client->sock, enqueue_rc);
                     continue;
                 }
-                out_pub.retain = 0;
+                out_pub.retain = BrokerSub_FwdRetain(sub, pub.retain);
                 out_pub.duplicate = 0;
                 out_pub.buffer = payload;
                 out_pub.total_len = pub.total_len;
@@ -9765,7 +9814,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
                         queued_session, topic, payload, pub.total_len,
-                        eff_qos, 0, 0
+                        eff_qos, BrokerSub_FwdRetain(sub, pub.retain), 0
                     #ifdef WOLFMQTT_V5
                         , pub.props
                     #endif
@@ -9792,13 +9841,17 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         BrokerFanout_Init(&targets, stack_targets,
             BROKER_FANOUT_STACK_TARGETS);
         for (sub = broker->subs; sub != NULL; sub = sub->next) {
+            if (BrokerSub_NoLocalSkip(sub, bc)) {
+                continue;
+            }
             if (sub->client != NULL &&
                 sub->client->protocol_level != 0 &&
                 sub->client->connected &&
                 BROKER_STR_VALID(sub->filter) &&
                 BrokerTopicMatch(sub->filter, topic)) {
                 BrokerFanout_Add(&targets, sub->client,
-                    (pub.qos < sub->qos) ? pub.qos : sub->qos);
+                    (pub.qos < sub->qos) ? pub.qos : sub->qos,
+                    BrokerSub_FwdRetain(sub, pub.retain));
             }
             /* Orphaned persistent session: subscriber is currently
              * disconnected. Queue QoS 1/2 messages on the orphan slot for
@@ -9813,7 +9866,8 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                         BrokerOrphan_Find(broker, sub->client_id);
                     if (o != NULL &&
                             BrokerOrphan_Enqueue(broker, o, topic, payload,
-                                pub.total_len, eff_qos, 0
+                                pub.total_len, eff_qos,
+                                BrokerSub_FwdRetain(sub, pub.retain)
                             #ifdef WOLFMQTT_V5
                                 , pub.props
                             #endif
@@ -9933,7 +9987,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                         }
                     }
                     if (e != NULL) {
-                        e->retain = 0;
+                        e->retain = targets.items[t].retain;
                         e->state = BROKER_OUTQ_QUEUED;
                 #ifdef WOLFMQTT_V5
                         e->protocol_level = wc->protocol_level;

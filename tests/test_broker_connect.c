@@ -2778,6 +2778,147 @@ TEST(broker_v5_subscription_identifier_not_supported)
 }
 #endif
 
+#ifdef WOLFMQTT_V5
+/* Return 1 if needle (nlen bytes) occurs in the first hlen bytes of hay. */
+static int out_contains(const byte* hay, size_t hlen, const byte* needle,
+    size_t nlen)
+{
+    size_t i;
+
+    for (i = 0; i + nlen <= hlen; i++) {
+        if (XMEMCMP(hay + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* [MQTT-3.8.3-3] With No Local set, the Server MUST NOT forward Application
+ * Messages to a connection with the ClientID of the publishing connection.
+ * A subscribes to "x" with No Local, B without it; A's PUBLISH reaches B but
+ * not A, and B's PUBLISH reaches A. Wire: v5 SUBSCRIBE options byte 0x04
+ * (No Local, QoS 0); v5 PUBLISH QoS 0 "x", no properties, payload "a"/"b". */
+TEST(broker_v5_no_local_not_forwarded_to_publisher)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    size_t a_mark;
+    static const byte connect_a[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'A'
+    };
+    static const byte connect_b[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'B'
+    };
+    static const byte subscribe_x_nl[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x04
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x00
+    };
+    static const byte publish_a[] = { 0x30, 0x05, 0x00, 0x01, 'x', 0x00, 'a' };
+    static const byte publish_b[] = { 0x30, 0x05, 0x00, 0x01, 'x', 0x00, 'b' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_a, sizeof(connect_a));
+    mock_client_input_append(0, subscribe_x_nl, sizeof(subscribe_x_nl));
+    mock_client_input_append(1, connect_b, sizeof(connect_b));
+    mock_client_input_append(1, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    a_mark = g_clients[0].out_len;
+
+    mock_client_input_append(0, publish_a, sizeof(publish_a));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf + a_mark,
+        g_clients[0].out_len - a_mark, MQTT_PACKET_TYPE_PUBLISH));
+    ASSERT_TRUE(out_contains(g_clients[1].out_buf, g_clients[1].out_len,
+        publish_a, sizeof(publish_a)));
+
+    mock_client_input_append(1, publish_b, sizeof(publish_b));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(out_contains(g_clients[0].out_buf, g_clients[0].out_len,
+        publish_b, sizeof(publish_b)));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] A forwarded PUBLISH carries RETAIN 0
+ * unless the subscription set Retain As Published, in which case it carries
+ * the RETAIN flag it was received with. S subscribes to "r" with Retain As
+ * Published (options 0x08), T without it; P publishes RETAIN 1. S must get
+ * 0x31 ..., T 0x30 .... */
+TEST(broker_v5_retain_as_published_forwards_retain_flag)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    size_t s_mark;
+    size_t t_mark;
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte connect_t[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'T'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x08
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x00
+    };
+    static const byte publish_r[] = { 0x31, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+    static const byte fwd_retain[] = { 0x31, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+    static const byte fwd_plain[] = { 0x30, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_t, sizeof(connect_t));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    mock_client_input_append(2, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    s_mark = g_clients[0].out_len;
+    t_mark = g_clients[1].out_len;
+
+    mock_client_input_append(2, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(out_contains(g_clients[0].out_buf + s_mark,
+        g_clients[0].out_len - s_mark, fwd_retain, sizeof(fwd_retain)));
+    ASSERT_TRUE(out_contains(g_clients[1].out_buf + t_mark,
+        g_clients[1].out_len - t_mark, fwd_plain, sizeof(fwd_plain)));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 */
+
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
 /* MQTT 5.0 section 1.2: Properties are part of the Application Message, and
  * [MQTT-3.3.2-17] (User Properties) / section 3.3.2.3 require the Server to
@@ -20053,6 +20194,63 @@ TEST(broker_persist_retained_clock_rollback_keeps_records)
     persist_down(&f);
 }
 
+/* Return the options of the subscription to filter "x", or -1 if none. */
+static int persist_sub_x_options(PersistFixture* f)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (f->broker.subs[i].in_use &&
+                XSTRCMP(f->broker.subs[i].filter, "x") == 0) {
+            return f->broker.subs[i].options;
+        }
+    }
+#else
+    BrokerSub* sub;
+    for (sub = f->broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->filter != NULL && XSTRCMP(sub->filter, "x") == 0) {
+            return sub->options;
+        }
+    }
+#endif
+    return -1;
+}
+
+/* No Local and Retain As Published belong to the subscription and so to the
+ * Session State (MQTT 5.0 section 4.1), so a restart must restore them with
+ * the subscription. S connects with Session Expiry 3600 and subscribes to
+ * "x" with options 0x0D (Retain As Published, No Local, QoS 1). */
+TEST(broker_persist_subscription_options_restored)
+{
+    PersistFixture f;
+    /* v5 CONNECT, Clean Start 0, props: Session Expiry Interval 3600,
+     * ClientId "S". Remaining Length 10 + 1 + 5 + 3 = 19. */
+    static const byte connect_s[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x0E, 0x10,
+        0x00, 0x01, 'S'
+    };
+    /* v5 SUBSCRIBE packet id 1, no properties, "x", options 0x0D */
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x0D
+    };
+
+    kv_reset();
+    ASSERT_TRUE(persist_up(&f));
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    persist_pump(&f, 8);
+    ASSERT_EQ(MQTT_SUBSCRIBE_NO_LOCAL | MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED,
+        persist_sub_x_options(&f));
+    persist_down(&f);
+
+    ASSERT_TRUE(persist_up(&f));
+    ASSERT_EQ(MQTT_SUBSCRIBE_NO_LOCAL | MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED,
+        persist_sub_x_options(&f));
+    persist_down(&f);
+}
+
 #endif /* WOLFMQTT_BROKER_PERSIST && WOLFMQTT_BROKER_RETAINED && WOLFMQTT_V5 */
 
 int main(int argc, char** argv)
@@ -20168,6 +20366,10 @@ int main(int argc, char** argv)
 #if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
     (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
     RUN_TEST(broker_retained_oversize_replacement_never_serves_stale);
+#endif
+#ifdef WOLFMQTT_V5
+    RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);
+    RUN_TEST(broker_v5_retain_as_published_forwards_retain_flag);
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
     RUN_TEST(broker_v5_retained_delivery_keeps_properties);
@@ -20437,6 +20639,7 @@ int main(int argc, char** argv)
     RUN_TEST(broker_persist_retained_without_expiry_survives_sweep);
     RUN_TEST(broker_persist_retained_explicit_delete_drops_one_record);
     RUN_TEST(broker_persist_retained_clock_rollback_keeps_records);
+    RUN_TEST(broker_persist_subscription_options_restored);
 #endif
 #ifndef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(broker_subscription_client_id_alloc_failure_atomic);

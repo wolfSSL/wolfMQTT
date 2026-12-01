@@ -3275,8 +3275,8 @@ int MqttDecode_Subscribe(byte *rx_buf, int rx_buf_len, MqttSubscribe *subscribe)
              * (bits 2-5) so the full options byte round-trips. Reserved and
              * QoS bits were validated above; for a valid v3.1.1 packet these
              * bits are 0. The broker applies Retain Handling when it sends
-             * retained messages for a new subscription; it does not store
-             * No Local or Retain As Published. */
+             * retained messages for a new subscription and keeps No Local
+             * and Retain As Published with the subscription for fan-out. */
             topic->sub_options = (byte)(options & MQTT_SUBSCRIBE_OPTIONS_MASK);
         #endif
             subscribe->topic_count++;
