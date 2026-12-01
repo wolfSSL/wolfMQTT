@@ -988,6 +988,27 @@ int MqttBrokerNet_Init(MqttBrokerNet* net)
 #endif /* WOLFMQTT_WOLFIP / !WOLFMQTT_BROKER_CUSTOM_NET */
 
 #ifndef WOLFMQTT_STATIC_MEMORY
+/* A WebSocket client has no raw socket to close, so a broker-initiated close
+ * (e.g. a queue-full DISCONNECT) marks it instead and BrokerClient_Process
+ * reaps it on the next step through BrokerClient_AbnormalClose, as the static
+ * build does. A TCP client's socket was already closed by the caller. */
+static void BrokerClient_MarkWsClose(BrokerClient* bc)
+{
+#ifdef ENABLE_MQTT_WEBSOCKET
+    if (bc->ws_ctx != NULL) {
+        BrokerWsCtx* ws = (BrokerWsCtx*)bc->ws_ctx;
+
+        if (!ws->pending_remove) {
+            ws->pending_close = 1;
+        }
+    }
+#else
+    (void)bc;
+#endif
+}
+#endif
+
+#ifndef WOLFMQTT_STATIC_MEMORY
 /* Admission cap for dynamic-memory builds. Every accepted socket gets a
  * client and its buffers before CONNECT, so the number of clients must be
  * bounded the way the static client table bounds it. */
@@ -7004,6 +7025,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                     broker->net.close(broker->net.ctx, bc->sock);
                     bc->sock = BROKER_SOCKET_INVALID;
                 }
+                BrokerClient_MarkWsClose(bc);
                 bc->connected = 0;
                 deliver_rc = MQTT_CODE_ERROR_MEMORY;
                 break;
@@ -7580,6 +7602,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         broker->net.close(broker->net.ctx, wc->sock);
                         wc->sock = BROKER_SOCKET_INVALID;
                     }
+                    BrokerClient_MarkWsClose(wc);
                     wc->connected = 0;
                 }
             }
@@ -10273,6 +10296,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     broker->net.close(broker->net.ctx, wc->sock);
                     wc->sock = BROKER_SOCKET_INVALID;
                 }
+                BrokerClient_MarkWsClose(wc);
                 wc->connected = 0;
             }
             else if (!BrokerOutPub_FitsTx(topic, pub.total_len, eff_qos,
@@ -10922,6 +10946,15 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
         BrokerClient_Remove(broker, bc);
         return 0;
     }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    /* A WebSocket client the broker disconnected (BrokerClient_MarkWsClose)
+     * is closed now, keeping its Session, rather than serviced further. */
+    if (bc->ws_ctx != NULL && !bc->connected &&
+            ((BrokerWsCtx*)bc->ws_ctx)->pending_close) {
+        BrokerClient_AbnormalClose(broker, bc);
+        return 0;
+    }
+#endif
 #endif
 
 #ifdef ENABLE_MQTT_TLS
@@ -11064,6 +11097,16 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                 BrokerSubs_RemoveClient(broker, bc);
                 BrokerClient_Remove(broker, bc);
             }
+            return 0;
+        }
+        /* A client the broker already disconnected after its Session was
+         * established (e.g. a queue-full DISCONNECT on a WebSocket whose
+         * transport is still open) is not a pre-CONNECT client: end it as an
+         * abnormal close so its Session is kept and its Will published. */
+        if (!bc->connected && bc->session_established) {
+            WBLOG_ERR(broker, "broker: packet type %u after broker "
+                "disconnect sock=%d", type, (int)bc->sock);
+            BrokerClient_AbnormalClose(broker, bc);
             return 0;
         }
         /* [MQTT-3.1.0-1] First packet must be CONNECT */

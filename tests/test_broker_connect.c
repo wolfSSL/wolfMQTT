@@ -12626,6 +12626,63 @@ TEST(publish_fanout_alloc_failure_v311_not_acked)
     MqttBroker_Free(&broker);
 }
 
+/* A client whose Session was established and that the broker then marked
+ * disconnected (connected cleared, as a queue-full DISCONNECT does to a
+ * WebSocket client whose transport cannot be closed at once) is not a
+ * pre-CONNECT client. Its next packet must end the connection as an abnormal
+ * close, keeping its persistent Session, rather than deleting the Session
+ * through the [MQTT-3.1.0-1] first-packet check. */
+TEST(disconnected_established_client_keeps_session)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    BrokerClient* bc;
+    BrokerSub* sub;
+    int kept = 0;
+    int i;
+    /* v3.1.1 CONNECT, CleanSession=0, ClientId "S" */
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte ping_req[] = { 0xC0, 0x00 };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    ASSERT_NOT_NULL(bc);
+    bc->connected = 0;
+
+    mock_client_input_append(0, ping_req, sizeof(ping_req));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_NULL(find_broker_client(&broker, "S"));
+    ASSERT_NOT_NULL(find_orphan_session(&broker, "S"));
+    for (sub = broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->client == NULL && sub->client_id != NULL &&
+                XSTRCMP(sub->client_id, "S") == 0 &&
+                XSTRCMP(sub->filter, "x") == 0) {
+            kept = 1;
+        }
+    }
+    ASSERT_TRUE(kept);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
 /* The same holds when the subscriber is offline: its QoS 1/2 copy is queued
  * on the orphaned Session, and failing to allocate that copy must not be
  * acknowledged as a successful publish either. */
@@ -21227,6 +21284,7 @@ int main(int argc, char** argv)
 #endif
     RUN_TEST(publish_fanout_alloc_failure_v311_not_acked);
     RUN_TEST(publish_offline_fanout_alloc_failure_v311_not_acked);
+    RUN_TEST(disconnected_established_client_keeps_session);
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(publish_fanout_alloc_failure_v5_qos2_pubrec_failure);
 #endif
