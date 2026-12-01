@@ -10665,6 +10665,65 @@ static int mock_net_read_partial_vbi_timeout(void* context, byte* buf,
     }
 }
 
+static int g_partial_suback_step;
+
+/* First SUBACK byte, then would-block, then a transport timeout. */
+static int mock_net_read_partial_suback_timeout(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+    (void)buf_len;
+    switch (g_partial_suback_step++) {
+        case 0:
+            buf[0] = 0x90; /* SUBACK fixed header, first byte */
+            return 1;
+        case 1:
+            return MQTT_CODE_CONTINUE;
+        default:
+            return MQTT_CODE_ERROR_TIMEOUT;
+    }
+}
+
+/* A request API ends its wait on a timeout, so a partly read header can never
+ * be resumed by it. The reader must be released (and the stream marked lost,
+ * MQTT 3.1.1 section 2.2.3) rather than left holding lockRecv for a wait
+ * object the request has already reset, which would block every later read. */
+TEST(subscribe_nonblock_timeout_mid_header_releases_reader)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topic;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_partial_suback_timeout;
+    g_partial_suback_step = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(&topic, 0, sizeof(topic));
+    topic.topic_filter = "t";
+    topic.qos = MQTT_QOS_0;
+    subscribe.packet_id = 1;
+    subscribe.topic_count = 1;
+    subscribe.topics = &topic;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_TRUE(rc < 0);
+    ASSERT_NE(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(0, test_client.read.isActive);
+    ASSERT_EQ(0, subscribe.ack.stat.isReadActive);
+}
+
 /* A transport timeout is resumable and must not destroy a partially received
  * MQTT fixed header. The fixture is a v3.1.1 QoS 0 PUBLISH whose Remaining
  * Length is the two-byte VBI 0x80 0x01 (128). The mock pauses after 0x80,
@@ -12614,6 +12673,7 @@ void run_mqtt_client_tests(void)
 #endif
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_timeout_preserves_partial_vbi);
+    RUN_TEST(subscribe_nonblock_timeout_mid_header_releases_reader);
 #else
     RUN_TEST(wait_message_blocking_timeout_mid_header_fails_connection);
     RUN_TEST(wait_message_blocking_timeout_mid_body_fails_connection);

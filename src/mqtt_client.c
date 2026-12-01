@@ -3322,11 +3322,19 @@ wait_again:
     if (rc == MQTT_CODE_CONTINUE && mms_stat->read > MQTT_MSG_WAIT) {
         return rc;
     }
-    /* A timeout or wake-up partway through a packet header is resumed by the
-     * next call, so keep lockRecv rather than resuming without it. */
+    /* A timeout or wake-up partway through a packet header. MqttClient_
+     * WaitMessage (wait type ANY) resumes it on the same object with its next
+     * call, so keep lockRecv rather than resuming without it. A request API
+     * ends its wait on this result and resets the object, so the partial
+     * header can never be resumed: release the reader and treat the stream
+     * as lost (MQTT 3.1.1 section 2.2.3), as a blocking read does. */
     if ((rc == MQTT_CODE_ERROR_TIMEOUT || rc == MQTT_CODE_STDIN_WAKE) &&
             mms_stat->read == MQTT_MSG_HEADER && mms_stat->isReadActive) {
-        return rc;
+        if (wait_type == MQTT_PACKET_TYPE_ANY) {
+            return rc;
+        }
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+        MqttClient_StreamLost(client);
     }
 #endif
 
