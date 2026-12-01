@@ -5187,6 +5187,19 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
                     (prop->data_short > client->topic_alias_max)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_SERVER_PROP);
                 }
+            #ifndef WOLFMQTT_NO_SESSION_REPLAY
+                /* [MQTT-4.4.0-1] A persistent Session re-sends unacknowledged
+                 * QoS > 0 messages, but a Topic Alias ends with the Network
+                 * Connection (MQTT 5.0 section 3.3.2.3.4), so a PUBLISH
+                 * carrying only the alias could not be re-sent. */
+                if (publish->qos > MQTT_QOS_0 &&
+                        (publish->topic_name == NULL ||
+                         publish->topic_name[0] == '\0') &&
+                        (MqttClient_Flags(client, 0, 0) &
+                         MQTT_CLIENT_FLAG_PERSISTENT_SESSION) != 0) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+                }
+            #endif
             }
             /* The Subscription Identifier is only valid on a Server-to-Client
              * PUBLISH the broker generates; reject a caller-supplied one. */

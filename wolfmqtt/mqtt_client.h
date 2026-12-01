@@ -758,6 +758,9 @@ WOLFMQTT_API int MqttClient_Connect(
                 MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
+                MQTT_CODE_ERROR_BAD_ARG for a v5 QoS>0 PUBLISH on a persistent
+                Session that carries a Topic Alias without a Topic Name (it
+                could not be re-sent after a reconnect [MQTT-4.4.0-1]),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
     \sa         MqttClient_Publish_WriteOnly
     \sa         MqttClient_Publish_ex

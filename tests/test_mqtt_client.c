@@ -673,6 +673,55 @@ TEST(connect_rejects_nonzero_inbound_topic_alias_max)
 }
 #endif /* WOLFMQTT_V5 */
 
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY) && \
+    WOLFMQTT_MAX_QOS >= 1
+/* [MQTT-4.4.0-1] A persistent Session must re-send every unacknowledged
+ * QoS > 0 PUBLISH, but Topic Aliases end with the Network Connection (MQTT 5.0
+ * section 3.3.2.3.4), so an alias-only PUBLISH (empty Topic Name) could not
+ * be re-sent. It is refused before anything is written. Without a persistent
+ * Session, or with the Topic Name present, it is not refused for this. */
+TEST(publish_v5_alias_only_qos1_persistent_session_rejected)
+{
+    int rc;
+    MqttPublish publish;
+    MqttProp alias;
+    static byte payload[] = "x";
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    test_client.topic_alias_max = 10;
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_PERSISTENT_SESSION);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_wouldblock;
+    g_frames_written = 0;
+
+    XMEMSET(&alias, 0, sizeof(alias));
+    alias.type = MQTT_PROP_TOPIC_ALIAS;
+    alias.data_short = 1;
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_1;
+    publish.packet_id = 1;
+    publish.topic_name = "";
+    publish.props = &alias;
+    publish.buffer = payload;
+    publish.total_len = 1;
+    publish.buffer_len = 1;
+
+    rc = MqttClient_Publish(&test_client, &publish);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_EQ(0, g_frames_written);
+
+    /* Control: the full Topic Name with the alias may be re-sent. */
+    XMEMSET(&publish.stat, 0, sizeof(publish.stat));
+    publish.topic_name = "t";
+    rc = MqttClient_Publish(&test_client, &publish);
+    ASSERT_NE(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_TRUE(g_frames_written > 0);
+}
+#endif
+
 /* Serves a pre-staged response packet (e.g. a SUBACK) one chunk per read so a
  * full client request/response round-trip can run against the mock net. */
 static byte g_canned_buf[64];
@@ -12401,6 +12450,10 @@ void run_mqtt_client_tests(void)
     RUN_TEST(subscribe_null_client);
     RUN_TEST(subscribe_null_subscribe);
     RUN_TEST(subscribe_broker_rejection_returns_subscribe_rejected);
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY) && \
+    WOLFMQTT_MAX_QOS >= 1
+    RUN_TEST(publish_v5_alias_only_qos1_persistent_session_rejected);
+#endif
     RUN_TEST(subscribe_topic_count_above_max_rejected);
 #if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
     RUN_TEST(ping_pending_response_survives_suback_read);
