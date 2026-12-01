@@ -6064,6 +6064,91 @@ static int over_max_topics_bad_string_closes(int is_sub, const char* last,
     return closed;
 }
 
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
+/* An UNSUBSCRIBE or SUBSCRIBE whose acknowledgement cannot fit the client's
+ * transmit buffer is refused before any filter changes subscription state,
+ * so no filter is left half applied. A persistent v5 client S holds "a" (the
+ * first filter) and "t" (the 20th), shrinks its tx_buf, then sends 30
+ * filters. Returns 1 when both subscriptions are still held after the
+ * close. */
+static int over_max_topics_ack_too_large_keeps_subs(int is_sub)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + 30 * 4];
+    BrokerClient* bc;
+    BrokerSub* sub;
+    size_t len;
+    int i;
+    int have_a = 0;
+    int have_t = 0;
+    int others = 0;
+    /* v5 CONNECT, Clean Start 0, Session Expiry 300, ClientId "S" */
+    static const byte connect_s[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte sub_a[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'a', 0x00
+    };
+    static const byte sub_t[] = {
+        0x82, 0x07, 0x00, 0x02, 0x00, 0x00, 0x01, 't', 0x00
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, sub_a, sizeof(sub_a));
+    mock_client_input_append(0, sub_t, sizeof(sub_t));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    if (bc == NULL) {
+        return -1;
+    }
+    /* Room for the SUBACKs above but not for a 30-code acknowledgement. */
+    bc->tx_buf_len = 24;
+
+    len = build_many_filters(frame, is_sub, 1, 30, 0x00, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    for (sub = broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->client_id == NULL || XSTRCMP(sub->client_id, "S") != 0) {
+            continue;
+        }
+        if (XSTRCMP(sub->filter, "a") == 0) {
+            have_a = 1;
+        }
+        else if (XSTRCMP(sub->filter, "t") == 0) {
+            have_t = 1;
+        }
+        else {
+            others++;
+        }
+    }
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return g_clients[0].closed && have_a && have_t && others == 0;
+}
+
+TEST(over_max_topics_ack_too_large_changes_nothing)
+{
+    ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(0));
+    ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(1));
+}
+#endif /* WOLFMQTT_V5 && !WOLFMQTT_STATIC_MEMORY */
+
 TEST(over_max_topics_bad_utf8_or_nul_extra_closes)
 {
     ASSERT_EQ(1, over_max_topics_bad_string_closes(1, "\xFF", 1));
@@ -21470,6 +21555,9 @@ int main(int argc, char** argv)
     RUN_TEST(unsubscribe_over_max_topics_removes_extra_filters);
     RUN_TEST(subscribe_over_max_topics_malformed_extra_closes);
     RUN_TEST(over_max_topics_bad_utf8_or_nul_extra_closes);
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
+    RUN_TEST(over_max_topics_ack_too_large_changes_nothing);
+#endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(subscribe_over_max_topics_v5_subscription_id_disconnects);
 #endif

@@ -9213,6 +9213,14 @@ static int BrokerDecodeRc(const BrokerClient* bc, int rx_len, int rc,
     return rc;
 }
 
+/* Can bc's transmit buffer hold an acknowledgement with this Remaining
+ * Length (fixed header byte plus the largest Variable Byte Integer)? */
+static int BrokerAck_Fits(const BrokerClient* bc, int remain_len)
+{
+    (void)bc; /* unused when the size is fixed (static memory) */
+    return (1 + 4 + remain_len <= (int)BROKER_CLIENT_TX_SZ(bc));
+}
+
 /* MAX_MQTT_TOPICS bounds the filters one SUBSCRIBE or UNSUBSCRIBE decodes,
  * but the spec sets no limit ([MQTT-3.8.4-4], [MQTT-3.10.4-6]). When the
  * decoder stops there, check the rest of the fully received packet the way
@@ -9430,6 +9438,22 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
         }
     }
 #endif
+
+    /* [MQTT-3.8.4-4] A SUBACK must answer every filter. Refuse, before any
+     * filter is registered, one this client's tx_buf cannot hold. */
+    if (extra > 0 && !BrokerAck_Fits(bc, MQTT_DATA_LEN_SIZE +
+        #ifdef WOLFMQTT_V5
+            ((bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) ? 1 : 0) +
+        #endif
+            sub.topic_count + extra)) {
+        WBLOG_ERR(broker, "broker: SUBACK for %d filters too large sock=%d",
+            sub.topic_count + extra, (int)bc->sock);
+    #ifdef WOLFMQTT_V5
+        (void)MqttProps_Free(sub.props);
+        sub.props = NULL;
+    #endif
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
 
     /* Register subscriptions and build return codes */
     for (i = 0; i < sub.topic_count && i < MAX_MQTT_TOPICS; i++) {
@@ -9702,6 +9726,23 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
         WBLOG_ERR(broker, "broker: UNSUBSCRIBE decode failed rc=%d", rc);
         return rc;
     }
+
+#ifdef WOLFMQTT_V5
+    /* [MQTT-3.11.3-1] A v5 UNSUBACK carries a Reason Code per filter.
+     * Refuse, before any filter is removed, one this client's tx_buf cannot
+     * hold, so no filter is left half applied. */
+    if (extra > 0 && bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+            !BrokerAck_Fits(bc, MQTT_DATA_LEN_SIZE + 1 + unsub.topic_count +
+                extra)) {
+        WBLOG_ERR(broker, "broker: UNSUBACK for %d filters too large sock=%d",
+            unsub.topic_count + extra, (int)bc->sock);
+        if (unsub.props != NULL) {
+            (void)MqttProps_Free(unsub.props);
+            unsub.props = NULL;
+        }
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+#endif
 
     /* Remove subscriptions and populate reason codes */
     for (i = 0; i < unsub.topic_count && i < MAX_MQTT_TOPICS; i++) {
