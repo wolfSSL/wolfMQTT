@@ -8295,9 +8295,12 @@ static int first_publish_resp_reason(const byte* buf, size_t len)
 #endif /* WOLFMQTT_V5 && WOLFMQTT_MAX_QOS >= 1 */
 
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
-/* Best-effort retain: a v5 QoS 2 PUBLISH whose retained store is full is still
- * delivered live to subscribers and answered with a success PUBREC. Only the
- * retained copy is skipped; the store stays at capacity. */
+/* A v5 QoS 2 PUBLISH whose retained copy cannot be stored (store full) is
+ * still delivered live to subscribers, but its PUBREC carries Reason Code
+ * 0x97 (Quota exceeded) so the publisher knows the message was not retained
+ * [MQTT-3.3.1-5]. A PUBREC of 0x80 or more ends the QoS 2 exchange (MQTT 5.0
+ * section 4.3.3), so Packet Identifier 7 is free again: reusing it publishes
+ * a new message. */
 TEST(qos2_retained_store_full_delivers_live)
 {
     MqttBroker broker;
@@ -8357,8 +8360,8 @@ TEST(qos2_retained_store_full_delivers_live)
     }
     ASSERT_EQ(BROKER_MAX_RETAINED, broker.retained_count);
 
-    /* Table is full, so the retained copy is skipped, but the message is still
-     * delivered live and answered with a success PUBREC. */
+    /* Table is full, so the retained copy is skipped; the message is still
+     * delivered live, and the PUBREC reports Quota exceeded. */
     mock_client_input_append(1, publish_retain, sizeof(publish_retain));
     for (i = 0; i < 16; i++) {
         MqttBroker_Step(&broker);
@@ -8372,9 +8375,17 @@ TEST(qos2_retained_store_full_delivers_live)
 
     ASSERT_EQ(1, sub_pubs);     /* delivered live despite full table */
     ASSERT_EQ(1, pub_pubrecs);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
             g_clients[1].out_len));
+
+    /* The exchange is over, so packet id 7 starts a new message. */
+    mock_client_input_append(1, publish_retain, sizeof(publish_retain));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(2, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -8473,9 +8484,10 @@ TEST(qos2_retained_store_full_v311_delivers_live)
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 1
-/* Best-effort retain on the QoS 1 path most applications hit: a v5 QoS 1
- * PUBLISH whose retained store is full is still delivered live and answered
- * with a success PUBACK. Only the retained copy is skipped. */
+/* The QoS 1 path most applications hit: a v5 QoS 1 PUBLISH whose retained
+ * store is full is still delivered live, and its PUBACK reports Reason Code
+ * 0x97 (Quota exceeded) since the retained copy was not kept
+ * [MQTT-3.3.1-5]. */
 TEST(qos1_retained_store_full_delivers_live)
 {
     MqttBroker broker;
@@ -8548,7 +8560,7 @@ TEST(qos1_retained_store_full_delivers_live)
 
     ASSERT_EQ(1, sub_pubs);     /* delivered live despite full table */
     ASSERT_EQ(1, pub_pubacks);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
             g_clients[1].out_len));
     MqttBroker_Stop(&broker);
@@ -8556,9 +8568,9 @@ TEST(qos1_retained_store_full_delivers_live)
 }
 
 #ifndef WOLFMQTT_STATIC_MEMORY
-/* Best-effort retain also covers a transient store failure: an allocation
- * failure in the retained store still delivers the message live and
- * acknowledges success, and stores nothing. */
+/* A transient store failure is handled the same way: an allocation failure
+ * in the retained store still delivers the message live, stores nothing, and
+ * reports Quota exceeded on the PUBACK. */
 TEST(qos1_retained_store_alloc_failure_delivers_live)
 {
     MqttBroker broker;
@@ -8619,9 +8631,9 @@ TEST(qos1_retained_store_alloc_failure_delivers_live)
     ASSERT_EQ(0, broker.retained_count);   /* nothing was stored */
     ASSERT_EQ(1, sub_pubs);                /* but still delivered live */
     ASSERT_EQ(1, pub_pubacks);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
-            g_clients[1].out_len));        /* acked success, not Quota */
+            g_clients[1].out_len));        /* not retained: Quota */
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);

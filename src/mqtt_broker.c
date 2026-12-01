@@ -9702,6 +9702,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
     char* topic = NULL;
     MqttQoS eff_qos;
     int fanout_failed = 0;
+    int retained_failed = 0;
 #if WOLFMQTT_MAX_QOS >= 2
     int qos2_duplicate = 0;
 #endif
@@ -9954,12 +9955,14 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                 #endif
                     );
                 if (ret_rc != MQTT_CODE_SUCCESS) {
-                    /* Retaining is best-effort: a store failure (table full,
-                     * oversized payload, transient alloc) does not reject the
-                     * PUBLISH. The message is still delivered live and
-                     * acknowledged; only the retained copy is not kept. */
+                    /* A store failure (table full, oversized payload,
+                     * transient alloc) does not reject the PUBLISH: it is
+                     * still delivered live. A v5 publisher is told the
+                     * retained copy was not kept (Quota exceeded below);
+                     * v3.1.1 has no failure acknowledgement. */
                     WBLOG_ERR(broker, "Retained store failed: %s",
                         MqttClient_ReturnCodeToString(ret_rc));
+                    retained_failed = 1;
                 }
             }
         }
@@ -10338,6 +10341,22 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
 #endif
         /* A subscriber's QoS 1/2 copy could not be queued, so the PUBLISH
          * must not be acknowledged as accepted. */
+    #ifdef WOLFMQTT_V5
+        /* [MQTT-3.3.1-5] The retained copy could not be stored: report it
+         * with Quota exceeded (MQTT 5.0 section 3.4.2.1). A failure PUBREC
+         * ends the QoS 2 exchange (section 4.3.3), so no PUBREL follows. */
+        if (retained_failed && !fanout_failed &&
+                bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+            resp.reason_code = MQTT_REASON_QUOTA_EXCEEDED;
+        #if WOLFMQTT_MAX_QOS >= 2
+            if (pub.qos == MQTT_QOS_2) {
+                BrokerInboundQos2_Remove(bc, pub.packet_id);
+            }
+        #endif
+        }
+    #else
+        (void)retained_failed;
+    #endif
         if (fanout_failed) {
         #ifdef WOLFMQTT_V5
             if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {

@@ -124,8 +124,10 @@ When built with `WOLFMQTT_STATIC_MEMORY`, the broker uses fixed-size arrays inst
 Retaining a message is best-effort. A `RETAIN=1` PUBLISH whose retained copy
 cannot be stored (the retained table is full at `BROKER_MAX_RETAINED`, the
 payload exceeds `BROKER_MAX_PAYLOAD_LEN`, or an allocation fails) is still
-delivered to every current subscriber and acknowledged with success at any QoS
-or protocol level. Only the retained copy is skipped, so a later subscriber will
+delivered to every current subscriber. An MQTT v5 QoS 1 or QoS 2 publisher
+receives its PUBACK or PUBREC with Reason Code 0x97 (Quota exceeded) so it knows
+the message was not retained; MQTT v3.1.1 has no failure acknowledgement, so a
+v3.1.1 publisher is acknowledged as usual. Only the retained copy is skipped, so a later subscriber will
 not receive that message until the topic is published again with room to store
 it. The skipped retained copy is logged broker-side. This matches how servers
 such as Mosquitto treat a full retained store: live delivery is never sacrificed
