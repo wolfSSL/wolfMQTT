@@ -11987,6 +11987,58 @@ TEST(wait_message_nonblock_expired_keepalive_ping_disconnects)
 }
 #endif /* WOLFMQTT_NONBLOCK */
 
+#ifdef WOLFMQTT_NONBLOCK
+/* A MqttClient_Ping still waiting for its PINGRESP belongs to the old Network
+ * Connection. MqttClient_Connect must cancel it, as it does the auto
+ * keep-alive ping, so the next MqttClient_Ping sends a new PINGREQ instead of
+ * waiting on a response the previous connection will never deliver. */
+TEST(connect_cancels_pending_app_ping)
+{
+    int rc;
+    int i;
+    MqttConnect connect;
+    static const byte connack[] = { 0x20, 0x02, 0x00, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    g_pingreq_writes = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(1, g_pingreq_writes);
+    ASSERT_NE(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+
+    /* Reconnect on a new Network Connection. */
+    (void)MqttClient_Flags(&test_client, MQTT_CLIENT_FLAG_CONNECT_SENT, 0);
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, connack, sizeof(connack));
+    g_canned_len = (int)sizeof(connack);
+    g_canned_pos = 0;
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.keep_alive_sec = 0;
+    connect.clean_session = 1;
+    connect.client_id = "test_client";
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Connect(&test_client, &connect);
+    }
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+    ASSERT_EQ(0, test_client.ping.stat.isReadActive);
+    ASSERT_EQ(0, test_client.ping.stat.isWriteActive);
+
+    test_net.read = mock_net_read_wouldblock;
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(2, g_pingreq_writes);
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
 TEST(connect_arms_keepalive_and_disconnect_disarms)
 {
     int rc;
@@ -12742,6 +12794,9 @@ void run_mqtt_client_tests(void)
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_nonblock_returns_continue_for_deferred_ping);
     RUN_TEST(wait_message_nonblock_expired_keepalive_ping_disconnects);
+#endif
+#ifdef WOLFMQTT_NONBLOCK
+    RUN_TEST(connect_cancels_pending_app_ping);
 #endif
     RUN_TEST(connect_arms_keepalive_and_disconnect_disarms);
     RUN_TEST(connect_refused_leaves_keepalive_disarmed);

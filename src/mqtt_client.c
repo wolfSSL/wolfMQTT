@@ -4341,6 +4341,12 @@ int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
             return rc;
         }
     #endif
+        /* Likewise a MqttClient_Ping left waiting by the previous connection:
+         * its PINGRESP will never arrive on this one. */
+        rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+        if (rc != MQTT_CODE_SUCCESS) {
+            return rc;
+        }
 
         /* Flag write active / lock mutex */
         if ((rc = MqttWriteStart(client, &mc_connect->stat)) != 0) {
@@ -6173,6 +6179,12 @@ int MqttClient_Disconnect_ex(MqttClient *client, MqttDisconnect *p_disconnect)
             return rc;
         }
     #endif
+        /* Likewise a MqttClient_Ping left mid-exchange, which would otherwise
+         * keep its locks and pending response past the disconnect. */
+        rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+        if (rc != MQTT_CODE_SUCCESS) {
+            return rc;
+        }
     #ifdef WOLFMQTT_V5
         /* Use specified protocol version if set */
         disconnect->protocol_level = client->protocol_level;
