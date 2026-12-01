@@ -11457,9 +11457,11 @@ check_timeouts:
         WOLFMQTT_BROKER_TIME_T deadline = (WOLFMQTT_BROKER_TIME_T)
             (((word32)bc->keep_alive_sec * 3u + 1u) / 2u);
 
-        /* Enforce the first whole-second tick at or past 1.5x
-         * [MQTT-3.1.2-24] and MQTT v5 [MQTT-3.1.2-22]. */
-        if (now >= bc->last_rx && (now - bc->last_rx) >= deadline) {
+        /* [MQTT-3.1.2-24] (MQTT v5 [MQTT-3.1.2-22]): close after 1.5x Keep
+         * Alive with no packet. last_rx is truncated to its whole second, so
+         * the full 1.5x has passed for certain only once the elapsed count
+         * exceeds the deadline. */
+        if (now >= bc->last_rx && (now - bc->last_rx) > deadline) {
             WBLOG_ERR(broker, "broker: keepalive timeout sock=%d", (int)bc->sock);
         #ifdef WOLFMQTT_V5
         #ifndef WOLFMQTT_STATIC_MEMORY

@@ -7280,9 +7280,10 @@ TEST(accepted_connack_pending_survives_keepalive_deadline)
     ASSERT_NOT_NULL(bc);
     ASSERT_EQ(0, bc->connack_pending_len);
 
-    /* Keep alive monitoring is running now: 1.5x past the new baseline
-     * closes the client as usual. */
-    g_broker_time_s = 6;
+    /* Keep alive monitoring is running now: once 1.5x past the new baseline
+     * has passed for certain on the whole-second clock (one tick after the
+     * 3 s deadline), the client is closed as usual. */
+    g_broker_time_s = 7;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -7320,8 +7321,9 @@ TEST(pending_write_does_not_bypass_keepalive)
     ASSERT_EQ((int)sizeof(ping_req), bc->direct_pending_len);
     ASSERT_FALSE(g_client_closed);
 
-    /* [MQTT-3.1.2-24] Keep Alive 2 expires at the exact 1.5x deadline. */
-    g_broker_time_s = 3;
+    /* [MQTT-3.1.2-24] Keep Alive 2 expires once its 1.5x deadline (3 s) has
+     * passed for certain on the whole-second clock, at tick 4. */
+    g_broker_time_s = 4;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -7665,7 +7667,12 @@ TEST(broker_step_reports_listener_accept_failure)
     MqttBroker_Free(&broker);
 }
 
-TEST(broker_keepalive_expires_at_exact_deadline)
+/* [MQTT-3.1.2-24] The Server disconnects a client that sends nothing for
+ * 1.5 times its Keep Alive. The broker clock counts whole seconds and the
+ * last packet arrived somewhere within tick 0, so for Keep Alive 2 (3 s) a
+ * full 3 s has passed for certain only at tick 4; at tick 3 as little as
+ * 2 s may have passed, so the client must still be connected. */
+TEST(broker_keepalive_never_expires_early)
 {
     MqttBroker broker;
     MqttBrokerNet net;
@@ -7690,8 +7697,11 @@ TEST(broker_keepalive_expires_at_exact_deadline)
     (void)MqttBroker_Step(&broker);
     ASSERT_FALSE(g_client_closed);
 
-    /* Keep Alive 2 has an exact 1.5x deadline at tick 3. */
     g_broker_time_s = 3;
+    (void)MqttBroker_Step(&broker);
+    ASSERT_FALSE(g_client_closed);
+
+    g_broker_time_s = 4;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -21180,7 +21190,7 @@ int main(int argc, char** argv)
     RUN_TEST(puback_write_failure_fires_will);
 #endif
 #endif
-    RUN_TEST(broker_keepalive_expires_at_exact_deadline);
+    RUN_TEST(broker_keepalive_never_expires_early);
     RUN_TEST(broker_step_reports_listener_accept_failure);
 #if !defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
     RUN_TEST(disconnect_v311_nonzero_remain_len_fires_will);
