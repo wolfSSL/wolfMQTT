@@ -9228,6 +9228,7 @@ static int BrokerFilters_CountExtra(BrokerClient* bc, int rx_len, byte* p,
     word16 flen = 0;
     byte options;
     int extra = 0;
+    int n;
     int header_len = bc->client.packet.header_len;
     int remain_len = bc->client.packet.remain_len;
 
@@ -9243,15 +9244,16 @@ static int BrokerFilters_CountExtra(BrokerClient* bc, int rx_len, byte* p,
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
     }
     while (p < end) {
-        if (MqttDecode_Num(p, &flen, (word32)(end - p)) !=
-                MQTT_DATA_LEN_SIZE) {
+        /* Same string checks as the decoder: length within the packet,
+         * well-formed UTF-8, no U+0000 [MQTT-1.5.3-1], [MQTT-1.5.3-2]. */
+        n = MqttDecode_String(p, &f, &flen, (word32)(end - p));
+        if (n < 0) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-        p += MQTT_DATA_LEN_SIZE;
-        if ((word32)(end - p) < (word32)flen + (with_options ? 1U : 0U)) {
+        p += n;
+        if (with_options && p >= end) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-        f = (const char*)p;
     #ifdef WOLFMQTT_V5
         if (!MqttPacket_TopicFilterValid_ex(f, flen, bc->protocol_level)) {
     #else
@@ -9259,7 +9261,6 @@ static int BrokerFilters_CountExtra(BrokerClient* bc, int rx_len, byte* p,
     #endif
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-        p += flen;
         if (with_options) {
             options = *p++;
         #ifdef WOLFMQTT_V5

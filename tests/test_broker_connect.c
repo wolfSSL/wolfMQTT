@@ -5725,9 +5725,10 @@ TEST(reconnect_different_client_does_not_inherit_orphaned_subs)
 /* Build a SUBSCRIBE (is_sub, options byte qos) or UNSUBSCRIBE with n
  * one-letter Topic Filters 'a', 'b', ... and Packet Identifier 1 (MQTT 3.1.1
  * sections 3.8 and 3.10; v5 adds a zero Property Length). With last set, the
- * last filter is that string instead. Returns the frame length. */
-static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
-    byte qos, const char* last)
+ * last filter is its first last_len bytes instead (-1 for its whole string).
+ * Returns the frame length. */
+static size_t build_many_filters_ex(byte* out, int is_sub, int v5, int n,
+    byte qos, const char* last, int last_len)
 {
     size_t pos = 0;
     int remain = 2 + (v5 ? 1 : 0);
@@ -5735,8 +5736,11 @@ static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
     int vbi;
     word16 flen;
 
+    if (last != NULL && last_len < 0) {
+        last_len = (int)XSTRLEN(last);
+    }
     for (i = 0; i < n; i++) {
-        flen = (word16)((i == n - 1 && last != NULL) ? XSTRLEN(last) : 1);
+        flen = (word16)((i == n - 1 && last != NULL) ? last_len : 1);
         remain += 2 + flen + (is_sub ? 1 : 0);
     }
     out[pos++] = is_sub ? 0x82 : 0xA2;
@@ -5749,7 +5753,7 @@ static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
     }
     for (i = 0; i < n; i++) {
         if (i == n - 1 && last != NULL) {
-            flen = (word16)XSTRLEN(last);
+            flen = (word16)last_len;
             out[pos++] = (byte)(flen >> 8);
             out[pos++] = (byte)flen;
             XMEMCPY(&out[pos], last, flen);
@@ -5765,6 +5769,12 @@ static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
         }
     }
     return pos;
+}
+
+static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
+    byte qos, const char* last)
+{
+    return build_many_filters_ex(out, is_sub, v5, n, qos, last, -1);
 }
 
 /* [MQTT-3.8.4-4] / [MQTT-3.8.4-5] A SUBSCRIBE with several filters is
@@ -6013,6 +6023,55 @@ TEST(unsubscribe_over_max_topics_removes_extra_filters)
 /* A malformed filter past MAX_MQTT_TOPICS still makes the whole SUBSCRIBE a
  * Malformed Packet ([MQTT-4.7.1-2]: '#' must be the last character), so the
  * connection is closed. */
+/* [MQTT-1.5.3-1] / [MQTT-1.5.3-2] A Topic Filter is an MQTT UTF-8 string:
+ * ill-formed UTF-8 or U+0000 makes the packet malformed even past the
+ * MAX_MQTT_TOPICS filters the broker keeps, for SUBSCRIBE and UNSUBSCRIBE. */
+static int over_max_topics_bad_string_closes(int is_sub, const char* last,
+    int last_len)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    int i;
+    int closed;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_many_filters_ex(frame, is_sub, 0, MAX_MQTT_TOPICS + 1, 0x00,
+        last, last_len);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    closed = g_clients[0].closed &&
+        count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+            is_sub ? MQTT_PACKET_TYPE_SUBSCRIBE_ACK :
+                MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK) == 0;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return closed;
+}
+
+TEST(over_max_topics_bad_utf8_or_nul_extra_closes)
+{
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(1, "\xFF", 1));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(1, "a\0b", 3));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(0, "\xFF", 1));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(0, "a\0b", 3));
+}
+
 TEST(subscribe_over_max_topics_malformed_extra_closes)
 {
     MqttBroker broker;
@@ -21410,6 +21469,7 @@ int main(int argc, char** argv)
     RUN_TEST(subscribe_over_max_topics_refuses_extra_filters);
     RUN_TEST(unsubscribe_over_max_topics_removes_extra_filters);
     RUN_TEST(subscribe_over_max_topics_malformed_extra_closes);
+    RUN_TEST(over_max_topics_bad_utf8_or_nul_extra_closes);
 #ifdef WOLFMQTT_V5
     RUN_TEST(subscribe_over_max_topics_v5_subscription_id_disconnects);
 #endif

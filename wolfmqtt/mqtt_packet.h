@@ -841,7 +841,11 @@ WOLFMQTT_API int MqttEncode_Num(byte *buf, word16 len);
 WOLFMQTT_LOCAL int MqttDecode_Int(byte* buf, word32* len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_Int(byte* buf, word32 len);
 
-WOLFMQTT_LOCAL int MqttDecode_String(byte *buf, const char **pstr,
+/* Decode an MQTT UTF-8 Encoded String at buf (2-byte length, then the
+ * bytes), rejecting ill-formed UTF-8 and U+0000 [MQTT-1.5.3-1]/[MQTT-1.5.3-2].
+ * Returns the bytes consumed or a negative MQTT_CODE_ERROR_*. Exported so the
+ * broker can validate strings the packet decoders do not keep. */
+WOLFMQTT_API int MqttDecode_String(byte *buf, const char **pstr,
     word16 *pstr_len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_String(byte *buf, const char *str);
 
