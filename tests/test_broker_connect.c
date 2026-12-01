@@ -9028,6 +9028,104 @@ TEST(takeover_v5_zero_session_expiry_publishes_will)
     ASSERT_TRUE(closed);
 }
 
+#ifdef WOLFMQTT_BROKER_WILL
+/* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
+ * topic, then send a DISCONNECT with Reason Code 0x00 and n_props User
+ * Properties (identifier 0x26, "k" / "v"). With bad_last set, the last one
+ * is instead a Server Reference (0x1C) "s", which a Client must not send.
+ * Returns the number of PUBLISH packets (the Will) the subscriber received. */
+static int disconnect_v5_many_props_wills(int n_props, int bad_last)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte disconnect[16 + 7 * (MQTT_MAX_PROPS + 1)];
+    static const byte one_prop[] = { 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v' };
+    static const byte bad_prop[] = { 0x1C, 0x00, 0x01, 's' };
+    byte props_vbi[4];
+    byte remain_vbi[4];
+    int props_len;
+    int props_vbi_len;
+    int remain_vbi_len;
+    int pos = 0;
+    int i;
+    int publishes;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT, Will Flag and Clean Start, ClientId "P", Will Topic
+     * "lwt", Will Payload "bye". */
+    static const byte pub_connect[] = {
+        0x10, 0x19, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x00,
+        0x00, 0x01, 'P',
+        0x00,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+
+    props_len = (n_props - (bad_last ? 1 : 0)) * (int)sizeof(one_prop) +
+        (bad_last ? (int)sizeof(bad_prop) : 0);
+    props_vbi_len = MqttEncode_Vbi(props_vbi, (word32)props_len);
+    remain_vbi_len = MqttEncode_Vbi(remain_vbi,
+        (word32)(1 + props_vbi_len + props_len));
+    disconnect[pos++] = 0xE0;
+    XMEMCPY(&disconnect[pos], remain_vbi, (size_t)remain_vbi_len);
+    pos += remain_vbi_len;
+    disconnect[pos++] = 0x00; /* Reason Code: Normal disconnection */
+    XMEMCPY(&disconnect[pos], props_vbi, (size_t)props_vbi_len);
+    pos += props_vbi_len;
+    for (i = 0; i < n_props - (bad_last ? 1 : 0); i++) {
+        XMEMCPY(&disconnect[pos], one_prop, sizeof(one_prop));
+        pos += (int)sizeof(one_prop);
+    }
+    if (bad_last) {
+        XMEMCPY(&disconnect[pos], bad_prop, sizeof(bad_prop));
+        pos += (int)sizeof(bad_prop);
+    }
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, disconnect, (size_t)pos);
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    publishes = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return publishes;
+}
+
+/* [MQTT-3.14.4-3] A DISCONNECT with Reason Code 0x00 discards the Will, and
+ * MQTT 5.0 sets no limit on its Property count. One more well-formed User
+ * Property than MQTT_MAX_PROPS must not turn it into an abnormal close that
+ * publishes the Will; a DISCONNECT whose extra Property is not allowed from a
+ * Client still does. */
+TEST(disconnect_v5_props_over_count_discards_will)
+{
+    ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS, 0));
+    ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 0));
+    ASSERT_EQ(1, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 1));
+}
+#endif /* WOLFMQTT_BROKER_WILL */
+
 #ifndef WOLFMQTT_DYN_PROP
 /* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
  * topic, leave the shared property pool one slot short of the publisher's
@@ -20636,6 +20734,7 @@ int main(int argc, char** argv)
     RUN_TEST(takeover_v5_will_delay_resumed_session_discards_will);
     RUN_TEST(takeover_v5_clean_start_publishes_will);
     RUN_TEST(takeover_v5_zero_session_expiry_publishes_will);
+    RUN_TEST(disconnect_v5_props_over_count_discards_will);
 #ifndef WOLFMQTT_DYN_PROP
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_0_discards_will);
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_4_publishes_will);
