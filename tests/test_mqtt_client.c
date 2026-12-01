@@ -11988,6 +11988,128 @@ TEST(wait_message_nonblock_expired_keepalive_ping_disconnects)
 #endif /* WOLFMQTT_NONBLOCK */
 
 #ifdef WOLFMQTT_NONBLOCK
+/* The keep-alive deadline must not discard a PINGRESP that is already
+ * available: MQTT 3.1.1 and 5.0 section 3.13, a PINGRESP shows the Server is
+ * alive. The pending ping is resumed first and the connection closed only if
+ * the PINGRESP is still missing. */
+TEST(wait_message_nonblock_keepalive_reads_pingresp_before_deadline_close)
+{
+    int rc;
+    word32 now;
+    static const byte pingresp[] = { 0xD0, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_canned;
+    test_net.disconnect = mock_net_disconnect_counting;
+    XMEMCPY(g_canned_buf, pingresp, sizeof(pingresp));
+    g_canned_len = (int)sizeof(pingresp);
+    g_canned_pos = 0;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_NE(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
+}
+
+#ifdef WOLFMQTT_MULTITHREAD
+/* Multithreaded form of the case above: another thread's reader received the
+ * PINGRESP and marked the keep-alive ping's pending response done, while the
+ * ping's own state machine still waits. The owner must observe that response
+ * rather than expire the ping past the deadline. */
+TEST(wait_message_keepalive_honors_pingresp_done_by_other_reader)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    XMEMSET(&test_client.keep_alive_ping, 0,
+        sizeof(test_client.keep_alive_ping));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_RespList_Add(&test_client,
+        MQTT_PACKET_TYPE_PING_RESP, 0, &test_client.keep_alive_ping.pendResp,
+        &test_client.keep_alive_ping));
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+    /* As set by the other thread's reader on a PINGRESP. */
+    test_client.keep_alive_ping.pendResp.packet_ret = MQTT_CODE_SUCCESS;
+    test_client.keep_alive_ping.pendResp.packetDone = 1;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_NE(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
+    ASSERT_TRUE(test_client.firstPendResp == NULL);
+}
+#endif /* WOLFMQTT_MULTITHREAD */
+
+/* The client clock counts whole seconds, so a PINGREQ sent exactly
+ * keep_alive_sec ticks ago may have been sent less than a full Keep Alive
+ * period ago (MQTT 3.1.1 and 5.0 section 3.1.2.10). It must not expire until
+ * one more tick has passed. */
+TEST(wait_message_nonblock_keepalive_ping_not_expired_at_boundary)
+{
+    int rc = MQTT_CODE_SUCCESS;
+    int tries;
+    word32 now = 0;
+
+    for (tries = 0; tries < 3; tries++) {
+        ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+        test_client_connect_sent();
+        (void)MqttClient_Flags(&test_client, 0,
+            MQTT_CLIENT_FLAG_IS_CONNECTED);
+        g_disconnect_calls = 0;
+        test_net.write = mock_net_write_count_ping;
+        test_net.read = mock_net_read_wouldblock;
+        test_net.disconnect = mock_net_disconnect_counting;
+
+        now = WOLFMQTT_GET_TIME_S();
+        test_client.keep_alive_sec = 10;
+        test_client.last_tx_time = now;
+        test_client.keep_alive_ping_sent = now - 10;
+        test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+        rc = MqttClient_WaitMessage(&test_client, 0);
+        /* Retry if the clock ticked during the call. */
+        if (WOLFMQTT_GET_TIME_S() == now) {
+            break;
+        }
+    }
+    ASSERT_TRUE(tries < 3);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_EQ(MQTT_MSG_WAIT, test_client.keep_alive_ping.stat.write);
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_BEGIN;
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
 /* A MqttClient_Ping still waiting for its PINGRESP belongs to the old Network
  * Connection. MqttClient_Connect must cancel it, as it does the auto
  * keep-alive ping, so the next MqttClient_Ping sends a new PINGREQ instead of
@@ -12794,6 +12916,11 @@ void run_mqtt_client_tests(void)
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_nonblock_returns_continue_for_deferred_ping);
     RUN_TEST(wait_message_nonblock_expired_keepalive_ping_disconnects);
+    RUN_TEST(wait_message_nonblock_keepalive_reads_pingresp_before_deadline_close);
+    RUN_TEST(wait_message_nonblock_keepalive_ping_not_expired_at_boundary);
+#ifdef WOLFMQTT_MULTITHREAD
+    RUN_TEST(wait_message_keepalive_honors_pingresp_done_by_other_reader);
+#endif
 #endif
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(connect_cancels_pending_app_ping);

@@ -6519,23 +6519,32 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
      * Drive it to completion here so a later ping is not entered with stale
      * state, which would skip the PINGREQ and stretch the real ping interval. */
     if (client->keep_alive_ping.stat.write != MQTT_MSG_BEGIN) {
-        /* A nonblocking wait never times out on its own. MQTT 3.1.1 and 5.0
-         * section 3.1.2.10: with no PINGRESP a full Keep Alive period after
-         * the PINGREQ, close the Network Connection. */
+        /* Resume first, so a PINGRESP already received (by this call's read
+         * or by another thread's reader) completes the ping and is never
+         * discarded by the deadline below (MQTT 3.1.1 and 5.0 section 3.13). */
+        rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
+        if (rc == MQTT_CODE_ERROR_TIMEOUT) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+        }
+        if (rc != MQTT_CODE_CONTINUE) {
+            return rc;
+        }
+        /* Still pending. A nonblocking wait never times out on its own.
+         * MQTT 3.1.1 and 5.0 section 3.1.2.10: with no PINGRESP a full Keep
+         * Alive period after the PINGREQ, close the Network Connection. The
+         * clock counts whole seconds, so the PINGREQ may have gone out late
+         * in its second: expire only once more than keep_alive_sec ticks
+         * have passed, never before the full period. */
         now = WOLFMQTT_GET_TIME_S();
         if (now < client->keep_alive_ping_sent) {
             /* Clock stepped backward: re-baseline instead of expiring. */
             client->keep_alive_ping_sent = now;
         }
-        else if (now - client->keep_alive_ping_sent >=
+        else if (now - client->keep_alive_ping_sent >
                 (word32)client->keep_alive_sec) {
             (void)MqttClient_CancelMessage(client,
                 (MqttObject*)&client->keep_alive_ping);
             (void)MqttClient_NetDisconnect_Wait(client);
-            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
-        }
-        rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
-        if (rc == MQTT_CODE_ERROR_TIMEOUT) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
         }
         return rc;
