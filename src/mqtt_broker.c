@@ -2843,6 +2843,21 @@ static void BrokerClient_OnPubComp(BrokerClient* bc, word16 packet_id)
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 #endif /* !WOLFMQTT_STATIC_MEMORY */
 
+#if defined(WOLFMQTT_BROKER_WILL) && defined(WOLFMQTT_V5) && \
+    !defined(WOLFMQTT_STATIC_MEMORY)
+/* Release a pending-Will record reserved at CONNECT and not used. */
+static void BrokerClient_FreeWillRsv(BrokerClient* bc)
+{
+    if (bc->will_rsv != NULL) {
+        if (bc->will_rsv->client_id != NULL) {
+            WOLFMQTT_FREE(bc->will_rsv->client_id);
+        }
+        WOLFMQTT_FREE(bc->will_rsv);
+        bc->will_rsv = NULL;
+    }
+}
+#endif
+
 static void BrokerClient_Free(BrokerClient* bc)
 {
     if (bc == NULL) {
@@ -2910,6 +2925,7 @@ static void BrokerClient_Free(BrokerClient* bc)
         BROKER_FORCE_ZERO(bc->will_props, bc->will_props_len);
         WOLFMQTT_FREE(bc->will_props);
     }
+    BrokerClient_FreeWillRsv(bc);
 #endif
 #endif
     if (bc->tx_buf) {
@@ -6266,6 +6282,7 @@ static void BrokerClient_ClearWill(BrokerClient* bc)
         WOLFMQTT_FREE(bc->will_props);
         bc->will_props = NULL;
     }
+    BrokerClient_FreeWillRsv(bc);
 #endif
     bc->will_props_len = 0;
 #endif
@@ -6355,6 +6372,45 @@ static int BrokerPendingWill_Reserved(MqttBroker* broker,
 #endif
     return n;
 }
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Allocate the pending-Will record (and its ClientId copy) a delayed Will
+ * needs when the connection ends [MQTT-3.1.2-8]. Reserved at CONNECT, so an
+ * allocation failure at disconnect cannot publish the Will before its Will
+ * Delay Interval; BrokerPendingWill_Add moves the Will into it. */
+static int BrokerPendingWill_Reserve(BrokerClient* bc)
+{
+    BrokerPendingWill* pw = NULL;
+    size_t id_len;
+    int rc = MQTT_CODE_SUCCESS;
+
+    if (bc->will_rsv == NULL) {
+        if (bc->client_id == NULL) {
+            rc = MQTT_CODE_ERROR_BAD_ARG;
+        }
+        if (rc == MQTT_CODE_SUCCESS) {
+            pw = (BrokerPendingWill*)WOLFMQTT_MALLOC(sizeof(BrokerPendingWill));
+            if (pw == NULL) {
+                rc = MQTT_CODE_ERROR_MEMORY;
+            }
+        }
+        if (rc == MQTT_CODE_SUCCESS) {
+            XMEMSET(pw, 0, sizeof(*pw));
+            id_len = XSTRLEN(bc->client_id);
+            pw->client_id = (char*)WOLFMQTT_MALLOC(id_len + 1);
+            if (pw->client_id == NULL) {
+                WOLFMQTT_FREE(pw);
+                rc = MQTT_CODE_ERROR_MEMORY;
+            }
+            else {
+                XMEMCPY(pw->client_id, bc->client_id, id_len + 1);
+                bc->will_rsv = pw;
+            }
+        }
+    }
+    return rc;
+}
+#endif
 #endif /* WOLFMQTT_V5 */
 
 /* Add a pending will to be published after delay expires */
@@ -6365,6 +6421,7 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
 #else
     BrokerPendingWill* wcur;
     int wcount = 0;
+    int moved = 0;
 #endif
 
     BrokerPendingWill* pw = NULL;
@@ -6414,22 +6471,43 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
         }
     }
 #else
+#ifdef WOLFMQTT_V5
+    /* A record reserved at CONNECT (and counted by the CONNECT quota check):
+     * move the Will into it, allocating nothing. */
+    if (bc->will_rsv != NULL) {
+        pw = bc->will_rsv;
+        bc->will_rsv = NULL;
+        pw->topic = bc->will_topic;
+        bc->will_topic = NULL;
+        pw->payload = bc->will_payload;
+        pw->payload_len = bc->will_payload_len;
+        bc->will_payload = NULL;
+        bc->will_payload_len = 0;
+        pw->props = bc->will_props;
+        pw->props_len = bc->will_props_len;
+        bc->will_props = NULL;
+        bc->will_props_len = 0;
+        moved = 1;
+    }
+#endif
     /* Bound the dynamic list: repeated abnormal closes with unique client IDs
      * must not grow pending_wills without limit. When full, fail so the caller
      * publishes the Will immediately instead of retaining it. */
-    for (wcur = broker->pending_wills; wcur != NULL; wcur = wcur->next) {
-        wcount++;
+    if (!moved) {
+        for (wcur = broker->pending_wills; wcur != NULL; wcur = wcur->next) {
+            wcount++;
+        }
+        if (wcount >= BROKER_MAX_PENDING_WILLS) {
+            rc = MQTT_CODE_ERROR_MEMORY;
+        }
     }
-    if (wcount >= BROKER_MAX_PENDING_WILLS) {
-        rc = MQTT_CODE_ERROR_MEMORY;
-    }
-    if (rc == MQTT_CODE_SUCCESS) {
+    if (rc == MQTT_CODE_SUCCESS && !moved) {
         pw = (BrokerPendingWill*)WOLFMQTT_MALLOC(sizeof(BrokerPendingWill));
         if (pw == NULL) {
             rc = MQTT_CODE_ERROR_MEMORY;
         }
     }
-    if (rc == MQTT_CODE_SUCCESS) {
+    if (rc == MQTT_CODE_SUCCESS && !moved) {
         int id_len = (int)XSTRLEN(bc->client_id);
         int t_len = (int)XSTRLEN(bc->will_topic);
         XMEMSET(pw, 0, sizeof(*pw));
@@ -8849,6 +8927,16 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
         ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
         goto send_connack;
     }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    /* Reserve its storage too, so deferring it at disconnect cannot fail. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            BrokerPendingWill_Reserve(bc) != MQTT_CODE_SUCCESS) {
+        WBLOG_ERR(broker, "broker: pending-will reserve failed sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        goto send_connack;
+    }
+#endif
 #endif
 
     bc->session_established = 1;

@@ -788,6 +788,12 @@ typedef struct BrokerClient {
     int                live_q_count;
     BrokerStaticOutPub live_q[BROKER_MAX_STATIC_LIVE_MSGS];
 #endif
+#if defined(WOLFMQTT_BROKER_WILL) && defined(WOLFMQTT_V5) && \
+    !defined(WOLFMQTT_STATIC_MEMORY)
+    /* Pending-Will record allocated at CONNECT for a delayed Will, so the
+     * Will can be deferred at disconnect without allocating. */
+    struct BrokerPendingWill* will_rsv;
+#endif
 } BrokerClient;
 
 /* -------------------------------------------------------------------------- */
