@@ -13,7 +13,7 @@ concurrency:
 jobs:
   compiler_test:
     name: ${{ matrix.cc }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os || 'ubuntu-latest' }}
     timeout-minutes: 15
     strategy:
       fail-fast: false
@@ -23,7 +23,9 @@ jobs:
         include:
           - cc: gcc-11
           - cc: gcc-13
+          # clang-14 is no longer packaged on the newest ubuntu-latest image.
           - cc: clang-14
+            os: ubuntu-22.04
           - cc: clang-17
 
     steps:
