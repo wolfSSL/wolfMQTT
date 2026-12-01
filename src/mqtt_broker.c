@@ -7733,16 +7733,24 @@ static int BrokerSend_PingResp(BrokerClient* bc)
     return BrokerClient_WriteResp(bc, 2);
 }
 
-int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
-    const byte* return_codes, int return_code_count)
+/* Send a SUBACK with return_code_count codes followed by extra_count copies
+ * of extra_code, for filters past the MAX_MQTT_TOPICS this broker keeps. */
+static int BrokerSend_SubAckEx(BrokerClient* bc, word16 packet_id,
+    const byte* return_codes, int return_code_count, int extra_count,
+    byte extra_code)
 {
     int remain_len;
     int pos = 0;
     int i;
     int i_chk;
 
-    if (bc == NULL || return_codes == NULL || return_code_count <= 0) {
+    if (bc == NULL || return_codes == NULL || return_code_count <= 0 ||
+            extra_count < 0) {
         return MQTT_CODE_ERROR_BAD_ARG;
+    }
+    if (extra_count > 0 &&
+            !MqttPacket_SubAckReturnCodeValid(extra_code, bc->protocol_level)) {
+        return MQTT_CODE_ERROR_MALFORMED_DATA;
     }
 
     /* [MQTT-3.9.3-2] Refuse to serialize a reserved SUBACK return code.
@@ -7762,8 +7770,8 @@ int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
     }
 
     WBLOG_INFO(bc->broker, "broker: SUBACK sock=%d packet_id=%u topics=%d",
-        (int)bc->sock, packet_id, return_code_count);
-    remain_len = MQTT_DATA_LEN_SIZE + return_code_count;
+        (int)bc->sock, packet_id, return_code_count + extra_count);
+    remain_len = MQTT_DATA_LEN_SIZE + return_code_count + extra_count;
 #ifdef WOLFMQTT_V5
     if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
         remain_len += 1; /* property length (0) */
@@ -7786,8 +7794,18 @@ int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
     for (i = 0; i < return_code_count; i++) {
         bc->tx_buf[pos++] = return_codes[i];
     }
+    for (i = 0; i < extra_count; i++) {
+        bc->tx_buf[pos++] = extra_code;
+    }
 
     return BrokerClient_WriteResp(bc, pos);
+}
+
+int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
+    const byte* return_codes, int return_code_count)
+{
+    return BrokerSend_SubAckEx(bc, packet_id, return_codes,
+        return_code_count, 0, 0);
 }
 
 #ifdef WOLFMQTT_V5
@@ -9112,6 +9130,136 @@ static int BrokerDecodeRc(const BrokerClient* bc, int rx_len, int rc,
     return rc;
 }
 
+/* MAX_MQTT_TOPICS bounds the filters one SUBSCRIBE or UNSUBSCRIBE decodes,
+ * but the spec sets no limit ([MQTT-3.8.4-4], [MQTT-3.10.4-6]). When the
+ * decoder stops there, check the rest of the fully received packet the way
+ * the decoder does (length, filter syntax, options byte) and return how many
+ * filters follow the last decoded one at p, or a negative code if the packet
+ * is malformed or was cut short by the receive buffer. For a v5 SUBSCRIBE,
+ * *unsup reports a filter using a feature advertised as unavailable. */
+static int BrokerFilters_CountExtra(BrokerClient* bc, int rx_len, byte* p,
+    int with_options, byte* unsup)
+{
+    byte* end;
+    const char* f;
+    word16 flen = 0;
+    byte options;
+    int extra = 0;
+    int header_len = bc->client.packet.header_len;
+    int remain_len = bc->client.packet.remain_len;
+
+#ifndef WOLFMQTT_V5
+    (void)unsup;
+#endif
+    if (header_len <= 0 || remain_len <= 0 ||
+            header_len + remain_len > rx_len) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+    end = &bc->rx_buf[header_len + remain_len];
+    if (p < bc->rx_buf || p > end) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    while (p < end) {
+        if (MqttDecode_Num(p, &flen, (word32)(end - p)) !=
+                MQTT_DATA_LEN_SIZE) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+        p += MQTT_DATA_LEN_SIZE;
+        if ((word32)(end - p) < (word32)flen + (with_options ? 1U : 0U)) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+        f = (const char*)p;
+    #ifdef WOLFMQTT_V5
+        if (!MqttPacket_TopicFilterValid_ex(f, flen, bc->protocol_level)) {
+    #else
+        if (!MqttPacket_TopicFilterValid(f, flen)) {
+    #endif
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+        p += flen;
+        if (with_options) {
+            options = *p++;
+        #ifdef WOLFMQTT_V5
+            if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                /* MQTT 5.0 section 3.8.3.1 */
+                if ((options & 0xC0) != 0 || (options & 0x03) > MQTT_QOS_2 ||
+                        ((options >> 4) & 0x03) == 0x03) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+                if (unsup != NULL && *unsup == 0) {
+                    if (flen >= 7 && XMEMCMP(f, "$share/", 7) == 0) {
+                        *unsup = MQTT_REASON_SS_NOT_SUPPORTED;
+                    }
+                #ifndef WOLFMQTT_BROKER_WILDCARDS
+                    else if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
+                        *unsup = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
+                    }
+                #endif
+                }
+            }
+            else
+        #endif
+            {
+                /* MQTT 3.1.1 section 3.8.3.1 */
+                if ((options & 0xFC) != 0 || (options & 0x03) > MQTT_QOS_2) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+            }
+        }
+        extra++;
+    }
+    return extra;
+}
+
+/* The decoder stopped a SUBSCRIBE at MAX_MQTT_TOPICS filters. Check and count
+ * the rest, and decode the v5 Properties again, which the failed decode
+ * released. Returns the packet length, or a negative code. */
+static int BrokerSubscribe_OverLimit(BrokerClient* bc, int rx_len,
+    MqttSubscribe* sub, int* extra, byte* unsup)
+{
+    const char* last = sub->topics[MAX_MQTT_TOPICS - 1].topic_filter;
+    word16 flen = 0;
+    int rc;
+#ifdef WOLFMQTT_V5
+    byte* p;
+    byte* end;
+    word32 props_len = 0;
+    int n;
+#endif
+
+    if (last == NULL || MqttDecode_Num((byte*)last - MQTT_DATA_LEN_SIZE,
+            &flen, MQTT_DATA_LEN_SIZE) != MQTT_DATA_LEN_SIZE) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    rc = BrokerFilters_CountExtra(bc, rx_len, (byte*)last + flen + 1, 1,
+        unsup);
+    if (rc < 0) {
+        return rc;
+    }
+    *extra = rc;
+    rc = bc->client.packet.header_len + bc->client.packet.remain_len;
+#ifdef WOLFMQTT_V5
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        /* Packet Identifier, then the Property Length and Properties */
+        p = &bc->rx_buf[bc->client.packet.header_len + MQTT_DATA_LEN_SIZE];
+        end = &bc->rx_buf[rc];
+        n = MqttDecode_Vbi(p, &props_len, (word32)(end - p));
+        if (n < 0) {
+            return n;
+        }
+        p += n;
+        if (props_len > 0) {
+            n = MqttDecode_Props(MQTT_PACKET_TYPE_SUBSCRIBE, &sub->props, p,
+                (word32)(end - p), props_len);
+            if (n < 0) {
+                return n;
+            }
+        }
+    }
+#endif
+    return rc;
+}
+
 static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
@@ -9123,6 +9271,8 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
     MqttSubscribe sub;
     MqttTopic topic_buf[MAX_MQTT_TOPICS];
     byte return_codes[MAX_MQTT_TOPICS];
+    int extra = 0;
+    byte extra_unsup = 0;
 
     XMEMSET(&sub, 0, sizeof(sub));
 #ifdef WOLFMQTT_V5
@@ -9134,6 +9284,11 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: SUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Subscribe(bc->rx_buf, rx_len, &sub);
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER &&
+            sub.topic_count >= MAX_MQTT_TOPICS) {
+        rc = BrokerSubscribe_OverLimit(bc, rx_len, &sub, &extra,
+            &extra_unsup);
+    }
     rc = BrokerDecodeRc(bc, rx_len, rc,
         sub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
@@ -9161,7 +9316,7 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
      * 3.2.2.3.11, 3.2.2.3.13, [MQTT-4.13.1-1]). Checked before any filter
      * is registered. */
     if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
-        byte unsup = 0;
+        byte unsup = extra_unsup;
 
         for (i = 0; i < sub.topic_count && i < MAX_MQTT_TOPICS &&
                 unsup == 0; i++) {
@@ -9320,7 +9475,14 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
 
     /* Use i (capped at MAX_MQTT_TOPICS) instead of sub.topic_count to
      * avoid reading past the end of the return_codes array */
-    rc = BrokerSend_SubAck(bc, sub.packet_id, return_codes, i);
+    /* Filters past MAX_MQTT_TOPICS are refused one by one [MQTT-3.8.4-5];
+     * v5 reports Quota exceeded (MQTT 5.0 section 3.9.3). */
+    rc = BrokerSend_SubAckEx(bc, sub.packet_id, return_codes, i, extra,
+    #ifdef WOLFMQTT_V5
+        (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) ?
+            (byte)MQTT_REASON_QUOTA_EXCEEDED :
+    #endif
+            (byte)MQTT_SUBSCRIBE_ACK_CODE_FAILURE);
 
 #ifdef WOLFMQTT_BROKER_RETAINED
 subscribe_cleanup:
@@ -9345,6 +9507,67 @@ subscribe_cleanup:
     return rc;
 }
 
+/* Remove the extra_count filters past MAX_MQTT_TOPICS starting at p (already
+ * checked by BrokerFilters_CountExtra) and encode into bc->tx_buf an UNSUBACK
+ * that also carries, in v5, a Reason Code for each of them (MQTT 5.0 section
+ * 3.11.3). ack holds the codes for the decoded filters. Returns the length. */
+static int BrokerSend_UnsubAckExtra(MqttBroker* broker, BrokerClient* bc,
+    const MqttUnsubscribeAck* ack, byte* p, int extra_count
+#ifdef WOLFMQTT_BROKER_PERSIST
+    , int* subs_changed
+#endif
+    )
+{
+    int remain_len = MQTT_DATA_LEN_SIZE;
+    int pos = 0;
+    int i;
+    int removed;
+    word16 flen = 0;
+    int codes = 0;
+
+#ifdef WOLFMQTT_V5
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        codes = 1;
+        remain_len += 1 + ack->reason_code_count + extra_count;
+    }
+#endif
+    if (1 + 4 + remain_len > (int)BROKER_CLIENT_TX_SZ(bc)) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+    bc->tx_buf[pos++] = MQTT_PACKET_TYPE_SET(MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK);
+    pos += MqttEncode_Vbi(&bc->tx_buf[pos], (word32)remain_len);
+    pos += MqttEncode_Num(&bc->tx_buf[pos], ack->packet_id);
+#ifdef WOLFMQTT_V5
+    if (codes) {
+        bc->tx_buf[pos++] = 0; /* Property Length */
+        for (i = 0; i < ack->reason_code_count; i++) {
+            bc->tx_buf[pos++] = ack->reason_codes[i];
+        }
+    }
+#endif
+    for (i = 0; i < extra_count; i++) {
+        (void)MqttDecode_Num(p, &flen, MQTT_DATA_LEN_SIZE);
+        p += MQTT_DATA_LEN_SIZE;
+        removed = BrokerSubs_Remove(broker, bc, (const char*)p, flen);
+        p += flen;
+    #ifdef WOLFMQTT_BROKER_PERSIST
+        if (removed) {
+            *subs_changed = 1;
+        }
+    #endif
+        if (codes) {
+        #ifdef WOLFMQTT_V5
+            bc->tx_buf[pos++] = removed ? MQTT_REASON_SUCCESS :
+                MQTT_REASON_NO_SUB_EXIST;
+        #endif
+        }
+        else {
+            (void)removed;
+        }
+    }
+    return pos;
+}
+
 static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
@@ -9359,6 +9582,8 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
 #ifdef WOLFMQTT_V5
     byte reasons[MAX_MQTT_TOPICS];
 #endif
+    int extra = 0;
+    byte* extra_p = NULL;
 
     XMEMSET(&unsub, 0, sizeof(unsub));
 #ifdef WOLFMQTT_V5
@@ -9369,6 +9594,24 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: UNSUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Unsubscribe(bc->rx_buf, rx_len, &unsub);
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER &&
+            unsub.topic_count >= MAX_MQTT_TOPICS) {
+        /* More filters than the decoder keeps: each is still removed below,
+         * since a v3.1.1 UNSUBACK cannot report a refusal. */
+        const char* last = unsub.topics[MAX_MQTT_TOPICS - 1].topic_filter;
+        word16 last_len = 0;
+
+        if (last != NULL && MqttDecode_Num((byte*)last - MQTT_DATA_LEN_SIZE,
+                &last_len, MQTT_DATA_LEN_SIZE) == MQTT_DATA_LEN_SIZE) {
+            extra_p = (byte*)last + last_len;
+            rc = BrokerFilters_CountExtra(bc, rx_len, extra_p, 0, NULL);
+            if (rc >= 0) {
+                extra = rc;
+                rc = bc->client.packet.header_len +
+                    bc->client.packet.remain_len;
+            }
+        }
+    }
     rc = BrokerDecodeRc(bc, rx_len, rc,
         unsub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
@@ -9415,8 +9658,17 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
         ack.reason_code_count = 0;
     }
 #endif
-    rc = MqttEncode_UnsubscribeAck(bc->tx_buf,
-            BROKER_CLIENT_TX_SZ(bc), &ack);
+    if (extra > 0) {
+        rc = BrokerSend_UnsubAckExtra(broker, bc, &ack, extra_p, extra
+        #ifdef WOLFMQTT_BROKER_PERSIST
+            , &subs_changed
+        #endif
+            );
+    }
+    else {
+        rc = MqttEncode_UnsubscribeAck(bc->tx_buf,
+                BROKER_CLIENT_TX_SZ(bc), &ack);
+    }
     if (rc > 0) {
         WBLOG_INFO(broker, "broker: UNSUBACK send sock=%d packet_id=%u",
             (int)bc->sock, ack.packet_id);

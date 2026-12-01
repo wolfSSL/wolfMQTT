@@ -5654,6 +5654,328 @@ TEST(reconnect_different_client_does_not_inherit_orphaned_subs)
     MqttBroker_Free(&broker);
 }
 
+/* Build a SUBSCRIBE (is_sub, options byte qos) or UNSUBSCRIBE with n
+ * one-letter Topic Filters 'a', 'b', ... and Packet Identifier 1 (MQTT 3.1.1
+ * sections 3.8 and 3.10; v5 adds a zero Property Length). With last set, the
+ * last filter is that string instead. Returns the frame length. */
+static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
+    byte qos, const char* last)
+{
+    size_t pos = 0;
+    int remain = 2 + (v5 ? 1 : 0);
+    int i;
+    int vbi;
+    word16 flen;
+
+    for (i = 0; i < n; i++) {
+        flen = (word16)((i == n - 1 && last != NULL) ? XSTRLEN(last) : 1);
+        remain += 2 + flen + (is_sub ? 1 : 0);
+    }
+    out[pos++] = is_sub ? 0x82 : 0xA2;
+    vbi = MqttEncode_Vbi(&out[pos], (word32)remain);
+    pos += (size_t)vbi;
+    out[pos++] = 0x00;
+    out[pos++] = 0x01;
+    if (v5) {
+        out[pos++] = 0x00;
+    }
+    for (i = 0; i < n; i++) {
+        if (i == n - 1 && last != NULL) {
+            flen = (word16)XSTRLEN(last);
+            out[pos++] = (byte)(flen >> 8);
+            out[pos++] = (byte)flen;
+            XMEMCPY(&out[pos], last, flen);
+            pos += flen;
+        }
+        else {
+            out[pos++] = 0x00;
+            out[pos++] = 0x01;
+            out[pos++] = (byte)('a' + i);
+        }
+        if (is_sub) {
+            out[pos++] = qos;
+        }
+    }
+    return pos;
+}
+
+/* [MQTT-3.8.4-4] / [MQTT-3.8.4-5] A SUBSCRIBE with several filters is
+ * handled as a sequence of single requests answered by one SUBACK with a
+ * code per filter, and the spec sets no filter-count limit. Filters past the
+ * MAX_MQTT_TOPICS this broker keeps are refused one by one (0x80, or 0x97
+ * Quota exceeded in v5) instead of the connection being dropped. */
+static int many_filters_subscribe_run(int v5, byte* last_code, int* closed)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[16 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    size_t mark;
+    int i;
+    int ok;
+    static const byte connect_v4[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return 0;
+    }
+    reset_mock_clients(1);
+    if (v5) {
+        mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+    }
+    else {
+        mock_client_input_append(0, connect_v4, sizeof(connect_v4));
+    }
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mark = g_clients[0].out_len;
+    len = build_many_filters(frame, 1, v5, MAX_MQTT_TOPICS + 1, 0x01, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    /* SUBACK: 0x90, Remaining Length, packet id, [v5 props 0], codes */
+    ok = (g_clients[0].out_len == mark + 2 + 2 + (v5 ? 1 : 0) +
+            MAX_MQTT_TOPICS + 1) &&
+        g_clients[0].out_buf[mark] == 0x90;
+    /* Filters within the per-client subscription cap are granted. */
+    for (i = 0; ok && i < MAX_MQTT_TOPICS && i < BROKER_MAX_SUBS_PER_CLIENT;
+            i++) {
+        ok = (g_clients[0].out_buf[mark + 4 + (v5 ? 1 : 0) + i] == 0x01);
+    }
+    *last_code = g_clients[0].out_buf[g_clients[0].out_len - 1];
+    *closed = g_clients[0].closed;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return ok;
+}
+
+TEST(subscribe_over_max_topics_refuses_extra_filters)
+{
+    byte last = 0;
+    int closed = 1;
+
+    ASSERT_TRUE(many_filters_subscribe_run(0, &last, &closed));
+    ASSERT_EQ(MQTT_SUBSCRIBE_ACK_CODE_FAILURE, last);
+    ASSERT_FALSE(closed);
+#ifdef WOLFMQTT_V5
+    closed = 1;
+    ASSERT_TRUE(many_filters_subscribe_run(1, &last, &closed));
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED, last);
+    ASSERT_FALSE(closed);
+#endif
+}
+
+#ifdef WOLFMQTT_V5
+/* The v5 Properties of a SUBSCRIBE past MAX_MQTT_TOPICS filters are still
+ * checked: a Subscription Identifier (0x0B), advertised as unavailable, is
+ * answered with DISCONNECT 0xA1 (MQTT 5.0 section 3.2.2.3.12). The frame is
+ * the 13-filter SUBSCRIBE with Property Length 2 and Subscription
+ * Identifier 1 in place of the empty Property block. */
+TEST(subscribe_over_max_topics_v5_subscription_id_disconnects)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[24 + (MAX_MQTT_TOPICS + 1) * 4];
+    static byte with_props[24 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    size_t body;
+    int i;
+    int remain;
+    int vbi;
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte disconnect_a1[] = { 0xE0, 0x01, 0xA1 };
+
+    /* 0x82, 1-byte Remaining Length, packet id, props_len 0, filters */
+    len = build_many_filters(frame, 1, 1, MAX_MQTT_TOPICS + 1, 0x00, NULL);
+    ASSERT_TRUE(frame[1] < 0x80);
+    body = len - 5; /* filters after the empty Property block */
+    remain = 2 + 3 + (int)body;
+    with_props[0] = 0x82;
+    vbi = MqttEncode_Vbi(&with_props[1], (word32)remain);
+    with_props[1 + vbi] = 0x00;
+    with_props[2 + vbi] = 0x01;
+    with_props[3 + vbi] = 0x02; /* Property Length */
+    with_props[4 + vbi] = 0x0B; /* Subscription Identifier */
+    with_props[5 + vbi] = 0x01;
+    XMEMCPY(&with_props[6 + vbi], &frame[5], body);
+    len = 6 + (size_t)vbi + body;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+    mock_client_input_append(0, with_props, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].out_len >= sizeof(disconnect_a1));
+    ASSERT_MEM_EQ(disconnect_a1, &g_clients[0].out_buf[g_clients[0].out_len -
+        sizeof(disconnect_a1)], sizeof(disconnect_a1));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 */
+
+/* The 13th filter of an UNSUBSCRIBE must still be removed: a v3.1.1
+ * UNSUBACK has no per-filter code to report a refusal. S subscribes to "m"
+ * alone, then unsubscribes 'a'..'m' (13 filters, "m" last); a later PUBLISH
+ * to "m" must not reach it. In v5 the UNSUBACK has 12 0x11 (No subscription
+ * existed) codes and 0x00 for "m". */
+static int many_filters_unsubscribe_run(int v5, int* closed, int* delivered)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[16 + (MAX_MQTT_TOPICS + 1) * 3];
+    size_t len;
+    size_t mark;
+    int i;
+    int ok = 1;
+    static const byte connect_v4[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte sub_m_v4[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'm', 0x00
+    };
+    static const byte sub_m_v5[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'm', 0x00
+    };
+    static const byte publish_m[] = { 0x30, 0x04, 0x00, 0x01, 'm', 'z' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return 0;
+    }
+    reset_mock_clients(2);
+    if (v5) {
+        mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+        mock_client_input_append(0, sub_m_v5, sizeof(sub_m_v5));
+    }
+    else {
+        mock_client_input_append(0, connect_v4, sizeof(connect_v4));
+        mock_client_input_append(0, sub_m_v4, sizeof(sub_m_v4));
+    }
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mark = g_clients[0].out_len;
+    len = build_many_filters(frame, 0, v5, MAX_MQTT_TOPICS + 1, 0, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (g_clients[0].out_len <= mark ||
+            g_clients[0].out_buf[mark] != 0xB0) {
+        ok = 0;
+    }
+#ifdef WOLFMQTT_V5
+    if (ok && v5) {
+        ok = (g_clients[0].out_len == mark + 2 + 3 + MAX_MQTT_TOPICS + 1);
+        for (i = 0; ok && i < MAX_MQTT_TOPICS; i++) {
+            ok = (g_clients[0].out_buf[mark + 5 + i] ==
+                MQTT_REASON_NO_SUB_EXIST);
+        }
+        ok = ok && (g_clients[0].out_buf[g_clients[0].out_len - 1] ==
+            MQTT_REASON_SUCCESS);
+    }
+#endif
+    mark = g_clients[0].out_len;
+    mock_client_input_append(1, publish_m, sizeof(publish_m));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    *delivered = count_packets_of_type(g_clients[0].out_buf + mark,
+        g_clients[0].out_len - mark, MQTT_PACKET_TYPE_PUBLISH);
+    *closed = g_clients[0].closed;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return ok;
+}
+
+TEST(unsubscribe_over_max_topics_removes_extra_filters)
+{
+    int closed = 1;
+    int delivered = 1;
+
+    ASSERT_TRUE(many_filters_unsubscribe_run(0, &closed, &delivered));
+    ASSERT_FALSE(closed);
+    ASSERT_EQ(0, delivered);
+#ifdef WOLFMQTT_V5
+    closed = 1;
+    delivered = 1;
+    ASSERT_TRUE(many_filters_unsubscribe_run(1, &closed, &delivered));
+    ASSERT_FALSE(closed);
+    ASSERT_EQ(0, delivered);
+#endif
+}
+
+/* A malformed filter past MAX_MQTT_TOPICS still makes the whole SUBSCRIBE a
+ * Malformed Packet ([MQTT-4.7.1-2]: '#' must be the last character), so the
+ * connection is closed. */
+TEST(subscribe_over_max_topics_malformed_extra_closes)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_many_filters(frame, 1, 0, MAX_MQTT_TOPICS + 1, 0x00, "a#b");
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
 /* [MQTT-3.10.4-1] UNSUBSCRIBE removes the sender's own subscriptions only. A
  * client that never subscribed to "x" unsubscribes from it; A and B, which
  * did, must each still receive the next PUBLISH to "x". */
@@ -20629,6 +20951,12 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
     RUN_TEST(publish_larger_than_rx_buf_closes_without_ack);
     RUN_TEST(unsubscribe_does_not_remove_other_clients_subscription);
+    RUN_TEST(subscribe_over_max_topics_refuses_extra_filters);
+    RUN_TEST(unsubscribe_over_max_topics_removes_extra_filters);
+    RUN_TEST(subscribe_over_max_topics_malformed_extra_closes);
+#ifdef WOLFMQTT_V5
+    RUN_TEST(subscribe_over_max_topics_v5_subscription_id_disconnects);
+#endif
     RUN_TEST(reconnect_different_client_does_not_inherit_orphaned_subs);
 #if WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(qos2_dedup_survives_live_takeover);
