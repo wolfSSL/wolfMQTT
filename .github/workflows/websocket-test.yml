@@ -13,7 +13,9 @@ concurrency:
 
 jobs:
   test-websocket:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 confines the packaged mosquitto with AppArmor to files
+    # under /etc/mosquitto, so it cannot read the config written here.
+    runs-on: ubuntu-24.04
     
     steps:
     - name: Checkout code
@@ -44,16 +46,14 @@ jobs:
         echo "protocol websockets" >> mosquitto.conf
         echo "listener 18081" >> mosquitto.conf
         echo "protocol websockets" >> mosquitto.conf
-        # Absolute paths: a daemonized mosquitto may resolve relative paths
-        # from a different working directory.
-        echo "cafile $GITHUB_WORKSPACE/scripts/broker_test/ca-cert.pem" >> mosquitto.conf
-        echo "certfile $GITHUB_WORKSPACE/scripts/broker_test/server-cert.pem" >> mosquitto.conf
-        echo "keyfile $GITHUB_WORKSPACE/scripts/broker_test/server-key.pem" >> mosquitto.conf
+        echo "cafile scripts/broker_test/ca-cert.pem" >> mosquitto.conf
+        echo "certfile scripts/broker_test/server-cert.pem" >> mosquitto.conf
+        echo "keyfile scripts/broker_test/server-key.pem" >> mosquitto.conf
         echo "allow_anonymous true" >> mosquitto.conf
         
     - name: Start Mosquitto broker
       run: |
-        mosquitto -c "$GITHUB_WORKSPACE/mosquitto.conf" -v -d
+        mosquitto -c mosquitto.conf -v -d
         # Wait for broker to start
         sleep 2
         
