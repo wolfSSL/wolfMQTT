@@ -110,7 +110,7 @@ When built with `WOLFMQTT_STATIC_MEMORY`, the broker uses fixed-size arrays inst
 | `BROKER_MAX_TOPIC_LEN` | 128 | Maximum topic name length |
 | `BROKER_MAX_PAYLOAD_LEN` | 4096 | Maximum retained message payload |
 | `BROKER_MAX_WILL_PAYLOAD_LEN` | 256 | Maximum LWT payload |
-| `BROKER_MAX_PENDING_WILLS` | 4 | Maximum queued pending wills |
+| `BROKER_MAX_PENDING_WILLS` | 4 | Maximum delayed (v5 Will Delay Interval) Wills, pending or held by connected clients; a further CONNECT with a delayed Will is refused with CONNACK 0x97 |
 | `BROKER_MAX_INBOUND_QOS2` | 16 | Concurrent inbound QoS 2 packet IDs per client |
 | `BROKER_MAX_STATIC_ORPHAN_SESSIONS` | `BROKER_MAX_CLIENTS` | Persistent sessions with a bounded offline queue |
 | `BROKER_MAX_STATIC_OFFLINE_MSGS_PER_SUB` | 8 | Queued QoS 1/2 messages per static persistent session |

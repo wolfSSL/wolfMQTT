@@ -2778,6 +2778,90 @@ TEST(broker_v5_subscription_identifier_not_supported)
 }
 #endif
 
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+static int pending_will_count(MqttBroker* broker)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        n += broker->pending_wills[i].in_use ? 1 : 0;
+    }
+#else
+    BrokerPendingWill* pw;
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        n++;
+    }
+#endif
+    return n;
+}
+
+/* [MQTT-3.1.2-8] A delayed Will may only be published once its Will Delay
+ * Interval has passed or its Session has ended. With every pending-Will slot
+ * taken, a new CONNECT carrying a delayed Will is refused with CONNACK 0x97
+ * (Quota exceeded, MQTT 5.0 section 3.2.2.2) rather than accepted with a Will
+ * that would have to be published early. Wire: v5 CONNECT, Will Flag and
+ * Clean Start, Session Expiry 300, ClientId "W<n>", Will Delay 60, Will Topic
+ * "w", Will Payload "x". */
+TEST(connect_v5_delayed_will_refused_when_pending_pool_full)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int k;
+    int i;
+    byte connect[34] = {
+        0x10, 0x20, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x02, 'W', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(BROKER_MAX_PENDING_WILLS + 1);
+
+    /* Hand out one connection per phase so none is accepted early while
+     * the dynamic test build's client cap is still full. */
+    for (k = 0; k < BROKER_MAX_PENDING_WILLS; k++) {
+        g_clients_active = k + 1;
+        connect[21] = (byte)('0' + k);
+        mock_client_input_append(k, connect, sizeof(connect));
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_EQ(0x20, g_clients[k].out_buf[0]);
+        ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+        g_clients[k].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_TRUE(g_clients[k].closed);
+    }
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    g_clients_active = BROKER_MAX_PENDING_WILLS + 1;
+    connect[21] = '9';
+    mock_client_input_append(BROKER_MAX_PENDING_WILLS, connect,
+        sizeof(connect));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[BROKER_MAX_PENDING_WILLS].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[BROKER_MAX_PENDING_WILLS].out_buf[0]);
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
+        g_clients[BROKER_MAX_PENDING_WILLS].out_buf[3]);
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 && WOLFMQTT_BROKER_WILL */
+
 #ifdef WOLFMQTT_V5
 /* Return 1 if needle (nlen bytes) occurs in the first hlen bytes of hay. */
 static int out_contains(const byte* hay, size_t hlen, const byte* needle,
@@ -20366,6 +20450,9 @@ int main(int argc, char** argv)
 #if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
     (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
     RUN_TEST(broker_retained_oversize_replacement_never_serves_stale);
+#endif
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+    RUN_TEST(connect_v5_delayed_will_refused_when_pending_pool_full);
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);

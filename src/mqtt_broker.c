@@ -6278,6 +6278,54 @@ static void BrokerPendingWill_FreeProps(BrokerPendingWill* pw)
 }
 #endif
 
+#ifdef WOLFMQTT_V5
+/* Pending-Will slots already claimed by other ClientIDs: Wills waiting in the
+ * pool plus connected clients whose delayed Will will need a slot when their
+ * connection ends. This ClientID's own entries are not counted, since its
+ * reconnect cancels them. */
+static int BrokerPendingWill_Reserved(MqttBroker* broker,
+    const BrokerClient* bc)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        if (broker->pending_wills[i].in_use &&
+                XSTRCMP(broker->pending_wills[i].client_id,
+                    bc->client_id) != 0) {
+            n++;
+        }
+    }
+    for (i = 0; i < BROKER_MAX_CLIENTS; i++) {
+        const BrokerClient* c = &broker->clients[i];
+        if (c->in_use && c != bc && c->has_will && c->will_delay_sec > 0 &&
+                XSTRCMP(c->client_id, bc->client_id) != 0) {
+            n++;
+        }
+    }
+#else
+    const BrokerPendingWill* pw;
+    const BrokerClient* c;
+
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        if (pw->client_id == NULL || bc->client_id == NULL ||
+                XSTRCMP(pw->client_id, bc->client_id) != 0) {
+            n++;
+        }
+    }
+    for (c = broker->clients; c != NULL; c = c->next) {
+        if (c != bc && c->has_will && c->will_delay_sec > 0 &&
+                (c->client_id == NULL || bc->client_id == NULL ||
+                 XSTRCMP(c->client_id, bc->client_id) != 0)) {
+            n++;
+        }
+    }
+#endif
+    return n;
+}
+#endif /* WOLFMQTT_V5 */
+
 /* Add a pending will to be published after delay expires */
 static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
 {
@@ -8690,6 +8738,21 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
         {
             ack.return_code = MQTT_CONNECT_ACK_CODE_REFUSED_UNAVAIL;
         }
+        goto send_connack;
+    }
+#endif
+
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+    /* [MQTT-3.1.2-8] A delayed Will may only be published after its delay
+     * or Session end, so it needs a pending-Will slot when the connection
+     * ends. Refuse the CONNECT (Quota exceeded, MQTT 5.0 section 3.2.2.2)
+     * when none can be reserved, instead of publishing the Will early. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            BrokerPendingWill_Reserved(broker, bc) >=
+                BROKER_MAX_PENDING_WILLS) {
+        WBLOG_ERR(broker, "broker: pending-will quota exceeded sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
         goto send_connack;
     }
 #endif
