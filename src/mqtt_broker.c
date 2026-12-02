@@ -4891,12 +4891,18 @@ static int BrokerSub_NoLocalSkip(const BrokerSub* sub, const BrokerClient* pub)
             XSTRCMP(sub->client_id, pub->client_id) == 0);
 }
 
+/* Marks a queued delivery's RETAIN as coming from Retain As Published, as
+ * opposed to a retained message sent for a new subscription. Only RETAIN
+ * != 0 reaches the wire; the mark lets a v3.1.1 resume of the Session drop
+ * it (see BrokerSession_DropV5Options). */
+#define BROKER_RETAIN_FROM_RAP 0x02
+
 /* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] RETAIN on a forwarded PUBLISH is 0 unless
  * the subscription set Retain As Published. */
 static byte BrokerSub_FwdRetain(const BrokerSub* sub, byte retain)
 {
     return ((sub->options & MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED) != 0 &&
-            retain != 0) ? 1 : 0;
+            retain != 0) ? (byte)(1 | BROKER_RETAIN_FROM_RAP) : 0;
 }
 #else
 /* v3.1.1 has no subscription options: forward everything with RETAIN 0. */
@@ -5593,6 +5599,65 @@ static int BrokerSubs_ReassociateClient(MqttBroker* broker,
     }
     return count;
 }
+
+#ifdef WOLFMQTT_V5
+/* A v3.1.1 (or 3.1) CONNECT resumed a Session that may have been created
+ * under v5. Those protocols have no subscription options, and RETAIN must
+ * be 0 on a PUBLISH forwarded for an established subscription
+ * [MQTT-3.3.1-9]: clear No Local and Retain As Published from the resumed
+ * subscriptions, and drop a Retain As Published RETAIN from deliveries
+ * queued under them. A retained message queued for a new subscription keeps
+ * its RETAIN [MQTT-3.3.1-8]. */
+static void BrokerSession_DropV5Options(MqttBroker* broker, BrokerClient* bc)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    BrokerStaticOrphanSession* orphan;
+#else
+    BrokerSub* s;
+    BrokerOutPub* e;
+#endif
+    int changed = 0;
+
+#ifdef WOLFMQTT_STATIC_MEMORY
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        BrokerSub* s = &broker->subs[i];
+        if (s->in_use && s->client == bc && s->options != 0) {
+            s->options = 0;
+            changed = 1;
+        }
+    }
+    orphan = BrokerStaticOrphan_Find(broker, bc->client_id);
+    if (orphan != NULL) {
+        for (i = 0; i < orphan->out_q_count; i++) {
+            if ((orphan->out_q[i].retain & BROKER_RETAIN_FROM_RAP) != 0) {
+                orphan->out_q[i].retain = 0;
+            }
+        }
+    }
+#else
+    for (s = broker->subs; s != NULL; s = s->next) {
+        if (s->client == bc && s->options != 0) {
+            s->options = 0;
+            changed = 1;
+        }
+    }
+    for (e = bc->out_q_head; e != NULL; e = e->next) {
+        if ((e->retain & BROKER_RETAIN_FROM_RAP) != 0) {
+            e->retain = 0;
+        }
+    }
+#endif
+#ifdef WOLFMQTT_BROKER_PERSIST
+    if (changed && bc->session_expiry_sec != 0 &&
+            BROKER_STR_VALID(bc->client_id)) {
+        (void)BrokerPersist_PutSubs(broker, bc->client_id);
+    }
+#else
+    (void)changed;
+#endif
+}
+#endif /* WOLFMQTT_V5 */
 
 /* -------------------------------------------------------------------------- */
 /* Retained message management                                                 */
@@ -9165,6 +9230,13 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
         }
 #endif
     }
+
+#ifdef WOLFMQTT_V5
+    if (session_present &&
+            bc->protocol_level < MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        BrokerSession_DropV5Options(broker, bc);
+    }
+#endif
 
     /* Credentials were already validated above, before any session-state
      * mutation. [MQTT-3.2.2-2]: when the accepted CleanSession=0 connection

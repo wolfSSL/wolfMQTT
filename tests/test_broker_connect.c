@@ -3111,6 +3111,130 @@ TEST(broker_v5_retain_as_published_forwards_retain_flag)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
+
+/* Count the PUBLISH packets in buf, and through *retained those with RETAIN. */
+static int count_publish_retain(const byte* buf, size_t len, int* retained)
+{
+    size_t pos = 0;
+    size_t remain;
+    size_t mult;
+    size_t hdr_len;
+    int vbi_complete;
+    int count = 0;
+
+    *retained = 0;
+    while (pos < len) {
+        remain = 0;
+        mult = 1;
+        hdr_len = 1;
+        vbi_complete = 0;
+        while (pos + hdr_len < len && hdr_len <= 5) {
+            byte b = buf[pos + hdr_len];
+            remain += (size_t)(b & 0x7F) * mult;
+            hdr_len++;
+            if ((b & 0x80) == 0) {
+                vbi_complete = 1;
+                break;
+            }
+            mult *= 128;
+        }
+        if (!vbi_complete || remain > len - pos - hdr_len) {
+            break;
+        }
+        if (((buf[pos] >> 4) & 0x0F) == MQTT_PACKET_TYPE_PUBLISH) {
+            count++;
+            if ((buf[pos] & 0x01) != 0) {
+                (*retained)++;
+            }
+        }
+        pos += hdr_len + remain;
+    }
+    return count;
+}
+
+/* MQTT 3.1.1 has no Retain As Published: a Server MUST send RETAIN 0 on a
+ * PUBLISH it forwards because of an established subscription
+ * [MQTT-3.3.1-9]. A v5 Session whose subscription set Retain As Published,
+ * resumed by a v3.1.1 CONNECT, must therefore forward without RETAIN, both
+ * the message queued while offline and a live one. Wire: v5 CONNECT "S",
+ * Clean Start 0, Session Expiry 300; SUBSCRIBE "r" options 0x09 (Retain As
+ * Published, QoS 1); v5 PUBLISH QoS 1 RETAIN "r" packet ids 1 and 2; v3.1.1
+ * CONNECT "S", Clean Session 0. */
+TEST(broker_v311_resume_of_v5_session_drops_retain_as_published)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int publishes;
+    int retained = -1;
+    static const byte connect_s5[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x09
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    byte publish_r[] = {
+        0x33, 0x07, 0x00, 0x01, 'r', 0x00, 0x01, 0x00, 'p'
+    };
+    static const byte connect_s311[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[0].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    /* Queued for the offline Session. */
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_s311, sizeof(connect_s311));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[2].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[2].out_buf[0]);
+    ASSERT_EQ(0x01, g_clients[2].out_buf[2]); /* Session Present */
+
+    /* Live, after the resume. */
+    publish_r[6] = 0x02;
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    publishes = count_publish_retain(g_clients[2].out_buf,
+        g_clients[2].out_len, &retained);
+    ASSERT_EQ(2, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
 #endif /* WOLFMQTT_V5 */
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
@@ -21992,6 +22116,7 @@ int main(int argc, char** argv)
 #ifdef WOLFMQTT_V5
     RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);
     RUN_TEST(broker_v5_retain_as_published_forwards_retain_flag);
+    RUN_TEST(broker_v311_resume_of_v5_session_drops_retain_as_published);
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
     RUN_TEST(broker_v5_retained_delivery_keeps_properties);
