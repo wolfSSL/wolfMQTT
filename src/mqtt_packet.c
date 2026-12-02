@@ -3415,10 +3415,20 @@ int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len,
             #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
-            subscribe_ack->return_code_count =
-                (word16)((payload_len > 0xFFFF) ? 0xFFFF : payload_len);
-            if (payload_len > MAX_MQTT_TOPICS)
-                payload_len = MAX_MQTT_TOPICS;
+            /* [MQTT-3.9.3-1] One return code per Topic Filter, and the ack
+             * stores MAX_MQTT_TOPICS of them: more cannot be represented or
+             * checked, so refuse the SUBACK rather than truncate it (as
+             * MqttDecode_UnsubscribeAck does). */
+            if (payload_len > MAX_MQTT_TOPICS) {
+            #ifdef WOLFMQTT_V5
+                if (subscribe_ack->props != NULL) {
+                    (void)MqttProps_Free(subscribe_ack->props);
+                    subscribe_ack->props = NULL;
+                }
+            #endif
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
+            subscribe_ack->return_code_count = (word16)payload_len;
         #ifdef WOLFMQTT_V5
             level = subscribe_ack->protocol_level;
         #endif

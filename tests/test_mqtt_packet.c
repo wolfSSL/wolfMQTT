@@ -5869,6 +5869,28 @@ TEST(decode_suback_valid)
     ASSERT_EQ(MQTT_QOS_2, ack.return_codes[0]);
 }
 
+/* [MQTT-3.9.3-1] A SUBACK carries one return code per Topic Filter, and the
+ * ack stores at most MAX_MQTT_TOPICS of them. A SUBACK with more must be
+ * refused, as an UNSUBACK is, not truncated with the extra codes (here a
+ * trailing 0x80 Failure) left unchecked. Wire: v3.1.1 SUBACK, Packet
+ * Identifier 1, MAX_MQTT_TOPICS granted QoS 0 codes then one 0x80. */
+TEST(decode_suback_more_codes_than_max_topics_rejected)
+{
+    byte buf[2 + 2 + MAX_MQTT_TOPICS + 1];
+    MqttSubscribeAck ack;
+    int rc;
+
+    XMEMSET(buf, 0, sizeof(buf));
+    buf[0] = MQTT_PACKET_TYPE_SET(MQTT_PACKET_TYPE_SUBSCRIBE_ACK);
+    buf[1] = (byte)(2 + MAX_MQTT_TOPICS + 1);
+    buf[2] = 0;
+    buf[3] = 1;
+    buf[sizeof(buf) - 1] = MQTT_SUBSCRIBE_ACK_CODE_FAILURE;
+    XMEMSET(&ack, 0, sizeof(ack));
+    rc = MqttDecode_SubscribeAck(buf, (int)sizeof(buf), &ack);
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, rc);
+}
+
 TEST(decode_suback_multiple_return_codes)
 {
     byte buf[7];
@@ -8417,6 +8439,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_suback_valid);
     RUN_TEST(decode_suback_unsuback_packet_id_zero_rejected);
     RUN_TEST(decode_suback_multiple_return_codes);
+    RUN_TEST(decode_suback_more_codes_than_max_topics_rejected);
     RUN_TEST(decode_suback_malformed_remain_len_zero);
     RUN_TEST(decode_suback_malformed_remain_len_one);
     RUN_TEST(decode_suback_v311_reserved_code_0x03_rejected);
