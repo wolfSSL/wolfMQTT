@@ -11044,14 +11044,17 @@ static void BrokerClient_FatalClose(MqttBroker* broker, BrokerClient* bc,
 }
 
 #ifdef WOLFMQTT_V5
-/* Is the v5 DISCONNECT in bc->rx_buf (rx_len bytes) well formed except that
- * it carries more Properties than MQTT_MAX_PROPS? The decoder stops at that
- * limit with the same code it uses for an invalid Property, so walk the
- * Property block here and decode each Property on its own: only Properties a
- * Client may send in DISCONNECT (MQTT 5.0 section 3.14.2.2), singletons once.
- * On a match, *has_expiry and *expiry report its Session Expiry Interval. */
-static int BrokerDisconnect_PropsOverCount(BrokerClient* bc, int rx_len,
-    word32* expiry, int* has_expiry)
+/* Is the v5 DISCONNECT in bc->rx_buf (rx_len bytes) well formed, its
+ * Properties having failed to decode only for capacity: more than
+ * MQTT_MAX_PROPS (over_count set), or a property pool that ran out partway
+ * (over_count 0)? The decoder stops at the count limit with the same code it
+ * uses for an invalid Property, so walk the Property block here and decode
+ * each Property on its own, needing one pool entry at a time: only Properties
+ * a Client may send in DISCONNECT (MQTT 5.0 section 3.14.2.2), singletons
+ * once. On a match, *has_expiry and *expiry report its Session Expiry
+ * Interval. */
+static int BrokerDisconnect_PropsWalk(BrokerClient* bc, int rx_len,
+    int over_count, word32* expiry, int* has_expiry)
 {
     int header_len = bc->client.packet.header_len;
     int remain_len = bc->client.packet.remain_len;
@@ -11137,7 +11140,7 @@ static int BrokerDisconnect_PropsOverCount(BrokerClient* bc, int rx_len,
         p = q;
         count++;
     }
-    if (!(ok && p == end && count > MQTT_MAX_PROPS)) {
+    if (!(ok && p == end && (!over_count || count > MQTT_MAX_PROPS))) {
         return 0;
     }
     *expiry = expiry_val;
@@ -11535,21 +11538,23 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                         bc->client.packet.remain_len > 0) {
                     MqttDisconnect disc;
                     int disc_rc;
-                    int over_count = 0;
+                    int recovered = 0;
                     int has_se = 0;
                     word32 se_val = 0;
                     XMEMSET(&disc, 0, sizeof(disc));
                     disc.protocol_level = bc->protocol_level;
                     disc_rc = MqttDecode_Disconnect(bc->rx_buf, rc, &disc);
-                    if (disc_rc == MQTT_CODE_ERROR_PROPERTY) {
+                    if (disc_rc == MQTT_CODE_ERROR_PROPERTY ||
+                            disc_rc == MQTT_CODE_ERROR_MEMORY) {
                         /* Release the partial list first: the check below
-                         * decodes each Property again. */
+                         * decodes each Property again, one at a time. */
                         if (disc.props != NULL) {
                             (void)MqttProps_Free(disc.props);
                             disc.props = NULL;
                         }
-                        over_count = BrokerDisconnect_PropsOverCount(bc, rc,
-                            &se_val, &has_se);
+                        recovered = BrokerDisconnect_PropsWalk(bc, rc,
+                            disc_rc == MQTT_CODE_ERROR_PROPERTY, &se_val,
+                            &has_se);
                     }
                     else if (disc_rc >= 0 && disc.props != NULL) {
                         MqttProp* se_prop = BrokerProps_Find(disc.props,
@@ -11560,15 +11565,15 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                         }
                     }
                     if (disc_rc >= 0 || disc_rc == MQTT_CODE_ERROR_MEMORY ||
-                            over_count) {
+                            recovered) {
                         if (disc_rc < 0) {
                             /* The packet is well formed but its Properties
                              * did not fit in the property pool or exceed
                              * MQTT_MAX_PROPS. The Reason Code is decoded
-                             * before them, so honor it [MQTT-3.14.4-3]. Past
-                             * MQTT_MAX_PROPS the Session Expiry Interval was
-                             * recovered above; out of pool memory it keeps
-                             * its CONNECT value. */
+                             * before them, so honor it [MQTT-3.14.4-3]. The
+                             * Session Expiry Interval was recovered above,
+                             * unless the pool could not hold even one
+                             * Property; then it keeps its CONNECT value. */
                             WBLOG_ERR(broker,
                                 "broker: DISCONNECT properties dropped "
                                 "rc=%d sock=%d", disc_rc, (int)bc->sock);
