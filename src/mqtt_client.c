@@ -1602,19 +1602,17 @@ static int MqttClient_OwnsIoLock(MqttClient *client, int check_write)
     return owns;
 }
 
-/* Is another thread using stat's object for I/O right now (holding lockSend
- * or lockRecv on its behalf)? Such an object belongs to that thread: a
- * MqttClient_CancelMessage from here would reset its state and release a lock
- * it is still using. Without thread identities the owner cannot be told
- * apart, so this reports 0. */
-static int MqttClient_IoOwnedByOther(MqttClient *client, MqttMsgStat* stat)
+/* May stat's object hold lockSend or lockRecv for a thread other than this
+ * one? Such an object belongs to that thread: a MqttClient_CancelMessage from
+ * here would reset its state and release a lock it is still using. Without
+ * thread identities the owner cannot be told apart, so any held lock counts.
+ * Caller must hold lockClient. */
+static int MqttClient_IoHeldForOther(const MqttClient *client,
+    const MqttMsgStat* stat)
 {
     int other = 0;
 
 #ifdef WOLFMQTT_THREAD_ID_T
-    if (wm_SemLock(&client->lockClient) != 0) {
-        return 0;
-    }
     if (stat->isWriteActive && client->write.isActive &&
             client->write_owner_valid &&
             !WOLFMQTT_THREAD_EQUAL(client->write_owner,
@@ -1627,10 +1625,11 @@ static int MqttClient_IoOwnedByOther(MqttClient *client, MqttMsgStat* stat)
                 WOLFMQTT_THREAD_SELF())) {
         other = 1;
     }
-    wm_SemUnlock(&client->lockClient);
 #else
     (void)client;
-    (void)stat;
+    if (stat->isWriteActive || stat->isReadActive) {
+        other = 1;
+    }
 #endif
 
     return other;
@@ -1807,16 +1806,46 @@ int MqttClient_RespList_Find(MqttClient *client,
 #endif /* WOLFMQTT_MULTITHREAD */
 
 /* Cancel the MqttClient_Ping request object on connect or disconnect, unless
- * another thread is executing that ping's I/O: the request belongs to that
- * thread, which finishes it (failing once the connection is gone). */
+ * a thread is inside MqttClient_Ping or the ping may hold an I/O lock for
+ * another thread: the request then belongs to that thread, which finishes it
+ * (failing once the connection is gone). The decision and the cancel are one
+ * step for MqttClient_Ping, which refuses to start or resume while
+ * ping_cancelling is set. */
 static int MqttClient_CancelAppPing(MqttClient *client)
 {
+    int rc;
 #ifdef WOLFMQTT_MULTITHREAD
-    if (MqttClient_IoOwnedByOther(client, &client->ping.stat)) {
+    int skip = 0;
+
+    rc = wm_SemLock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    if (client->ping_calls > 0 ||
+            MqttClient_IoHeldForOther(client, &client->ping.stat)) {
+        skip = 1;
+    }
+    else {
+        client->ping_cancelling = 1;
+    }
+    wm_SemUnlock(&client->lockClient);
+    if (skip) {
         return MQTT_CODE_SUCCESS;
     }
 #endif
-    return MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+
+    rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    if (wm_SemLock(&client->lockClient) == MQTT_CODE_SUCCESS) {
+        client->ping_cancelling = 0;
+        wm_SemUnlock(&client->lockClient);
+    }
+    else if (rc == MQTT_CODE_SUCCESS) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_SYSTEM);
+    }
+#endif
+    return rc;
 }
 
 #ifdef WOLFMQTT_V5
@@ -6186,10 +6215,40 @@ int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping)
 
 int MqttClient_Ping(MqttClient *client)
 {
+    int rc;
+
     if (client == NULL) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
-    return MqttClient_Ping_ex(client, &client->ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    /* Register this call so MqttClient_CancelAppPing leaves the ping object
+     * to it, and refuse it while a connect or disconnect is cancelling it. */
+    rc = wm_SemLock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    if (client->ping_cancelling) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_STAT);
+    }
+    else {
+        client->ping_calls++;
+    }
+    wm_SemUnlock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+#endif
+
+    rc = MqttClient_Ping_ex(client, &client->ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    if (wm_SemLock(&client->lockClient) == MQTT_CODE_SUCCESS) {
+        client->ping_calls--;
+        wm_SemUnlock(&client->lockClient);
+    }
+#endif
+    return rc;
 }
 
 int MqttClient_Disconnect(MqttClient *client)

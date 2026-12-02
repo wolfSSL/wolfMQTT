@@ -626,6 +626,13 @@ typedef struct _MqttClient {
     /* WOLFMQTT_GET_TIME_S() when the auto keep-alive PINGREQ was sent */
     word32 keep_alive_ping_sent;
 #endif
+#ifdef WOLFMQTT_MULTITHREAD
+    /* Under lockClient: threads inside MqttClient_Ping, and set while a
+     * connect or disconnect cancels the ping object, which MqttClient_Ping
+     * then refuses to start or resume. */
+    word16 ping_calls;
+    byte   ping_cancelling;
+#endif
 } MqttClient;
 
 #ifdef WOLFMQTT_SN

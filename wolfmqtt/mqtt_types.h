@@ -162,6 +162,15 @@
         #error "Multithreading requires binary semaphore implementation!"
     #endif
 
+    #ifdef WOLFMQTT_NO_THREAD_ID
+        /* Build as a port without thread identities would, e.g. FreeRTOS
+         * without xTaskGetCurrentTaskHandle: the owner of lockSend and
+         * lockRecv is then unknown. */
+        #undef WOLFMQTT_THREAD_ID_T
+        #undef WOLFMQTT_THREAD_SELF
+        #undef WOLFMQTT_THREAD_EQUAL
+    #endif
+
     WOLFMQTT_API int wm_SemInit(wm_Sem* s);
     WOLFMQTT_API int wm_SemFree(wm_Sem* s);
     WOLFMQTT_API int wm_SemLock(wm_Sem* s);
