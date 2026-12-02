@@ -4891,6 +4891,16 @@ static int BrokerSub_NoLocalSkip(const BrokerSub* sub, const BrokerClient* pub)
             XSTRCMP(sub->client_id, pub->client_id) == 0);
 }
 
+/* [MQTT-3.8.3-3] No Local by the publishing ClientID alone, for a Will
+ * whose connection may already be gone. */
+static int BrokerSub_NoLocalSkipId(const BrokerSub* sub, const char* pub_id)
+{
+    return ((sub->options & MQTT_SUBSCRIBE_NO_LOCAL) != 0 &&
+            pub_id != NULL && pub_id[0] != '\0' &&
+            BROKER_STR_VALID(sub->client_id) &&
+            XSTRCMP(sub->client_id, pub_id) == 0);
+}
+
 /* Marks a queued delivery's RETAIN as coming from Retain As Published, as
  * opposed to a retained message sent for a new subscription. Only RETAIN
  * != 0 reaches the wire; the mark lets a v3.1.1 resume of the Session drop
@@ -4907,6 +4917,7 @@ static byte BrokerSub_FwdRetain(const BrokerSub* sub, byte retain)
 #else
 /* v3.1.1 has no subscription options: forward everything with RETAIN 0. */
 #define BrokerSub_NoLocalSkip(sub, pub) 0
+#define BrokerSub_NoLocalSkipId(sub, pub_id) 0
 #define BrokerSub_FwdRetain(sub, retain) ((byte)0)
 #endif
 
@@ -6771,8 +6782,8 @@ static void BrokerPendingWill_FreeAll(MqttBroker* broker)
 static MqttProp* BrokerProps_Find(MqttProp* head, MqttPropertyType type);
 #endif
 static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
-    const char* topic, const byte* payload, word16 payload_len,
-    MqttQoS qos, byte retain
+    const char* pub_id, const char* topic, const byte* payload,
+    word16 payload_len, MqttQoS qos, byte retain
 #ifdef WOLFMQTT_V5
     , const byte* props_buf, word16 props_len
 #endif
@@ -6805,8 +6816,9 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
                 "len=%u", BrokerLog_Sanitize(pw->client_id),
                 BrokerLog_Sanitize(pw->topic),
                 (unsigned)pw->payload_len);
-            BrokerClient_PublishWillImmediate(broker, pw->topic,
-                pw->payload, pw->payload_len, pw->qos, pw->retain
+            BrokerClient_PublishWillImmediate(broker, pw->client_id,
+                pw->topic, pw->payload, pw->payload_len, pw->qos,
+                pw->retain
             #ifdef WOLFMQTT_V5
                 , pw->props, pw->props_len
             #endif
@@ -6824,8 +6836,9 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
                 "len=%u", BrokerLog_Sanitize(pw->client_id),
                 BrokerLog_Sanitize(pw->topic),
                 (unsigned)pw->payload_len);
-            BrokerClient_PublishWillImmediate(broker, pw->topic,
-                pw->payload, pw->payload_len, pw->qos, pw->retain
+            BrokerClient_PublishWillImmediate(broker, pw->client_id,
+                pw->topic, pw->payload, pw->payload_len, pw->qos,
+                pw->retain
             #ifdef WOLFMQTT_V5
                 , pw->props, pw->props_len
             #endif
@@ -7382,8 +7395,8 @@ static void BrokerClient_PublishWill(MqttBroker* broker, BrokerClient* bc)
      * callback and re-enter here; that nested call then returns above. */
     bc->has_will = 0;
 
-    BrokerClient_PublishWillImmediate(broker, bc->will_topic,
-        bc->will_payload, bc->will_payload_len, bc->will_qos,
+    BrokerClient_PublishWillImmediate(broker, bc->client_id,
+        bc->will_topic, bc->will_payload, bc->will_payload_len, bc->will_qos,
         bc->will_retain
     #ifdef WOLFMQTT_V5
         , bc->will_props, bc->will_props_len
@@ -7406,11 +7419,13 @@ static int BrokerSub_IsOffline(const BrokerSub* sub)
 
 /* An offline Session gets one queued copy at the highest QoS of all of its
  * subscriptions matching topic [MQTT-3.3.4-2]; a copy per subscription could
- * let its bounded queue evict the highest-QoS one. Returns 1 when sub is the
+ * let its bounded queue evict the highest-QoS one. Subscriptions No Local
+ * excludes for pub_id do not count [MQTT-3.8.3-3]. Returns 1 when sub is the
  * Session's first matching subscription, setting *eff_qos to that QoS capped
  * at qos, or 0 when an earlier subscription already covers the Session. */
 static int BrokerSubs_OfflineFirstMatch(MqttBroker* broker,
-    const BrokerSub* sub, const char* topic, MqttQoS qos, MqttQoS* eff_qos)
+    const BrokerSub* sub, const char* pub_id, const char* topic, MqttQoS qos,
+    MqttQoS* eff_qos)
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
     int i;
@@ -7419,6 +7434,9 @@ static int BrokerSubs_OfflineFirstMatch(MqttBroker* broker,
     MqttQoS max_qos = MQTT_QOS_0;
     int first = -1;
 
+#ifndef WOLFMQTT_V5
+    (void)pub_id; /* no subscription options before v5 */
+#endif
 #ifdef WOLFMQTT_STATIC_MEMORY
     for (i = 0; i < BROKER_MAX_SUBS; i++) {
         s = &broker->subs[i];
@@ -7427,7 +7445,8 @@ static int BrokerSubs_OfflineFirstMatch(MqttBroker* broker,
 #endif
         if (!BrokerSub_IsOffline(s) || !BROKER_STR_VALID(s->filter) ||
                 XSTRCMP(s->client_id, sub->client_id) != 0 ||
-                !BrokerTopicMatch(s->filter, topic)) {
+                !BrokerTopicMatch(s->filter, topic) ||
+                BrokerSub_NoLocalSkipId(s, pub_id)) {
             continue;
         }
         if (first < 0) {
@@ -7445,10 +7464,12 @@ static int BrokerSubs_OfflineFirstMatch(MqttBroker* broker,
     return (first == 1);
 }
 
-/* Publish a will message immediately (shared by direct and deferred paths) */
+/* Publish a will message immediately (shared by direct and deferred paths).
+ * pub_id is the ClientID the Will was published for, so subscriptions it
+ * owns with No Local are skipped [MQTT-3.8.3-3]. */
 static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
-    const char* topic, const byte* payload, word16 payload_len,
-    MqttQoS qos, byte retain
+    const char* pub_id, const char* topic, const byte* payload,
+    word16 payload_len, MqttQoS qos, byte retain
 #ifdef WOLFMQTT_V5
     , const byte* props_buf, word16 props_len
 #endif
@@ -7473,6 +7494,9 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
     int prop_rc;
 #endif
 
+#ifndef WOLFMQTT_V5
+    (void)pub_id; /* no subscription options before v5 */
+#endif
     if (broker == NULL || topic == NULL) {
         return;
     }
@@ -7545,6 +7569,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
     for (i = 0; i < BROKER_MAX_SUBS; i++) {
         BrokerSub* sub = &broker->subs[i];
         if (!sub->in_use) continue;
+        if (BrokerSub_NoLocalSkipId(sub, pub_id)) continue;
         if (sub->client != NULL && sub->client->protocol_level != 0 &&
             sub->client->connected &&
             BROKER_STR_VALID(sub->filter) &&
@@ -7667,7 +7692,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 BROKER_STR_VALID(sub->filter) &&
                 BrokerTopicMatch(sub->filter, topic)) {
             MqttQoS eff_qos;
-            if (BrokerSubs_OfflineFirstMatch(broker, sub, topic, qos,
+            if (BrokerSubs_OfflineFirstMatch(broker, sub, pub_id, topic, qos,
                     &eff_qos) && eff_qos >= MQTT_QOS_1) {
                 BrokerStaticOrphanSession* orphan =
                     BrokerStaticOrphan_Find(broker, sub->client_id);
@@ -7700,6 +7725,9 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
      * still-connected subscriber after it. */
     BrokerFanout_Init(&targets, stack_targets, BROKER_FANOUT_STACK_TARGETS);
     for (sub = broker->subs; sub != NULL; sub = sub->next) {
+        if (BrokerSub_NoLocalSkipId(sub, pub_id)) {
+            continue;
+        }
         if (sub->client != NULL && sub->client->protocol_level != 0 &&
             sub->client->connected &&
             BROKER_STR_VALID(sub->filter) &&
@@ -7714,7 +7742,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 BROKER_STR_VALID(sub->filter) &&
                 BrokerTopicMatch(sub->filter, topic)) {
             MqttQoS eff_qos;
-            if (BrokerSubs_OfflineFirstMatch(broker, sub, topic, qos,
+            if (BrokerSubs_OfflineFirstMatch(broker, sub, pub_id, topic, qos,
                     &eff_qos) && eff_qos > MQTT_QOS_0) {
                 BrokerOrphanSession* o = BrokerOrphan_Find(broker,
                     sub->client_id);

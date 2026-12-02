@@ -3049,6 +3049,168 @@ TEST(broker_v5_no_local_not_forwarded_to_publisher)
     MqttBroker_Free(&broker);
 }
 
+#ifdef WOLFMQTT_BROKER_WILL
+/* S subscribes to "lwt" without No Local. P connects with Clean Start 0,
+ * Session Expiry 300 and a QoS 1 Will "bye" on "lwt" with Will Delay
+ * will_delay, then subscribes to "lwt" with No Local at QoS 1. P's Will is
+ * published by an abnormal close, after which P's ClientID reconnects
+ * (takeover 0), or by P's ClientID connecting while P is still connected
+ * (takeover 1). With plain_too 1 or 2, P also subscribes to "+" at QoS 1
+ * without No Local, before or after its No Local subscription. Reports the PUBLISH packets S got and those the second "P"
+ * connection got. Returns 0, or -1 if the broker could not start. */
+static int no_local_will(byte will_delay, int takeover, int plain_too,
+    int* s_pubs, int* p_pubs)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    /* v5 CONNECT "S", Clean Start 1, no properties */
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    /* v5 SUBSCRIBE id 1, no properties, "lwt", options 0x00 (QoS 0) */
+    static const byte subscribe_s[] = {
+        0x82, 0x09, 0x00, 0x01, 0x00, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT "P": flags 0x0C (Will QoS 1, Will, Clean Start 0),
+     * Keep Alive 60, Session Expiry Interval (0x11) 300, Will Properties
+     * Will Delay Interval (0x18), Will Topic "lwt", Will Payload "bye". */
+    byte connect_p[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x0C, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+    /* v5 SUBSCRIBE id 1, no properties, "lwt", options 0x05 (No Local,
+     * QoS 1) */
+    static const byte subscribe_p[] = {
+        0x82, 0x09, 0x00, 0x01, 0x00, 0x00, 0x03, 'l', 'w', 't', 0x05
+    };
+    /* v5 SUBSCRIBE id 2, no properties, "+", options 0x01 (QoS 1) */
+    static const byte subscribe_p_plain[] = {
+        0x82, 0x07, 0x00, 0x02, 0x00, 0x00, 0x01, '+', 0x01
+    };
+    /* v5 CONNECT "P", Clean Start 0, Session Expiry Interval 300, no Will */
+    static const byte reconnect_p[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P'
+    };
+
+    connect_p[26] = will_delay;
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    if (MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        MqttBroker_Free(&broker);
+        return -1;
+    }
+    reset_mock_clients(3);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_s, sizeof(subscribe_s));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    if (plain_too == 1) {
+        mock_client_input_append(1, subscribe_p_plain,
+            sizeof(subscribe_p_plain));
+    }
+    mock_client_input_append(1, subscribe_p, sizeof(subscribe_p));
+    if (plain_too == 2) {
+        mock_client_input_append(1, subscribe_p_plain,
+            sizeof(subscribe_p_plain));
+    }
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    if (!takeover) {
+        g_clients[1].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[1].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        g_broker_time_s = 100 + will_delay + 1;
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+    }
+    mock_client_input_append(2, reconnect_p, sizeof(reconnect_p));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    *s_pubs = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+    *p_pubs = count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return 0;
+}
+
+/* [MQTT-3.8.3-3] The Will is an Application Message published for P's
+ * ClientID, so P's own No Local subscription must not be given it, not even
+ * queued in P's offline Session for when it resumes. */
+TEST(broker_v5_no_local_skips_own_immediate_will)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(0, 0, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* [MQTT-3.8.3-3] As above for a Will published after its Will Delay
+ * Interval, when only the pending Will still names its ClientID. */
+TEST(broker_v5_no_local_skips_own_delayed_will)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(2, 0, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* [MQTT-3.8.3-3] A takeover publishes the old connection's Will while the
+ * new connection has the same ClientID; that connection must not get it. */
+TEST(broker_v5_no_local_skips_own_will_on_takeover)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(0, 1, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* An offline Session gets one copy for all of its matching subscriptions
+ * [MQTT-3.3.4-2]. A No Local subscription that is skipped for the Will must
+ * not stand in for that copy: P's "+" subscription still queues the delayed
+ * Will once, delivered when P resumes, whichever was subscribed first. */
+TEST(broker_v5_no_local_will_still_queued_by_other_sub)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+    int order;
+
+    for (order = 1; order <= 2; order++) {
+        ASSERT_EQ(0, no_local_will(2, 0, order, &s_pubs, &p_pubs));
+        ASSERT_EQ(1, s_pubs);
+        ASSERT_EQ(1, p_pubs);
+    }
+}
+#endif /* WOLFMQTT_BROKER_WILL */
+
 /* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] A forwarded PUBLISH carries RETAIN 0
  * unless the subscription set Retain As Published, in which case it carries
  * the RETAIN flag it was received with. S subscribes to "r" with Retain As
@@ -22115,6 +22277,12 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);
+#ifdef WOLFMQTT_BROKER_WILL
+    RUN_TEST(broker_v5_no_local_skips_own_immediate_will);
+    RUN_TEST(broker_v5_no_local_skips_own_delayed_will);
+    RUN_TEST(broker_v5_no_local_skips_own_will_on_takeover);
+    RUN_TEST(broker_v5_no_local_will_still_queued_by_other_sub);
+#endif
     RUN_TEST(broker_v5_retain_as_published_forwards_retain_flag);
     RUN_TEST(broker_v311_resume_of_v5_session_drops_retain_as_published);
 #endif
