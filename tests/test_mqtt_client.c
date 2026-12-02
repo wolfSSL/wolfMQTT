@@ -6141,6 +6141,7 @@ TEST(replay_paused_write_resumes_before_keep_alive)
 #endif
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_MULTITHREAD) && \
+    defined(WOLFMQTT_THREAD_ID_T) && \
     (defined(__MACH__) || defined(WOLFMQTT_POSIX_SEMAPHORES))
 static void* replay_noop_thread(void* arg)
 {
@@ -13117,6 +13118,7 @@ void run_mqtt_client_tests(void)
 #endif
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_MULTITHREAD) && \
+    defined(WOLFMQTT_THREAD_ID_T) && \
     (defined(__MACH__) || defined(WOLFMQTT_POSIX_SEMAPHORES))
     RUN_TEST(replay_flush_does_not_join_another_threads_write);
 #endif
