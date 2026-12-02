@@ -6126,8 +6126,12 @@ int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping)
      * only a terminal timeout reaches this teardown. Preserve the timeout for
      * direct Ping callers while the automatic keep-alive path maps it to a
      * network error. */
-    if (rc == MQTT_CODE_ERROR_TIMEOUT) {
-        (void)MqttClient_NetDisconnect_Wait(client);
+    if (rc == MQTT_CODE_ERROR_TIMEOUT &&
+            MqttClient_NetDisconnect_Wait(client) != MQTT_CODE_SUCCESS) {
+        /* The transport could not be closed here (e.g. this thread owns a
+         * paused write): report the connection down and refuse further I/O
+         * until the application closes it. */
+        MqttClient_StreamLost(client);
     }
 
     return rc;
@@ -6568,7 +6572,11 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
                 (word32)client->keep_alive_sec) {
             (void)MqttClient_CancelMessage(client,
                 (MqttObject*)&client->keep_alive_ping);
-            (void)MqttClient_NetDisconnect_Wait(client);
+            if (MqttClient_NetDisconnect_Wait(client) != MQTT_CODE_SUCCESS) {
+                /* Not closed here (e.g. this thread owns a paused write):
+                 * report the connection down and refuse further I/O. */
+                MqttClient_StreamLost(client);
+            }
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
         }
         return rc;
