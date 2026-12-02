@@ -10724,6 +10724,117 @@ TEST(subscribe_nonblock_timeout_mid_header_releases_reader)
     ASSERT_EQ(0, subscribe.ack.stat.isReadActive);
 }
 
+static int g_same_call_step;
+
+/* Two fixed header bytes whose Remaining Length continues (0x80), then a
+ * transport timeout on the next byte, both within one MqttPacket_Read call.
+ * Then the rest of g_partial_vbi_publish: VBI byte 0x01 and 128 body bytes. */
+static int mock_net_read_header_then_timeout(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+    switch (g_same_call_step++) {
+        case 0:
+            if (buf_len != 2) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            XMEMCPY(buf, g_partial_vbi_publish, 2);
+            return 2;
+        case 1:
+            return MQTT_CODE_ERROR_TIMEOUT;
+        case 2:
+            if (buf_len != 1) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            buf[0] = g_partial_vbi_publish[2];
+            return 1;
+        case 3:
+            if (buf_len != 128) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            XMEMCPY(buf, &g_partial_vbi_publish[3], 128);
+            return 128;
+        default:
+            return MQTT_CODE_CONTINUE;
+    }
+}
+
+/* A request API whose read consumed part of a fixed header and timed out in
+ * the same call cannot resume it, so the stream is lost (MQTT 3.1.1 section
+ * 2.2.3) whatever state the wait object was left in. */
+TEST(subscribe_nonblock_timeout_same_call_as_header_bytes_loses_stream)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topic;
+
+    g_partial_vbi_publish[0] = 0x90; /* SUBACK */
+    g_partial_vbi_publish[1] = 0x80; /* Remaining Length continues */
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_header_then_timeout;
+    g_same_call_step = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(&topic, 0, sizeof(topic));
+    topic.topic_filter = "t";
+    topic.qos = MQTT_QOS_0;
+    subscribe.packet_id = 1;
+    subscribe.topic_count = 1;
+    subscribe.topics = &topic;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, test_client.read.isActive);
+    ASSERT_TRUE((MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST) != 0);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+}
+
+/* MqttClient_WaitMessage resumes a fixed header whose bytes and timeout came
+ * in the same read, instead of restarting at a new packet and parsing the
+ * rest of this one. The fixture is the v3.1.1 QoS 0 PUBLISH of
+ * wait_message_timeout_preserves_partial_vbi (Remaining Length 0x80 0x01). */
+TEST(wait_message_timeout_same_call_as_header_bytes_resumes)
+{
+    int rc;
+
+    XMEMSET(g_partial_vbi_publish, 'x', sizeof(g_partial_vbi_publish));
+    g_partial_vbi_publish[0] = 0x30;
+    g_partial_vbi_publish[1] = 0x80;
+    g_partial_vbi_publish[2] = 0x01;
+    g_partial_vbi_publish[3] = 0x00;
+    g_partial_vbi_publish[4] = 0x02;
+    g_partial_vbi_publish[5] = 'a';
+    g_partial_vbi_publish[6] = 'b';
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client.msg_cb = test_accept_message_cb;
+    test_net.read = mock_net_read_header_then_timeout;
+    g_same_call_step = 0;
+    g_msg_cb_calls = 0;
+
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_ERROR_TIMEOUT, rc);
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(1, g_msg_cb_calls);
+}
+
 /* A transport timeout is resumable and must not destroy a partially received
  * MQTT fixed header. The fixture is a v3.1.1 QoS 0 PUBLISH whose Remaining
  * Length is the two-byte VBI 0x80 0x01 (128). The mock pauses after 0x80,
@@ -10824,6 +10935,45 @@ TEST(wait_message_blocking_timeout_mid_header_fails_connection)
 
     ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
     ASSERT_EQ(0, g_msg_cb_calls);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+}
+
+/* Blocking-build read mock: hands out g_timeout_frame up to g_timeout_after
+ * bytes in total, then reports a zero-byte read. */
+static int mock_net_read_then_zero(void *context, byte* buf, int buf_len,
+    int timeout_ms)
+{
+    int rc = mock_net_read_then_timeout(context, buf, buf_len, timeout_ms);
+
+    return (rc == MQTT_CODE_ERROR_TIMEOUT) ? 0 : rc;
+}
+
+/* A zero-byte read after the fixed header arrived leaves the body on the
+ * transport, so the stream has lost its framing (MQTT 3.1.1 section 2.2.3)
+ * and must be refused for further reads, as after a mid-packet timeout. */
+TEST(wait_message_blocking_zero_read_mid_body_loses_stream)
+{
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client.msg_cb = test_accept_message_cb;
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT);
+    test_net.read = mock_net_read_then_zero;
+    g_timeout_frame = g_timeout_publish;
+    g_timeout_after = 2; /* fixed header only */
+    g_timeout_pos = 0;
+    g_msg_cb_calls = 0;
+
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_msg_cb_calls);
+    ASSERT_TRUE((MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST) != 0);
     ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
         MQTT_CLIENT_FLAG_IS_CONNECTED));
 }
@@ -12848,8 +12998,11 @@ void run_mqtt_client_tests(void)
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_timeout_preserves_partial_vbi);
     RUN_TEST(subscribe_nonblock_timeout_mid_header_releases_reader);
+    RUN_TEST(subscribe_nonblock_timeout_same_call_as_header_bytes_loses_stream);
+    RUN_TEST(wait_message_timeout_same_call_as_header_bytes_resumes);
 #else
     RUN_TEST(wait_message_blocking_timeout_mid_header_fails_connection);
+    RUN_TEST(wait_message_blocking_zero_read_mid_body_loses_stream);
     RUN_TEST(wait_message_blocking_timeout_mid_body_fails_connection);
     RUN_TEST(wait_message_blocking_timeout_mid_payload_fails_connection);
     RUN_TEST(wait_message_blocking_idle_timeout_keeps_connection);

@@ -2822,7 +2822,11 @@ wait_again:
             /* handle failure */
             if (rc <= 0) {
             #ifdef WOLFMQTT_NONBLOCK
-                if (rc == MQTT_CODE_CONTINUE &&
+                /* A timeout or wake-up can end the same call that consumed
+                 * part of the packet, so advance on any resumable result. */
+                if ((rc == MQTT_CODE_CONTINUE ||
+                     rc == MQTT_CODE_ERROR_TIMEOUT ||
+                     rc == MQTT_CODE_STDIN_WAKE) &&
                     (client->packet.stat > MQTT_PK_BEGIN ||
                      client->read.total > 0)
                 ) {
@@ -2833,13 +2837,17 @@ wait_again:
                 /* A blocking read cannot resume a packet: the partial state
                  * is discarded below, but its bytes have already left the
                  * transport, so the next read would parse the rest of this
-                 * packet as a new one. A timeout after part of a packet
-                 * arrived therefore ends the connection rather than reading
-                 * as an idle wait. */
-                if (rc == MQTT_CODE_ERROR_TIMEOUT &&
+                 * packet as a new one. Any failure after part of a packet
+                 * arrived (a timeout, a wake-up, a zero-byte body read)
+                 * therefore ends the connection rather than reading as an
+                 * idle wait (MQTT 3.1.1 section 2.2.3). */
+                if (rc < 0 &&
                     (client->packet.stat > MQTT_PK_BEGIN ||
                      client->read.pos > 0)) {
-                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                    if (rc == MQTT_CODE_ERROR_TIMEOUT ||
+                            rc == MQTT_CODE_STDIN_WAKE) {
+                        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                    }
                     MqttClient_StreamLost(client);
                 }
             #endif
