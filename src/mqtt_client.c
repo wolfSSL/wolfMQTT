@@ -6501,6 +6501,7 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
 {
     int rc = MQTT_CODE_SUCCESS;
     int mid_transfer;
+    int on_wire;
     word32 now, elapsed, threshold;
     word32 flags = 0;
 
@@ -6538,12 +6539,19 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
         /* Resume first, so a PINGRESP already received (by this call's read
          * or by another thread's reader) completes the ping and is never
          * discarded by the deadline below (MQTT 3.1.1 and 5.0 section 3.13). */
+        on_wire = (client->keep_alive_ping.stat.write == MQTT_MSG_WAIT);
         rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
         if (rc == MQTT_CODE_ERROR_TIMEOUT) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
         }
         if (rc != MQTT_CODE_CONTINUE) {
             return rc;
+        }
+        if (!on_wire &&
+                client->keep_alive_ping.stat.write == MQTT_MSG_WAIT) {
+            /* The deferred PINGREQ write finished in this call: the wait for
+             * its PINGRESP starts now. */
+            client->keep_alive_ping_sent = WOLFMQTT_GET_TIME_S();
         }
         /* Still pending. A nonblocking wait never times out on its own.
          * MQTT 3.1.1 and 5.0 section 3.1.2.10: with no PINGRESP a full Keep
