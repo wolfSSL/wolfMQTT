@@ -7892,6 +7892,24 @@ static int BrokerSend_PingResp(BrokerClient* bc)
     return BrokerClient_WriteResp(bc, 2);
 }
 
+/* Can bc's transmit buffer hold an acknowledgement with this Remaining
+ * Length? The fixed header is the type byte plus a Variable Byte Integer of
+ * only as many bytes as remain_len needs (MQTT 5.0 section 2.1.4). */
+static int BrokerAck_Fits(const BrokerClient* bc, int remain_len)
+{
+    int vbi_len;
+
+    (void)bc; /* unused when the size is fixed (static memory) */
+    if (remain_len < 0) {
+        return 0;
+    }
+    vbi_len = MqttEncode_Vbi(NULL, (word32)remain_len);
+    if (vbi_len < 0) {
+        return 0;
+    }
+    return (1 + vbi_len + remain_len <= (int)BROKER_CLIENT_TX_SZ(bc));
+}
+
 /* Send a SUBACK with return_code_count codes followed by extra_count copies
  * of extra_code, for filters past the MAX_MQTT_TOPICS this broker keeps. */
 static int BrokerSend_SubAckEx(BrokerClient* bc, word16 packet_id,
@@ -7937,8 +7955,7 @@ static int BrokerSend_SubAckEx(BrokerClient* bc, word16 packet_id,
     }
 #endif
 
-    /* 1 (type) + 4 (max VBI) + remain_len */
-    if (1 + 4 + remain_len > (int)BROKER_CLIENT_TX_SZ(bc)) {
+    if (!BrokerAck_Fits(bc, remain_len)) {
         return MQTT_CODE_ERROR_OUT_OF_BUFFER;
     }
 
@@ -9310,14 +9327,6 @@ static int BrokerDecodeRc(const BrokerClient* bc, int rx_len, int rc,
     return rc;
 }
 
-/* Can bc's transmit buffer hold an acknowledgement with this Remaining
- * Length (fixed header byte plus the largest Variable Byte Integer)? */
-static int BrokerAck_Fits(const BrokerClient* bc, int remain_len)
-{
-    (void)bc; /* unused when the size is fixed (static memory) */
-    return (1 + 4 + remain_len <= (int)BROKER_CLIENT_TX_SZ(bc));
-}
-
 /* MAX_MQTT_TOPICS bounds the filters one SUBSCRIBE or UNSUBSCRIBE decodes,
  * but the spec sets no limit ([MQTT-3.8.4-4], [MQTT-3.10.4-6]). When the
  * decoder stops there, check the rest of the fully received packet the way
@@ -9736,7 +9745,7 @@ static int BrokerSend_UnsubAckExtra(MqttBroker* broker, BrokerClient* bc,
         remain_len += 1 + ack->reason_code_count + extra_count;
     }
 #endif
-    if (1 + 4 + remain_len > (int)BROKER_CLIENT_TX_SZ(bc)) {
+    if (!BrokerAck_Fits(bc, remain_len)) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
     }
     bc->tx_buf[pos++] = MQTT_PACKET_TYPE_SET(MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK);

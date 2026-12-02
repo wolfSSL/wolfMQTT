@@ -6257,6 +6257,67 @@ TEST(over_max_topics_ack_too_large_changes_nothing)
     ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(0));
     ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(1));
 }
+
+/* Connects v5 client "S", sizes its tx_buf to exactly the acknowledgement of
+ * 30 filters, and sends the SUBSCRIBE or UNSUBSCRIBE. The v5 SUBACK and
+ * UNSUBACK are 1 type byte, a 1-byte Remaining Length (33), Packet Identifier,
+ * Property Length 0 and 30 codes: 35 bytes. Returns 1 when that
+ * acknowledgement was sent and the connection kept. */
+static int over_max_topics_ack_exact_fit_sent(int is_sub)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + 30 * 4];
+    BrokerClient* bc;
+    size_t len;
+    int i;
+    int sent;
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00,
+        0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    if (bc == NULL) {
+        return -1;
+    }
+    bc->tx_buf_len = 35;
+    g_clients[0].out_len = 0;
+
+    len = build_many_filters(frame, is_sub, 1, 30, 0x00, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    sent = !g_clients[0].closed && g_clients[0].out_len == 35 &&
+        g_clients[0].out_buf[0] == (is_sub ? 0x90 : 0xB0) &&
+        g_clients[0].out_buf[1] == 33;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return sent;
+}
+
+/* The fixed header takes as many Remaining Length bytes as the value needs
+ * (MQTT 5.0 section 2.1.4), so an acknowledgement that fits the transmit
+ * buffer exactly must be sent, not refused for the 4-byte maximum. */
+TEST(over_max_topics_ack_exact_fit_is_sent)
+{
+    ASSERT_EQ(1, over_max_topics_ack_exact_fit_sent(1));
+    ASSERT_EQ(1, over_max_topics_ack_exact_fit_sent(0));
+}
 #endif /* WOLFMQTT_V5 && !WOLFMQTT_STATIC_MEMORY */
 
 TEST(over_max_topics_bad_utf8_or_nul_extra_closes)
@@ -21928,6 +21989,7 @@ int main(int argc, char** argv)
     RUN_TEST(over_max_topics_bad_utf8_or_nul_extra_closes);
 #if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
     RUN_TEST(over_max_topics_ack_too_large_changes_nothing);
+    RUN_TEST(over_max_topics_ack_exact_fit_is_sent);
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(subscribe_over_max_topics_v5_subscription_id_disconnects);
