@@ -8860,6 +8860,33 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
     }
 #endif
 
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+    /* [MQTT-3.1.2-8] A delayed Will may only be published after its delay
+     * or Session end, so it needs a pending-Will slot when the connection
+     * ends. Refuse the CONNECT (Quota exceeded, MQTT 5.0 section 3.2.2.2)
+     * when none can be reserved, instead of publishing the Will early.
+     * Checked before any Session storage is reserved or updated below, so
+     * the refusal leaves every Session as it was. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            BrokerPendingWill_Reserved(broker, bc) >=
+                BROKER_MAX_PENDING_WILLS) {
+        WBLOG_ERR(broker, "broker: pending-will quota exceeded sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        goto send_connack;
+    }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    /* Reserve its storage too, so deferring it at disconnect cannot fail. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            BrokerPendingWill_Reserve(bc) != MQTT_CODE_SUCCESS) {
+        WBLOG_ERR(broker, "broker: pending-will reserve failed sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        goto send_connack;
+    }
+#endif
+#endif
+
 #ifdef WOLFMQTT_STATIC_MEMORY
     /* Reserve bounded Session storage before accepting a persistent
      * connection. Refusing a new Session preserves every existing Session;
@@ -8912,31 +8939,6 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
         }
         goto send_connack;
     }
-#endif
-
-#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
-    /* [MQTT-3.1.2-8] A delayed Will may only be published after its delay
-     * or Session end, so it needs a pending-Will slot when the connection
-     * ends. Refuse the CONNECT (Quota exceeded, MQTT 5.0 section 3.2.2.2)
-     * when none can be reserved, instead of publishing the Will early. */
-    if (bc->has_will && bc->will_delay_sec > 0 &&
-            BrokerPendingWill_Reserved(broker, bc) >=
-                BROKER_MAX_PENDING_WILLS) {
-        WBLOG_ERR(broker, "broker: pending-will quota exceeded sock=%d",
-            (int)bc->sock);
-        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
-        goto send_connack;
-    }
-#ifndef WOLFMQTT_STATIC_MEMORY
-    /* Reserve its storage too, so deferring it at disconnect cannot fail. */
-    if (bc->has_will && bc->will_delay_sec > 0 &&
-            BrokerPendingWill_Reserve(bc) != MQTT_CODE_SUCCESS) {
-        WBLOG_ERR(broker, "broker: pending-will reserve failed sock=%d",
-            (int)bc->sock);
-        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
-        goto send_connack;
-    }
-#endif
 #endif
 
     bc->session_established = 1;

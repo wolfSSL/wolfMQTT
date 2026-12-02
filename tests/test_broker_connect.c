@@ -2882,6 +2882,14 @@ TEST(connect_v5_delayed_will_refused_when_pending_pool_full)
     ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         g_clients[BROKER_MAX_PENDING_WILLS].out_buf[3]);
     ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+#ifdef WOLFMQTT_STATIC_MEMORY
+    /* The refused CONNECT has no Session, so it must not hold a static
+     * Session slot that later CONNECTs would find full. */
+    for (i = 0; i < BROKER_MAX_STATIC_ORPHAN_SESSIONS; i++) {
+        ASSERT_FALSE(broker.static_orphans[i].in_use &&
+            XSTRCMP(broker.static_orphans[i].client_id, "W9") == 0);
+    }
+#endif
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
