@@ -2894,6 +2894,82 @@ TEST(connect_v5_delayed_will_refused_when_pending_pool_full)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
+
+/* MQTT 5.0 section 3.1.3.2.2: the Will is published at the earlier of its Will
+ * Delay and the end of the Session. With Session Expiry 0 the Session ends
+ * when the connection does ([MQTT-3.1.2-8]), and a DISCONNECT cannot raise it
+ * from 0 (MQTT 5.0 section 3.14.2.2.2), so the Will is due at close and needs
+ * no pending-Will slot: a full pool must not refuse the CONNECT. Wire: v5
+ * CONNECT, Will Flag and Clean Start, no Session Expiry (0), ClientId "Z0",
+ * Will Delay 60, Will Topic "w", Will Payload "x". */
+TEST(connect_v5_delayed_will_zero_expiry_needs_no_pending_slot)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int k;
+    int i;
+    byte connect[34] = {
+        0x10, 0x20, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x02, 'W', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+    static const byte connect_zero[29] = {
+        0x10, 0x1B, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x00,
+        0x00, 0x02, 'Z', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(BROKER_MAX_PENDING_WILLS + 1);
+
+    for (k = 0; k < BROKER_MAX_PENDING_WILLS; k++) {
+        g_clients_active = k + 1;
+        connect[21] = (byte)('0' + k);
+        mock_client_input_append(k, connect, sizeof(connect));
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+        g_clients[k].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_TRUE(g_clients[k].closed);
+    }
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    k = BROKER_MAX_PENDING_WILLS;
+    g_clients_active = k + 1;
+    mock_client_input_append(k, connect_zero, sizeof(connect_zero));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[k].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[k].out_buf[0]);
+    ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+
+    /* Its abnormal close publishes the Will at once, not into the pool. */
+    g_clients[k].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[k].closed);
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
 #endif /* WOLFMQTT_V5 && WOLFMQTT_BROKER_WILL */
 
 #ifdef WOLFMQTT_V5
@@ -21766,6 +21842,7 @@ int main(int argc, char** argv)
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
     RUN_TEST(connect_v5_delayed_will_refused_when_pending_pool_full);
+    RUN_TEST(connect_v5_delayed_will_zero_expiry_needs_no_pending_slot);
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);

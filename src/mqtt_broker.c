@@ -6329,7 +6329,8 @@ static void BrokerPendingWill_FreeProps(BrokerPendingWill* pw)
 #ifdef WOLFMQTT_V5
 /* Pending-Will slots already claimed by other ClientIDs: Wills waiting in the
  * pool plus connected clients whose delayed Will will need a slot when their
- * connection ends. This ClientID's own entries are not counted, since its
+ * connection ends (with Session Expiry 0 it is published at once instead).
+ * This ClientID's own entries are not counted, since its
  * reconnect cancels them. */
 static int BrokerPendingWill_Reserved(MqttBroker* broker,
     const BrokerClient* bc)
@@ -6348,6 +6349,7 @@ static int BrokerPendingWill_Reserved(MqttBroker* broker,
     for (i = 0; i < BROKER_MAX_CLIENTS; i++) {
         const BrokerClient* c = &broker->clients[i];
         if (c->in_use && c != bc && c->has_will && c->will_delay_sec > 0 &&
+                c->session_expiry_sec != 0 &&
                 XSTRCMP(c->client_id, bc->client_id) != 0) {
             n++;
         }
@@ -6364,6 +6366,7 @@ static int BrokerPendingWill_Reserved(MqttBroker* broker,
     }
     for (c = broker->clients; c != NULL; c = c->next) {
         if (c != bc && c->has_will && c->will_delay_sec > 0 &&
+                c->session_expiry_sec != 0 &&
                 (c->client_id == NULL || bc->client_id == NULL ||
                  XSTRCMP(c->client_id, bc->client_id) != 0)) {
             n++;
@@ -7289,8 +7292,10 @@ static void BrokerClient_PublishWill(MqttBroker* broker, BrokerClient* bc)
         return;
     }
 
-    /* v5 Will Delay Interval: defer publication */
-    if (bc->will_delay_sec > 0) {
+    /* v5 Will Delay Interval: defer publication. A Session Expiry of 0 ends
+     * the Session now, which makes the Will due now as well (MQTT 5.0 section
+     * 3.1.3.2.2), so it is published without taking a pending-Will slot. */
+    if (bc->will_delay_sec > 0 && bc->session_expiry_sec != 0) {
         if (BrokerPendingWill_Add(broker, bc) == MQTT_CODE_SUCCESS) {
             BrokerClient_ClearWill(bc);
             return; /* will deferred, not published now */
@@ -8868,6 +8873,7 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
      * Checked before any Session storage is reserved or updated below, so
      * the refusal leaves every Session as it was. */
     if (bc->has_will && bc->will_delay_sec > 0 &&
+            bc->session_expiry_sec != 0 &&
             BrokerPendingWill_Reserved(broker, bc) >=
                 BROKER_MAX_PENDING_WILLS) {
         WBLOG_ERR(broker, "broker: pending-will quota exceeded sock=%d",
@@ -8878,6 +8884,7 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #ifndef WOLFMQTT_STATIC_MEMORY
     /* Reserve its storage too, so deferring it at disconnect cannot fail. */
     if (bc->has_will && bc->will_delay_sec > 0 &&
+            bc->session_expiry_sec != 0 &&
             BrokerPendingWill_Reserve(bc) != MQTT_CODE_SUCCESS) {
         WBLOG_ERR(broker, "broker: pending-will reserve failed sock=%d",
             (int)bc->sock);
