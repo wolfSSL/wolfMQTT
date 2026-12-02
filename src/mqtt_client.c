@@ -2796,6 +2796,13 @@ wait_again:
             if ((rc = MqttReadStart(client, mms_stat)) != 0) {
                 return rc;
             }
+            /* The previous lockRecv holder can have lost the stream after the
+             * check above; recheck now that no reader can change it. */
+            if ((MqttClient_Flags(client, 0, 0) &
+                    MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+                MqttReadStop(client, mms_stat);
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+            }
 
         #ifdef WOLFMQTT_MULTITHREAD
             /* Another reader can complete this response after the check above
@@ -3203,6 +3210,10 @@ wait_again:
      * a local ack-encode failure below must not tear down a healthy link. */
     recvFatal = (rc < 0);
     if (recvFatal && (frameLost || MqttClient_IsFatalProtoError(rc))) {
+        /* Mark the stream lost while still holding lockRecv, so a reader that
+         * takes it next sees the flag instead of parsing the unread rest of
+         * this packet (MQTT 3.1.1 section 2.2.3). */
+        MqttClient_StreamLost(client);
         if (mms_stat->isWriteActive) {
             CLIENT_FORCE_ZERO(client->tx_buf, client->tx_buf_len);
             MqttWriteStop(client, mms_stat);
@@ -3383,16 +3394,13 @@ read_cleanup:
                 MqttClient_ReturnCodeToString(rc), rc);
         }
     #endif
-        /* Keep IS_CONNECTED honest after a fatal error so the caller sees a
-         * dead connection. Only clear the flag; the application tears the
-         * transport down via MqttClient_NetDisconnect. Freeing it here would
-         * disconnect twice (with curl, double curl_global_cleanup) and could
-         * race a concurrent publisher inside wolfSSL_write in MT builds. Gated
-         * on recvFatal so a local ack-encode failure (e.g. an out-of-table
-         * Reason Code) does not disconnect an otherwise healthy peer. */
-        if (recvFatal && (frameLost || MqttClient_IsFatalProtoError(rc))) {
-            MqttClient_StreamLost(client);
-        }
+        /* A fatal receive error already cleared IS_CONNECTED above, before
+         * lockRecv was released. Only the flag is cleared; the application
+         * tears the transport down via MqttClient_NetDisconnect. Freeing it
+         * here would disconnect twice (with curl, double curl_global_cleanup)
+         * and could race a concurrent publisher inside wolfSSL_write in MT
+         * builds. A local ack-encode failure (e.g. an out-of-table Reason
+         * Code) is not a receive error and leaves a healthy peer connected. */
         return rc;
     }
 
