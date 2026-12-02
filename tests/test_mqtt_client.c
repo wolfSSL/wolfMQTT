@@ -12407,6 +12407,91 @@ TEST(connect_cancels_pending_app_ping)
     ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
     ASSERT_EQ(2, g_pingreq_writes);
 }
+
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_THREAD_ID_T)
+static volatile int g_ping_in_write;
+static volatile int g_write_overlap;
+static volatile int g_disconnect_writes;
+
+/* Holds a PINGREQ write open for 200 ms and flags any write that starts while
+ * it is in progress. */
+static int mock_net_write_slow_ping(void *context, const byte* buf,
+    int buf_len, int timeout_ms)
+{
+    struct timespec pause;
+
+    (void)context;
+    (void)timeout_ms;
+    if (g_ping_in_write) {
+        g_write_overlap = 1;
+    }
+    if (buf != NULL && buf_len >= 1 && buf[0] == 0xE0) {
+        g_disconnect_writes++;
+    }
+    if (buf != NULL && buf_len >= 2 && buf[0] == 0xC0 && buf[1] == 0x00) {
+        g_ping_in_write = 1;
+        pause.tv_sec = 0;
+        pause.tv_nsec = 200 * 1000 * 1000;
+        (void)nanosleep(&pause, NULL);
+        g_ping_in_write = 0;
+    }
+    return buf_len;
+}
+
+static void* app_ping_thread(void* arg)
+{
+    (void)arg;
+    (void)MqttClient_Ping(&test_client);
+    return NULL;
+}
+
+/* MqttClient_Disconnect must not cancel a MqttClient_Ping that another thread
+ * is still executing: that would reset its state and release the write lock
+ * it holds, letting the DISCONNECT be encoded into tx_buf and written while
+ * the PINGREQ write is still in progress. */
+TEST(disconnect_leaves_app_ping_active_in_other_thread)
+{
+    int rc;
+    int i;
+    pthread_t ping_thread;
+    struct timespec pause;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    g_ping_in_write = 0;
+    g_write_overlap = 0;
+    g_disconnect_writes = 0;
+    test_net.write = mock_net_write_slow_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    ASSERT_EQ(0, pthread_create(&ping_thread, NULL, app_ping_thread, NULL));
+    pause.tv_sec = 0;
+    pause.tv_nsec = 5 * 1000 * 1000;
+    for (i = 0; i < 100 && !g_ping_in_write; i++) {
+        (void)nanosleep(&pause, NULL);
+    }
+    ASSERT_NE(0, g_ping_in_write);
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 200 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Disconnect(&test_client);
+        if (rc == MQTT_CODE_CONTINUE) {
+            (void)nanosleep(&pause, NULL);
+        }
+    }
+    ASSERT_EQ(0, pthread_join(ping_thread, NULL));
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(0, g_write_overlap);
+    ASSERT_EQ(1, g_disconnect_writes);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+    ASSERT_TRUE(test_client.firstPendResp == NULL);
+}
+#endif /* WOLFMQTT_MULTITHREAD && WOLFMQTT_THREAD_ID_T */
 #endif /* WOLFMQTT_NONBLOCK */
 
 TEST(connect_arms_keepalive_and_disconnect_disarms)
@@ -13179,6 +13264,9 @@ void run_mqtt_client_tests(void)
 #endif
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(connect_cancels_pending_app_ping);
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_THREAD_ID_T)
+    RUN_TEST(disconnect_leaves_app_ping_active_in_other_thread);
+#endif
 #endif
     RUN_TEST(connect_arms_keepalive_and_disconnect_disarms);
     RUN_TEST(connect_refused_leaves_keepalive_disarmed);

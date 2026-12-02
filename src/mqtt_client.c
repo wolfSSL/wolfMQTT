@@ -1602,6 +1602,40 @@ static int MqttClient_OwnsIoLock(MqttClient *client, int check_write)
     return owns;
 }
 
+/* Is another thread using stat's object for I/O right now (holding lockSend
+ * or lockRecv on its behalf)? Such an object belongs to that thread: a
+ * MqttClient_CancelMessage from here would reset its state and release a lock
+ * it is still using. Without thread identities the owner cannot be told
+ * apart, so this reports 0. */
+static int MqttClient_IoOwnedByOther(MqttClient *client, MqttMsgStat* stat)
+{
+    int other = 0;
+
+#ifdef WOLFMQTT_THREAD_ID_T
+    if (wm_SemLock(&client->lockClient) != 0) {
+        return 0;
+    }
+    if (stat->isWriteActive && client->write.isActive &&
+            client->write_owner_valid &&
+            !WOLFMQTT_THREAD_EQUAL(client->write_owner,
+                WOLFMQTT_THREAD_SELF())) {
+        other = 1;
+    }
+    if (stat->isReadActive && client->read.isActive &&
+            client->read_owner_valid &&
+            !WOLFMQTT_THREAD_EQUAL(client->read_owner,
+                WOLFMQTT_THREAD_SELF())) {
+        other = 1;
+    }
+    wm_SemUnlock(&client->lockClient);
+#else
+    (void)client;
+    (void)stat;
+#endif
+
+    return other;
+}
+
 /* Mark a reader done with resp and wake any thread waiting to unlink it.
  * Caller must hold lockClient. */
 void MqttClient_RespList_EndProcessing(MqttClient *client, MqttPendResp *resp)
@@ -1771,6 +1805,19 @@ int MqttClient_RespList_Find(MqttClient *client,
     return rc;
 }
 #endif /* WOLFMQTT_MULTITHREAD */
+
+/* Cancel the MqttClient_Ping request object on connect or disconnect, unless
+ * another thread is executing that ping's I/O: the request belongs to that
+ * thread, which finishes it (failing once the connection is gone). */
+static int MqttClient_CancelAppPing(MqttClient *client)
+{
+#ifdef WOLFMQTT_MULTITHREAD
+    if (MqttClient_IoOwnedByOther(client, &client->ping.stat)) {
+        return MQTT_CODE_SUCCESS;
+    }
+#endif
+    return MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+}
 
 #ifdef WOLFMQTT_V5
 /* Populate client fields from CONNACK server properties so that the
@@ -4359,7 +4406,7 @@ int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
     #endif
         /* Likewise a MqttClient_Ping left waiting by the previous connection:
          * its PINGRESP will never arrive on this one. */
-        rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+        rc = MqttClient_CancelAppPing(client);
         if (rc != MQTT_CODE_SUCCESS) {
             return rc;
         }
@@ -6201,7 +6248,7 @@ int MqttClient_Disconnect_ex(MqttClient *client, MqttDisconnect *p_disconnect)
     #endif
         /* Likewise a MqttClient_Ping left mid-exchange, which would otherwise
          * keep its locks and pending response past the disconnect. */
-        rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+        rc = MqttClient_CancelAppPing(client);
         if (rc != MQTT_CODE_SUCCESS) {
             return rc;
         }
