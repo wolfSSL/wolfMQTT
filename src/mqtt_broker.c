@@ -10667,7 +10667,7 @@ static int BrokerHandle_PublishRel(BrokerClient* bc, int rx_len)
             MQTT_PACKET_TYPE_PUBLISH_REL, &resp);
     if (rc < 0) {
         WBLOG_ERR(bc->broker, "broker: PUBLISH_REL decode failed rc=%d", rc);
-        return rc;
+        return BrokerDecodeRc(bc, rx_len, rc, 0);
     }
 
 #ifdef WOLFMQTT_V5
@@ -10720,7 +10720,7 @@ static int BrokerHandle_PublishRec(BrokerClient* bc, int rx_len)
             MQTT_PACKET_TYPE_PUBLISH_REC, &resp);
     if (rc < 0) {
         WBLOG_ERR(bc->broker, "broker: PUBLISH_REC decode failed rc=%d", rc);
-        return rc;
+        return BrokerDecodeRc(bc, rx_len, rc, 0);
     }
 
 #ifdef WOLFMQTT_V5
@@ -11390,6 +11390,9 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             #endif
                 ack_rc = MqttDecode_PublishResp(bc->rx_buf, rc,
                         MQTT_PACKET_TYPE_PUBLISH_ACK, &ack_resp);
+                /* A length past the packet is Malformed (MQTT 5.0 section
+                 * 1.5.4), as for every other non-CONNECT packet. */
+                ack_rc = BrokerDecodeRc(bc, rc, ack_rc, 0);
                 if (ack_rc >= 0) {
                 #ifdef WOLFMQTT_STATIC_MEMORY
                     /* [MQTT-2.3.1-3] PUBACK completes the QoS 1 exchange, so
@@ -11449,6 +11452,9 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             #endif
                 comp_rc = MqttDecode_PublishResp(bc->rx_buf, rc,
                         MQTT_PACKET_TYPE_PUBLISH_COMP, &comp_resp);
+                /* A length past the packet is Malformed (MQTT 5.0 section
+                 * 1.5.4), as for every other non-CONNECT packet. */
+                comp_rc = BrokerDecodeRc(bc, rc, comp_rc, 0);
                 if (comp_rc >= 0) {
                 #ifdef WOLFMQTT_STATIC_MEMORY
                     /* [MQTT-2.3.1-3] PUBCOMP completes the QoS 2 exchange. */

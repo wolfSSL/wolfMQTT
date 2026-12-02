@@ -10546,6 +10546,30 @@ TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect)
     ASSERT_TRUE(closed);
 }
 
+/* PUBACK, PUBREC, PUBREL and PUBCOMP, each with packet id 1, Reason Code 0x00
+ * and a Property Length of 16 with nothing left in the packet (Remaining
+ * Length 4): a length past the packet is a Malformed Packet (MQTT 5.0 section
+ * 1.5.4), answered with DISCONNECT 0x81 like any other packet. */
+TEST(v5_pub_ack_property_length_past_packet_sends_malformed_disconnect)
+{
+#if WOLFMQTT_MAX_QOS >= 2
+    static const byte first[] = { 0x40, 0x50, 0x62, 0x70 };
+#else
+    static const byte first[] = { 0x40 };
+#endif
+    byte ack[] = { 0x40, 0x04, 0x00, 0x01, 0x00, 0x10 };
+    int closed;
+    int k;
+
+    for (k = 0; k < (int)sizeof(first); k++) {
+        ack[0] = first[k];
+        closed = 0;
+        ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+            v5_bad_packet_disconnect_reason(ack, sizeof(ack), &closed));
+        ASSERT_TRUE(closed);
+    }
+}
+
 /* UNSUBSCRIBE packet id 1, Property Length 0, Topic Filter length 16 with only
  * "ab" left in the packet. */
 TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect)
@@ -22280,6 +22304,7 @@ int main(int argc, char** argv)
     RUN_TEST(v5_invalid_fixed_header_flags_sends_malformed_disconnect);
     RUN_TEST(v5_publish_topic_length_past_packet_sends_malformed_disconnect);
     RUN_TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_pub_ack_property_length_past_packet_sends_malformed_disconnect);
     RUN_TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect);
     RUN_TEST(v5_second_connect_sends_protocol_error_disconnect);
     RUN_TEST(v5_pingreq_with_body_sends_malformed_disconnect);
