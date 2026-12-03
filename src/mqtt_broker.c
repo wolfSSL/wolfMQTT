@@ -5656,6 +5656,15 @@ static void BrokerSession_DropV5Options(MqttBroker* broker, BrokerClient* bc)
     for (e = bc->out_q_head; e != NULL; e = e->next) {
         if ((e->retain & BROKER_RETAIN_FROM_RAP) != 0) {
             e->retain = 0;
+        #ifdef WOLFMQTT_BROKER_PERSIST
+            /* The stored copy is kept until the delivery's terminal
+             * acknowledgement. Rewrite it so a restart cannot restore the
+             * marker and send RETAIN through a subscription whose Retain As
+             * Published is now 0 [MQTT-3.3.1-12]. */
+            if (e->qos > MQTT_QOS_0 && BROKER_STR_VALID(bc->client_id)) {
+                (void)BrokerPersist_PutOutPub(broker, bc->client_id, e);
+            }
+        #endif
         }
     }
 #endif

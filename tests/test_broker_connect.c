@@ -18629,6 +18629,119 @@ TEST(persist_handoff_sent_qos1_restart_keeps_dup)
     MqttBroker_Stop(&restored);
     MqttBroker_Free(&restored);
 }
+
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.3.1-12] A v3.1.1 resume drops Retain As Published from the Session
+ * (see broker_v311_resume_of_v5_session_drops_retain_as_published), and the
+ * stored copy of a delivery still awaiting its acknowledgement must drop it
+ * too: after a restart, a v5 resume of that Session re-sends the delivery
+ * from the store through a subscription whose Retain As Published is now 0.
+ * Wire: v5 CONNECT "S", Clean Start 0, Session Expiry 300; SUBSCRIBE "r"
+ * options 0x09 (Retain As Published, QoS 1); v5 PUBLISH QoS 1 RETAIN "r" id
+ * 1 payload "p"; v3.1.1 CONNECT "S", Clean Session 0 (never acknowledges). */
+TEST(persist_v311_resume_drops_rap_from_stored_delivery)
+{
+    MqttBroker source;
+    MqttBroker restored;
+    MqttBrokerNet net;
+    MqttBrokerPersistHooks hooks;
+    PersistOrderStore store;
+    int i;
+    int publishes;
+    int retained = -1;
+    static const byte connect_s5[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x09
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte publish_r[] = {
+        0x33, 0x07, 0x00, 0x01, 'r', 0x00, 0x01, 0x00, 'p'
+    };
+    static const byte connect_s311[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&source, 0, sizeof(source));
+    XMEMSET(&restored, 0, sizeof(restored));
+    XMEMSET(&hooks, 0, sizeof(hooks));
+    XMEMSET(&store, 0, sizeof(store));
+    hooks.kv_put = persist_keyed_put;
+    hooks.kv_get = persist_order_get;
+    hooks.kv_iter = persist_order_iter;
+    hooks.ctx = &store;
+#ifdef WOLFMQTT_BROKER_PERSIST_ENCRYPT
+    hooks.derive_key = persist_order_derive_key;
+#endif
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&source, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_SetPersistHooks(&source, &hooks));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, BrokerPersist_Restore(&source));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&source));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    g_clients[0].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[0].closed; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    /* Queued, and stored, for the offline Session */
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    ASSERT_EQ(1, store.outq_count);
+
+    /* The v3.1.1 resume gets it without RETAIN and does not acknowledge */
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_s311, sizeof(connect_s311));
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    publishes = count_publish_retain(g_clients[2].out_buf,
+        g_clients[2].out_len, &retained);
+    ASSERT_EQ(1, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&source);
+    MqttBroker_Free(&source);
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&restored, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS,
+        MqttBroker_SetPersistHooks(&restored, &hooks));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, BrokerPersist_Restore(&restored));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&restored));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&restored);
+    }
+
+    retained = -1;
+    publishes = count_publish_retain(g_clients[0].out_buf,
+        g_clients[0].out_len, &retained);
+    ASSERT_EQ(1, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&restored);
+    MqttBroker_Free(&restored);
+}
+#endif /* WOLFMQTT_V5 */
 #endif /* WOLFMQTT_MAX_QOS >= 1 */
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL) && \
@@ -22795,6 +22908,9 @@ int main(int argc, char** argv)
     #endif
 #if WOLFMQTT_MAX_QOS >= 1
     RUN_TEST(persist_handoff_sent_qos1_restart_keeps_dup);
+#ifdef WOLFMQTT_V5
+    RUN_TEST(persist_v311_resume_drops_rap_from_stored_delivery);
+#endif
 #endif
     RUN_TEST(persist_mixed_qos_queue_preserves_fifo);
     #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL) && \
