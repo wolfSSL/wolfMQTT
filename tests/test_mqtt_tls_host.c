@@ -51,6 +51,10 @@ typedef struct TlsTestServer {
 static const char* g_tls_test_identity;
 static int g_tls_test_precreate;
 static int g_tls_test_peer_close;
+/* Number of reads that report MQTT_CODE_CONTINUE before data flows. More than
+ * wolfSSL retries internally, so the handshake pauses and NetConnect returns
+ * MQTT_CODE_CONTINUE. 0 keeps the single would-block read of the default. */
+static int g_tls_test_continue_reads;
 
 static int tls_test_connect(void* context, const char* host, word16 port,
     int timeout_ms)
@@ -68,8 +72,8 @@ static int tls_test_read(void* context, byte* buf, int len, int timeout_ms)
     int rc;
 
     (void)timeout_ms;
-    if (net->read_continue) {
-        net->read_continue = 0;
+    if (net->read_continue > 0) {
+        net->read_continue--;
         return MQTT_CODE_CONTINUE;
     }
     rc = (int)recv(net->fd, buf, (size_t)len, 0);
@@ -274,6 +278,9 @@ static int tls_test_host_with_cb(const char* host, const char* identity,
 #endif
     client_net.fd = -1;
     client_net.read_continue = cb == NULL || cb == tls_test_no_context;
+    if (g_tls_test_continue_reads > 0) {
+        client_net.read_continue = g_tls_test_continue_reads;
+    }
     g_tls_test_identity = identity;
     g_tls_test_precreate = precreate;
     timeout.tv_sec = 3;
@@ -334,7 +341,15 @@ static int tls_test_host_with_cb(const char* host, const char* identity,
 
     do {
         connect_rc = MqttClient_NetConnect(&client, host, 8883, 3000, 1, cb);
-    } while (connect_rc == MQTT_CODE_CONTINUE && ++attempts < 8);
+        /* A handshake paused on WANT_READ leaves the socket connected, so it
+         * must stay marked TLS: anything written before the handshake
+         * resumes then goes through TLS, never out in plaintext. */
+        if (connect_rc == MQTT_CODE_CONTINUE &&
+                !(MqttClient_Flags(&client, 0, 0) & MQTT_CLIENT_FLAG_IS_TLS)) {
+            PRINTF("  TLS flag cleared while handshake is in progress");
+            goto cleanup;
+        }
+    } while (connect_rc == MQTT_CODE_CONTINUE && ++attempts < 64);
     if (connect_rc == MQTT_CODE_SUCCESS && g_tls_test_peer_close &&
             tls_test_check_peer_close(&client) != 0) {
         goto cleanup;
@@ -367,6 +382,7 @@ cleanup:
     g_tls_test_identity = NULL;
     g_tls_test_precreate = 0;
     g_tls_test_peer_close = 0;
+    g_tls_test_continue_reads = 0;
     (void)tls_test_disconnect(&client_net);
     if (thread_started) {
         (void)pthread_join(thread, NULL);
@@ -502,6 +518,11 @@ int main(void)
     }
     if (rc == 0) {
         rc = tls_test_host_with_cb(NULL, NULL, 0,
+            MQTT_CODE_SUCCESS, tls_test_no_verify);
+    }
+    if (rc == 0) {
+        g_tls_test_continue_reads = 24;
+        rc = tls_test_host_with_cb("127.0.0.1", NULL, 0,
             MQTT_CODE_SUCCESS, tls_test_no_verify);
     }
     if (rc == 0) {

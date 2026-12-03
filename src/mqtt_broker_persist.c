@@ -41,7 +41,11 @@
  * flips it (or flips rec_kind) fails the tag check. The AAD also carries
  * the namespace and exact storage key, so a ciphertext copied to another
  * key fails too. Stores written before the key was bound fail the META
- * tag check and go through the schema-mismatch wipe on the next start.
+ * tag check and go through the schema-mismatch path on the next start.
+ *
+ * The schema-mismatch path wipes every persisted record in dynamic memory
+ * builds. WOLFMQTT_STATIC_MEMORY builds skip the wipe: they re-stamp META
+ * and leave the stale records in place.
  */
 
 #ifdef HAVE_CONFIG_H
@@ -104,8 +108,8 @@
 
 /* Build's expected wrap_mode (byte 7 of every record header). Toggling
  * --enable-broker-persist-encrypt changes this value so a directory
- * written by the other build is rejected via the schema-mismatch wipe
- * path on next startup. */
+ * written by the other build is rejected via the schema-mismatch path on
+ * next startup (a wipe in dynamic memory builds only; see above). */
 #ifdef WOLFMQTT_BROKER_PERSIST_ENCRYPT
     #define WMQB_WRAP_MODE WOLFMQTT_BROKER_PERSIST_WRAP_AES_GCM
 #else
@@ -791,7 +795,10 @@ int BrokerPersist_DelSession(MqttBroker* broker, const char* client_id)
  *     0    2    count   (big endian; 0 == "no subs", caller may DelSubs instead)
  *     2   ...   N entries, each:
  *                  1    qos
- *                  1    options (reserved for v5 NL/RAP/RH bits)
+ *                  1    options (v5 No Local and Retain As Published bits,
+ *                         MQTT_SUBSCRIBE_NO_LOCAL and
+ *                         MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED; 0 in records
+ *                         written before they were kept)
  *                  2    filter_len  (big endian)
  *                  N    filter      (no NUL)
  */
@@ -882,7 +889,7 @@ int BrokerPersist_PutSubs(MqttBroker* broker, const char* client_id)
         }
         flen = (word16)XSTRLEN(s->filter);
         *p++ = (byte)s->qos;
-        *p++ = 0; /* reserved */
+        *p++ = s->options;
         wmqb_w_u16(p, flen); p += 2;
         XMEMCPY(p, s->filter, flen); p += flen;
     }
@@ -896,7 +903,7 @@ int BrokerPersist_PutSubs(MqttBroker* broker, const char* client_id)
         }
         flen = (word16)XSTRLEN(sub->filter);
         *p++ = (byte)sub->qos;
-        *p++ = 0; /* reserved */
+        *p++ = sub->options;
         wmqb_w_u16(p, flen); p += 2;
         XMEMCPY(p, sub->filter, flen); p += flen;
     }
@@ -925,17 +932,22 @@ int BrokerPersist_DelSubs(MqttBroker* broker, const char* client_id)
  * Body layout:
  *   off  size   field
  *     0    1    qos
- *     1    1    _reserved
+ *     1    1    flags        (bit 0 = WMQB_RETAINED_FLAG_PROPS: a Properties
+ *                             block follows the payload; v5 builds only)
  *     2    8    store_time   (big endian, seconds since epoch)
  *    10    4    expiry_sec   (big endian, 0 == no expiry)
  *    14    2    topic_len    (big endian)
  *    16    N    topic
  *    16+N 4     payload_len  (big endian)
  *    20+N M     payload
+ *    20+N+M 2   props_len    (big endian; only when flag bit 0 is set)
+ *    22+N+M P   props        (encoded v5 PUBLISH Properties, no Property
+ *                             Length prefix)
  *
  * Key is the topic bytes. */
 #ifdef WOLFMQTT_BROKER_RETAINED
-/* Retained record flags byte (formerly reserved, written as 0) */
+/* Retained record flags byte (formerly reserved); 0 unless the record
+ * carries Properties */
 #define WMQB_RETAINED_FLAG_PROPS 0x01
 
 #ifdef WOLFMQTT_V5
@@ -1527,7 +1539,7 @@ static int wmqb_static_find_expired_session_cb(const byte* key,
     if (session_expiry != 0 &&
             (session_expiry == 0xFFFFFFFFu || orphan_since == 0 ||
             (word64)ctx->now < orphan_since ||
-            (word64)ctx->now - orphan_since <
+            (word64)ctx->now - orphan_since <=
                 (word64)session_expiry)) {
         return 0;
     }
@@ -1739,8 +1751,9 @@ static int wmqb_retained_expired(const byte* blob, word32 blob_len)
         return 0;
     }
     now = WOLFMQTT_BROKER_GET_TIME_S();
+    /* Whole-second clock: passed for certain once the count exceeds it. */
     return (now >= (WOLFMQTT_BROKER_TIME_T)store_time &&
-        (now - (WOLFMQTT_BROKER_TIME_T)store_time) >= expiry);
+        (now - (WOLFMQTT_BROKER_TIME_T)store_time) > expiry);
 }
 
 /* Allocate and insert a retained-message node from a decoded NS_RETAINED
@@ -2112,6 +2125,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
 
     for (i = 0; i < count; i++) {
         byte qos;
+        byte options;
         word16 flen;
 
         if ((word32)(end - p) < 4) {
@@ -2119,7 +2133,13 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             goto rollback;
         }
         qos = *p++;
-        p++; /* options reserved */
+    #ifdef WOLFMQTT_V5
+        options = (byte)(*p & (MQTT_SUBSCRIBE_NO_LOCAL |
+            MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED));
+    #else
+        options = 0;
+    #endif
+        p++;
         flen = wmqb_r_u16(p); p += 2;
         if ((word32)(end - p) < flen) {
             rc = MQTT_CODE_ERROR_MALFORMED_DATA;
@@ -2156,6 +2176,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             slot->client_id[key_len] = '\0';
             slot->client = NULL; /* orphan until reconnect */
             slot->qos = (MqttQoS)qos;
+            slot->options = options;
         }
         p += flen;
 #else
@@ -2190,6 +2211,7 @@ static int wmqb_decode_and_insert_subs(MqttBroker* broker,
             sub->client_id = cid;
             sub->client = NULL; /* orphan until reconnect */
             sub->qos = (MqttQoS)qos;
+            sub->options = options;
             sub->next = NULL;
 
             /* Append to local list (preserve decode order so the
@@ -2297,8 +2319,11 @@ static int wmqb_decode_and_insert_session(MqttBroker* broker,
     }
     if (session_expiry != 0xFFFFFFFFu && orphan_since != 0) {
         WOLFMQTT_BROKER_TIME_T now = WOLFMQTT_BROKER_GET_TIME_S();
+        /* [MQTT-3.1.2-23] Expired only once the whole-second elapsed count
+         * exceeds the interval; a zero interval ended at disconnect. */
         if ((word64)now >= orphan_since &&
-                (word64)now - orphan_since >= (word64)session_expiry) {
+                (session_expiry == 0 ||
+                 (word64)now - orphan_since > (word64)session_expiry)) {
             return MQTT_CODE_ERROR_NOT_FOUND;
         }
     }
@@ -2762,8 +2787,9 @@ static void wmqb_restore_expiry_sweep(MqttBroker* broker)
          * jump never causes a spurious expiry. */
         if (cur->session_expiry_sec != 0xFFFFFFFFu &&
                 now >= cur->orphan_since &&
-                (word64)(now - cur->orphan_since) >=
-                    (word64)cur->session_expiry_sec) {
+                (cur->session_expiry_sec == 0 ||
+                 (word64)(now - cur->orphan_since) >
+                    (word64)cur->session_expiry_sec)) {
             WMQB_LOG_INFO(broker,
                 "broker: persist expired session client_id=%s "
                 "(expiry=%us)",
@@ -2790,8 +2816,9 @@ static void wmqb_restore_expiry_sweep(MqttBroker* broker)
         BrokerStaticOrphanSession* orphan = &broker->static_orphans[i];
         if (!orphan->in_use || orphan->session_expiry_sec == 0xFFFFFFFFu ||
                 now < orphan->orphan_since ||
-                (word64)(now - orphan->orphan_since) <
-                    (word64)orphan->session_expiry_sec) {
+                (orphan->session_expiry_sec != 0 &&
+                 (word64)(now - orphan->orphan_since) <=
+                    (word64)orphan->session_expiry_sec)) {
             continue;
         }
         BrokerStaticOrphan_DropFull(broker, orphan);

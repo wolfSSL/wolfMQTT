@@ -788,6 +788,12 @@ typedef struct BrokerClient {
     int                live_q_count;
     BrokerStaticOutPub live_q[BROKER_MAX_STATIC_LIVE_MSGS];
 #endif
+#if defined(WOLFMQTT_BROKER_WILL) && defined(WOLFMQTT_V5) && \
+    !defined(WOLFMQTT_STATIC_MEMORY)
+    /* Pending-Will record allocated at CONNECT for a delayed Will, so the
+     * Will can be deferred at disconnect without allocating. */
+    struct BrokerPendingWill* will_rsv;
+#endif
 } BrokerClient;
 
 /* -------------------------------------------------------------------------- */
@@ -805,6 +811,9 @@ typedef struct BrokerSub {
 #endif
     struct BrokerClient* client; /* NULL if client disconnected (session persisted) */
     MqttQoS qos;
+    /* v5 subscription options kept for fan-out: MQTT_SUBSCRIBE_NO_LOCAL and
+     * MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED. 0 for v3.1.1. */
+    byte    options;
 } BrokerSub;
 
 /* -------------------------------------------------------------------------- */

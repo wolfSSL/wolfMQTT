@@ -13,7 +13,9 @@ concurrency:
 
 jobs:
   test-websocket:
-    runs-on: ubuntu-latest
+    # Ubuntu 26.04 confines the packaged mosquitto with AppArmor to files
+    # under /etc/mosquitto, so it cannot read the config written here.
+    runs-on: ubuntu-24.04
     
     steps:
     - name: Checkout code

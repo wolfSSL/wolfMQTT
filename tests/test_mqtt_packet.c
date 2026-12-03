@@ -589,6 +589,59 @@ TEST(packet_read_write_clamp_over_reported_length)
     MqttClient_DeInit(&client);
 }
 
+#ifndef WOLFMQTT_NONBLOCK
+/* Like packet_read_fixture, but reports a zero-byte read (as an interrupted
+ * select or a peer close does) once the staged data runs out. */
+static int packet_read_fixture_zero_at_end(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    PacketReadFixture* fixture = (PacketReadFixture*)context;
+    int read_len = fixture->data_len - fixture->pos;
+
+    (void)timeout_ms;
+    fixture->calls++;
+    if (read_len > buf_len) {
+        read_len = buf_len;
+    }
+    if (read_len <= 0) {
+        return 0;
+    }
+    XMEMCPY(buf, &fixture->data[fixture->pos], (size_t)read_len);
+    fixture->pos += read_len;
+    return read_len;
+}
+
+/* MQTT 3.1.1 section 2.2.3: a packet ends after Remaining Length bytes. A
+ * zero-byte read partway through the body cannot resume in a blocking build,
+ * so it must fail as a network error (as it does while reading the fixed
+ * header) rather than return 0 and let the rest of the body be parsed as a
+ * new packet. Wire: PUBLISH QoS 0, Remaining Length 5, Topic "a", then only
+ * 1 of 2 payload bytes arrives. */
+TEST(packet_read_zero_byte_read_mid_body_is_network_error)
+{
+    static const byte partial[] = { 0x30, 0x05, 0x00, 0x01, 'a', 'x' };
+    byte client_rx[16];
+    byte client_tx[16];
+    byte rx[32];
+    MqttClient client;
+    MqttNet net;
+    PacketReadFixture fixture;
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, packet_io_client_init(&client, &net,
+        &fixture, client_tx, (int)sizeof(client_tx), client_rx,
+        (int)sizeof(client_rx)));
+    net.read = packet_read_fixture_zero_at_end;
+    fixture.data = partial;
+    fixture.data_len = (int)sizeof(partial);
+
+    rc = MqttPacket_Read(&client, rx, (int)sizeof(rx), 0);
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+
+    MqttClient_DeInit(&client);
+}
+#endif /* !WOLFMQTT_NONBLOCK */
+
 /* One byte per callback: blocking builds reassemble the packet in a single
  * MqttPacket_Read; non-blocking builds resume from read.pos on each call. */
 TEST(packet_read_reassembles_one_byte_reads)
@@ -2622,6 +2675,38 @@ TEST(decode_connack_v5_unassigned_reason_code_rejected)
     rc = MqttDecode_ConnectAck(buf, (int)sizeof(buf), &ack);
     ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, rc);
     ASSERT_NULL(ack.props);
+}
+
+/* [MQTT-3.1.2-2] A v3.1.1-only server answers a level 5 CONNECT with the
+ * two-byte v3.1.1 CONNACK refusing the protocol level. A v5 client must read
+ * it as that refusal. Wire (MQTT 3.1.1 section 3.2): 0x20 CONNACK, Remaining
+ * Length 2, Connect Acknowledge Flags 0x00, return code 0x01. Every other
+ * two-byte CONNACK still lacks the v5 Property Length and stays rejected. */
+TEST(decode_connack_v5_accepts_v311_protocol_level_refusal)
+{
+    byte refusal[] = { 0x20, 0x02, 0x00, 0x01 };
+    byte accepted[] = { 0x20, 0x02, 0x00, 0x00 };
+    byte not_auth[] = { 0x20, 0x02, 0x00, 0x05 };
+    MqttConnectAck ack;
+    int rc;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(refusal, (int)sizeof(refusal), &ack);
+    ASSERT_EQ((int)sizeof(refusal), rc);
+    ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_PROTO, ack.return_code);
+    ASSERT_EQ(0, ack.flags);
+    ASSERT_NULL(ack.props);
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(accepted, (int)sizeof(accepted), &ack);
+    ASSERT_TRUE(rc < 0);
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    rc = MqttDecode_ConnectAck(not_auth, (int)sizeof(not_auth), &ack);
+    ASSERT_TRUE(rc < 0);
 }
 #endif
 
@@ -4784,6 +4869,99 @@ TEST(decode_connect_v5_props_freed_on_client_id_error)
  * ============================================================================ */
 
 #ifdef WOLFMQTT_BROKER
+/* Build a v3.1.1 SUBSCRIBE (MQTT 3.1.1 section 3.8) or UNSUBSCRIBE (section
+ * 3.10) with n one-letter Topic Filters and Packet Identifier 1. SUBSCRIBE
+ * filters carry a Requested QoS byte of 0. Returns the frame length. */
+static int build_v311_filter_packet(byte* out, int is_subscribe, int n)
+{
+    int pos = 0;
+    int i;
+    int remain = 2 + n * (is_subscribe ? 4 : 3);
+
+    out[pos++] = is_subscribe ? 0x82 : 0xA2;
+    pos += MqttEncode_Vbi(&out[pos], (word32)remain);
+    out[pos++] = 0x00;
+    out[pos++] = 0x01;
+    for (i = 0; i < n; i++) {
+        out[pos++] = 0x00;
+        out[pos++] = 0x01;
+        out[pos++] = (byte)('a' + i);
+        if (is_subscribe) {
+            out[pos++] = 0x00;
+        }
+    }
+    return pos;
+}
+
+/* The decoder fills at most MAX_MQTT_TOPICS caller entries. One more filter
+ * than that must fail without writing past them: the entry after the last
+ * one is a 0xA5 sentinel that must survive. */
+TEST(decode_subscribe_topic_count_bound)
+{
+    byte rx_buf[8 + (MAX_MQTT_TOPICS + 1) * 4];
+    MqttTopic t[MAX_MQTT_TOPICS + 1];
+    MqttSubscribe sub;
+    byte sentinel[sizeof(MqttTopic)];
+    int len;
+    int rc;
+
+    XMEMSET(sentinel, 0xA5, sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 1, MAX_MQTT_TOPICS);
+    XMEMSET(&sub, 0, sizeof(sub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    sub.topics = t;
+    rc = MqttDecode_Subscribe(rx_buf, len, &sub);
+    ASSERT_EQ(len, rc);
+    ASSERT_EQ(MAX_MQTT_TOPICS, sub.topic_count);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 1, MAX_MQTT_TOPICS + 1);
+    XMEMSET(&sub, 0, sizeof(sub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    sub.topics = t;
+    rc = MqttDecode_Subscribe(rx_buf, len, &sub);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_TRUE(sub.topic_count <= MAX_MQTT_TOPICS);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+}
+
+TEST(decode_unsubscribe_topic_count_bound)
+{
+    byte rx_buf[8 + (MAX_MQTT_TOPICS + 1) * 3];
+    MqttTopic t[MAX_MQTT_TOPICS + 1];
+    MqttUnsubscribe unsub;
+    byte sentinel[sizeof(MqttTopic)];
+    int len;
+    int rc;
+
+    XMEMSET(sentinel, 0xA5, sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 0, MAX_MQTT_TOPICS);
+    XMEMSET(&unsub, 0, sizeof(unsub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    unsub.topics = t;
+    rc = MqttDecode_Unsubscribe(rx_buf, len, &unsub);
+    ASSERT_EQ(len, rc);
+    ASSERT_EQ(MAX_MQTT_TOPICS, unsub.topic_count);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+
+    len = build_v311_filter_packet(rx_buf, 0, MAX_MQTT_TOPICS + 1);
+    XMEMSET(&unsub, 0, sizeof(unsub));
+    XMEMSET(t, 0, sizeof(t));
+    XMEMSET(&t[MAX_MQTT_TOPICS], 0xA5, sizeof(t[MAX_MQTT_TOPICS]));
+    unsub.topics = t;
+    rc = MqttDecode_Unsubscribe(rx_buf, len, &unsub);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_TRUE(unsub.topic_count <= MAX_MQTT_TOPICS);
+    ASSERT_MEM_EQ(sentinel, &t[MAX_MQTT_TOPICS], sizeof(sentinel));
+}
+#endif /* WOLFMQTT_BROKER */
+
+#ifdef WOLFMQTT_BROKER
 /* Hand-built v3.1.1 SUBSCRIBE wire buffer serves as an independent oracle.
  * Wire: type|flags=0x82, remaining=6, packet_id=0x0001, topic_len=0x0001,
  *       "a", options=0x01 (QoS 1). */
@@ -5691,6 +5869,28 @@ TEST(decode_suback_valid)
     ASSERT_EQ(MQTT_QOS_2, ack.return_codes[0]);
 }
 
+/* [MQTT-3.9.3-1] A SUBACK carries one return code per Topic Filter, and the
+ * ack stores at most MAX_MQTT_TOPICS of them. A SUBACK with more must be
+ * refused, as an UNSUBACK is, not truncated with the extra codes (here a
+ * trailing 0x80 Failure) left unchecked. Wire: v3.1.1 SUBACK, Packet
+ * Identifier 1, MAX_MQTT_TOPICS granted QoS 0 codes then one 0x80. */
+TEST(decode_suback_more_codes_than_max_topics_rejected)
+{
+    byte buf[2 + 2 + MAX_MQTT_TOPICS + 1];
+    MqttSubscribeAck ack;
+    int rc;
+
+    XMEMSET(buf, 0, sizeof(buf));
+    buf[0] = MQTT_PACKET_TYPE_SET(MQTT_PACKET_TYPE_SUBSCRIBE_ACK);
+    buf[1] = (byte)(2 + MAX_MQTT_TOPICS + 1);
+    buf[2] = 0;
+    buf[3] = 1;
+    buf[sizeof(buf) - 1] = MQTT_SUBSCRIBE_ACK_CODE_FAILURE;
+    XMEMSET(&ack, 0, sizeof(ack));
+    rc = MqttDecode_SubscribeAck(buf, (int)sizeof(buf), &ack);
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, rc);
+}
+
 TEST(decode_suback_multiple_return_codes)
 {
     byte buf[7];
@@ -6448,6 +6648,35 @@ TEST(decode_unsuback_v5_too_many_reason_codes_rejected)
     buf[0] = 0xB0;
     buf[1] = (byte)(3 + MAX_MQTT_TOPICS + 1);  /* remain_len < 128 */
     buf[3] = 0x01;                             /* packet_id = 1 */
+    XMEMSET(&ack, 0, sizeof(ack));
+    ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, MqttDecode_UnsubscribeAck(buf,
+        (int)sizeof(buf), &ack));
+    ASSERT_NULL(ack.props);
+}
+
+/* MQTT 5.0 section 3.11.3: one reason code per Topic Filter. A count of
+ * 65537 must be rejected as too many, not narrowed to 16 bits (1) and
+ * accepted. Wire: UNSUBACK, Remaining Length 65540 (VBI 0x84 0x80 0x04),
+ * packet id 1, props_len 0, then 65537 Success codes. */
+TEST(decode_unsuback_v5_reason_code_count_not_truncated)
+{
+    static byte buf[1 + 3 + 3 + 65537];
+    MqttUnsubscribeAck ack;
+    int pos = 0;
+    int vbi;
+
+    XMEMSET(buf, 0, sizeof(buf));
+    buf[pos++] = 0xB0;
+    vbi = MqttEncode_Vbi(&buf[pos], 3 + 65537);
+    ASSERT_EQ(3, vbi);
+    pos += vbi;
+    buf[pos++] = 0x00;
+    buf[pos++] = 0x01;                         /* packet_id = 1 */
+    buf[pos++] = 0x00;                         /* props_len = 0 */
+    pos += 65537;                              /* Success codes */
+    ASSERT_EQ((int)sizeof(buf), pos);
+
     XMEMSET(&ack, 0, sizeof(ack));
     ack.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
     ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, MqttDecode_UnsubscribeAck(buf,
@@ -7764,6 +7993,40 @@ TEST(decode_props_connack_max_packet_size_zero_rejected)
     ASSERT_NULL(props);
 }
 
+/* MQTT 5.0 section 2.2.2.2: the property Identifier is a Variable Byte
+ * Integer, so a peer can send any value. Identifiers past the property table
+ * (44 and up) must be rejected before they index it; 43 is the table's
+ * sentinel row and is rejected as a type mismatch. */
+TEST(decode_props_identifier_out_of_table_rejected)
+{
+    byte id44[] = { 0x2C, 0x00 };
+    byte id127[] = { 0x7F, 0x00 };
+    byte id_max_vbi[] = { 0xFF, 0xFF, 0xFF, 0x7F };
+    byte id43[] = { 0x2B, 0x00 };
+    MqttProp* props = NULL;
+    int rc;
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id44,
+            (word32)sizeof(id44), (word32)sizeof(id44));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id127,
+            (word32)sizeof(id127), (word32)sizeof(id127));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id_max_vbi,
+            (word32)sizeof(id_max_vbi), (word32)sizeof(id_max_vbi));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY, rc);
+    ASSERT_NULL(props);
+
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &props, id43,
+            (word32)sizeof(id43), (word32)sizeof(id43));
+    ASSERT_EQ(MQTT_CODE_ERROR_PROPERTY_MISMATCH, rc);
+    ASSERT_NULL(props);
+}
+
 /* [MQTT-3.1.2.11.9/10] Auth Data without Auth Method is a Protocol Error. Today
  * only the CONNECT direction is exercised; the check lives in MqttDecode_Props
  * and must fire for the AUTH direction too. Wire: AUTH_DATA(0x16)="x". */
@@ -7863,6 +8126,9 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(packet_read_write_reject_negative_socket_pos);
     RUN_TEST(packet_read_rejects_corrupt_resume_state);
     RUN_TEST(packet_read_write_total_saturates);
+#ifndef WOLFMQTT_NONBLOCK
+    RUN_TEST(packet_read_zero_byte_read_mid_body_is_network_error);
+#endif
     RUN_TEST(packet_read_write_clamp_over_reported_length);
     RUN_TEST(packet_read_reassembles_one_byte_reads);
 
@@ -7994,6 +8260,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_connack_v311_reserved_return_code_rejected);
 #ifdef WOLFMQTT_V5
     RUN_TEST(decode_connack_v5_unassigned_reason_code_rejected);
+    RUN_TEST(decode_connack_v5_accepts_v311_protocol_level_refusal);
 #endif
 #ifdef WOLFMQTT_BROKER
     RUN_TEST(encode_connack_refused_with_session_present_rejected);
@@ -8119,6 +8386,8 @@ void run_mqtt_packet_tests(void)
 
     /* MqttDecode_Subscribe */
     RUN_TEST(decode_subscribe_v311_single_topic);
+    RUN_TEST(decode_subscribe_topic_count_bound);
+    RUN_TEST(decode_unsubscribe_topic_count_bound);
     RUN_TEST(decode_subscribe_v311_qos3_rejected);
     RUN_TEST(decode_subscribe_v311_options_reserved_bits_qos0_rejected);
     RUN_TEST(decode_subscribe_v311_options_reserved_bits_qos1_rejected);
@@ -8170,6 +8439,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_suback_valid);
     RUN_TEST(decode_suback_unsuback_packet_id_zero_rejected);
     RUN_TEST(decode_suback_multiple_return_codes);
+    RUN_TEST(decode_suback_more_codes_than_max_topics_rejected);
     RUN_TEST(decode_suback_malformed_remain_len_zero);
     RUN_TEST(decode_suback_malformed_remain_len_one);
     RUN_TEST(decode_suback_v311_reserved_code_0x03_rejected);
@@ -8224,6 +8494,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_unsuback_v5_reason_codes);
     RUN_TEST(decode_unsuback_v5_reason_codes_survive_rx_buf_reuse);
     RUN_TEST(decode_unsuback_v5_too_many_reason_codes_rejected);
+    RUN_TEST(decode_unsuback_v5_reason_code_count_not_truncated);
     RUN_TEST(decode_unsuback_v5_props_past_remain_len_rejected);
     RUN_TEST(decode_unsuback_v5_missing_props_len_rejected);
 #endif
@@ -8280,6 +8551,7 @@ void run_mqtt_packet_tests(void)
     RUN_TEST(decode_props_auth_data_without_method_rejected);
     RUN_TEST(decode_props_identifier_past_prop_len_rejected);
     RUN_TEST(decode_props_identifier_zero_rejected);
+    RUN_TEST(decode_props_identifier_out_of_table_rejected);
 
     /* MqttEncode/Decode_Auth */
     RUN_TEST(encode_props_string_invalid_utf8_rejected);

@@ -59,7 +59,9 @@ jobs:
         # -Wno-error=incompatible-pointer-types and -Wno-error=discarded-qualifiers
         # work around libwebsockets openssl-x509.c calling wolfSSL compat APIs
         # with the wrong const/type (fixed on libwebsockets main, not in any release).
-        cmake .. -DLWS_WITH_WOLFSSL=1 -DLWS_WOLFSSL_INCLUDE_DIRS=/usr/local/include/wolfssl -DLWS_WOLFSSL_LIBRARIES=/usr/local/lib/libwolfssl.so -DLWS_WITH_EXTERNAL_POLL=1 -DLWS_WITHOUT_TESTAPPS=ON -DCMAKE_C_FLAGS="-Wno-error=sign-conversion -Wno-error=incompatible-pointer-types -Wno-error=discarded-qualifiers"
+        # CMAKE_POLICY_VERSION_MINIMUM lets CMake 4 accept v4.3.3's
+        # cmake_minimum_required below 3.5.
+        cmake .. -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DLWS_WITH_WOLFSSL=1 -DLWS_WOLFSSL_INCLUDE_DIRS=/usr/local/include/wolfssl -DLWS_WOLFSSL_LIBRARIES=/usr/local/lib/libwolfssl.so -DLWS_WITH_EXTERNAL_POLL=1 -DLWS_WITHOUT_TESTAPPS=ON -DCMAKE_C_FLAGS="-Wno-error=sign-conversion -Wno-error=incompatible-pointer-types -Wno-error=discarded-qualifiers"
         make
         sudo make install
 

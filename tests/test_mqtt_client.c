@@ -673,6 +673,55 @@ TEST(connect_rejects_nonzero_inbound_topic_alias_max)
 }
 #endif /* WOLFMQTT_V5 */
 
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY) && \
+    WOLFMQTT_MAX_QOS >= 1
+/* [MQTT-4.4.0-1] A persistent Session must re-send every unacknowledged
+ * QoS > 0 PUBLISH, but Topic Aliases end with the Network Connection (MQTT 5.0
+ * section 3.3.2.3.4), so an alias-only PUBLISH (empty Topic Name) could not
+ * be re-sent. It is refused before anything is written. Without a persistent
+ * Session, or with the Topic Name present, it is not refused for this. */
+TEST(publish_v5_alias_only_qos1_persistent_session_rejected)
+{
+    int rc;
+    MqttPublish publish;
+    MqttProp alias;
+    static byte payload[] = "x";
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+    test_client.topic_alias_max = 10;
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_PERSISTENT_SESSION);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read;
+    g_frames_written = 0;
+
+    XMEMSET(&alias, 0, sizeof(alias));
+    alias.type = MQTT_PROP_TOPIC_ALIAS;
+    alias.data_short = 1;
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_1;
+    publish.packet_id = 1;
+    publish.topic_name = "";
+    publish.props = &alias;
+    publish.buffer = payload;
+    publish.total_len = 1;
+    publish.buffer_len = 1;
+
+    rc = MqttClient_Publish(&test_client, &publish);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_EQ(0, g_frames_written);
+
+    /* Control: the full Topic Name with the alias may be re-sent. */
+    XMEMSET(&publish.stat, 0, sizeof(publish.stat));
+    publish.topic_name = "t";
+    rc = MqttClient_Publish(&test_client, &publish);
+    ASSERT_NE(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_TRUE(g_frames_written > 0);
+}
+#endif
+
 /* Serves a pre-staged response packet (e.g. a SUBACK) one chunk per read so a
  * full client request/response round-trip can run against the mock net. */
 static byte g_canned_buf[64];
@@ -1106,6 +1155,42 @@ TEST(connect_refused_connack_returns_connect_refused)
     ASSERT_EQ(MQTT_CODE_ERROR_CONNECT_REFUSED, rc);
     ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_NOT_AUTH, connect.ack.return_code);
 }
+
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.1.2-2] A v3.1.1-only server refuses a level 5 CONNECT with the
+ * two-byte v3.1.1 CONNACK 0x20 0x02 0x00 0x01. A v5 client must report it as
+ * a refused connection the caller can retry at level 4, not as a malformed
+ * packet. */
+TEST(connect_v5_v311_protocol_level_refusal_returns_connect_refused)
+{
+    int rc;
+    int i;
+    MqttConnect connect;
+    static const byte connack[] = { 0x20, 0x02, 0x00, 0x01 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_5;
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, connack, sizeof(connack));
+    g_canned_len = (int)sizeof(connack);
+    g_canned_pos = 0;
+
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.keep_alive_sec = 60;
+    connect.clean_session = 1;
+    connect.client_id = "test_client";
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Connect(&test_client, &connect);
+    }
+
+    ASSERT_EQ(MQTT_CODE_ERROR_CONNECT_REFUSED, rc);
+    ASSERT_EQ(MQTT_CONNECT_ACK_CODE_REFUSED_PROTO, connect.ack.return_code);
+}
+#endif /* WOLFMQTT_V5 */
 
 /* Counts deliveries through test_accept_message_cb (defined further down);
  * declared here, outside every feature guard, for all builds. */
@@ -2553,8 +2638,9 @@ static int mock_net_write_partial_then_block(void *context, const byte* buf,
 /* Abandoning a connection with MqttClient_NetDisconnect while a nonblocking
  * CONNECT is only partly written must not leave the serialized credentials
  * in tx_buf, nor received peer data in rx_buf, once the transport is gone.
- * With multiple threads the still-active write owns tx_buf, so NetDisconnect
- * leaves it and releasing the write with MqttClient_CancelMessage scrubs it. */
+ * With multiple threads this holds when the disconnecting thread owns the
+ * paused write; without thread identities the active write's owner keeps
+ * tx_buf and releasing it with MqttClient_CancelMessage scrubs it. */
 TEST(net_disconnect_scrubs_partial_connect_credentials)
 {
     int rc;
@@ -2596,8 +2682,8 @@ TEST(net_disconnect_scrubs_partial_connect_credentials)
             tx_clear = 0;
         }
     }
-#ifdef WOLFMQTT_MULTITHREAD
-    /* The active write's owner still holds tx_buf. */
+#if defined(WOLFMQTT_MULTITHREAD) && !defined(WOLFMQTT_THREAD_ID_T)
+    /* The owner of the active write cannot be identified; it keeps tx_buf. */
     ASSERT_FALSE(tx_clear);
 #else
     ASSERT_TRUE(tx_clear);
@@ -2859,6 +2945,81 @@ TEST(wait_message_fatal_packet_type_clears_is_connected)
         MQTT_CODE_ERROR_PACKET_TYPE);
 }
 
+/* A non-fatal decode error also releases lockRecv, so the wait object must be
+ * rewound; otherwise the next WaitMessage resumes mid-packet without
+ * MqttReadStart and reads without holding lockRecv. */
+TEST(wait_message_nonfatal_decode_error_resets_read_state)
+{
+    int rc;
+    int i;
+    /* PUBLISH QoS 0, Remaining Length 4: Topic Name length 16 (MQTT 3.1.1
+     * section 3.3.2.1) but only 2 bytes ('a','b') remain in the packet. */
+    static const byte frame[] = { 0x30, 0x04, 0x00, 0x10, 'a', 'b' };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, frame, sizeof(frame));
+    g_canned_len = (int)sizeof(frame);
+    g_canned_pos = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+
+    ASSERT_EQ(MQTT_CODE_ERROR_OUT_OF_BUFFER, rc);
+    ASSERT_EQ(0, test_client.msg.stat.isReadActive);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.msg.stat.read);
+}
+
+/* A wait object left in a read-phase state without holding lockRecv must
+ * restart at MQTT_MSG_BEGIN, reacquiring the lock and reading a new packet,
+ * instead of decoding whatever is in rx_buf as a PUBLISH payload. */
+TEST(wait_message_stale_payload_state_restarts_read)
+{
+    int rc;
+    int i;
+    MqttPing ping;
+    /* PINGRESP, Remaining Length 0 (MQTT 3.1.1 section 3.13). */
+    static const byte frame[] = { 0xD0, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, frame, sizeof(frame));
+    g_canned_len = (int)sizeof(frame);
+    g_canned_pos = 0;
+
+    test_client_connect_sent();
+
+    /* MqttClient_Ping_ex resets only the write state, so a read state left
+     * behind on this object reaches the wait as is. */
+    XMEMSET(&ping, 0, sizeof(ping));
+    ping.stat.read = MQTT_MSG_PAYLOAD;
+    ping.stat.isReadActive = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Ping_ex(&test_client, &ping);
+    }
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(g_canned_len, g_canned_pos);
+    ASSERT_EQ(0, ping.stat.isReadActive);
+    ASSERT_EQ(MQTT_MSG_BEGIN, ping.stat.read);
+}
+
 #ifdef WOLFMQTT_V5
 /* A received v5 AUTH carrying Authentication Data without an Authentication
  * Method is a fatal PROPERTY error and must clear IS_CONNECTED. */
@@ -2875,6 +3036,19 @@ TEST(wait_message_fatal_property_clears_is_connected)
     for (i = 0; i < TEST_RX_BUF_SIZE; i++) {
         ASSERT_EQ(0, test_rx_buf[i]);
     }
+}
+
+/* A received v5 PUBLISH whose property Identifier (44) is past the property
+ * table is a fatal PROPERTY error and must clear IS_CONNECTED. Wire: PUBLISH
+ * QoS 0, Remaining Length 6, Topic "t", Property Length 2, Identifier 0x2C,
+ * one value byte. */
+TEST(wait_message_fatal_property_out_of_table_clears_is_connected)
+{
+    static const byte frame[] = {
+        0x30, 0x06, 0x00, 0x01, 't', 0x02, 0x2C, 0x00
+    };
+    drive_fatal_proto_teardown(frame, (int)sizeof(frame),
+        MQTT_CODE_ERROR_PROPERTY);
 }
 
 #ifdef WOLFMQTT_NONBLOCK
@@ -3244,6 +3418,59 @@ TEST(connect_accepted_connack_rejects_illegal_retain_available)
 }
 #endif /* WOLFMQTT_V5 */
 
+/* MQTT 3.1.1 section 3.9.3 [MQTT-3.9.3-1]: SUBACK carries one return code per
+ * Topic Filter, but only MAX_MQTT_TOPICS of them are kept and checked. A
+ * SUBSCRIBE with more filters must be refused up front instead of reporting
+ * success while a rejection past that index goes unseen. SUBACK fixture:
+ * 0x90, Remaining Length 2 + MAX_MQTT_TOPICS + 1, packet id 0x002F,
+ * MAX_MQTT_TOPICS codes of 0x00, then 0x80 (failure) for the last filter. */
+TEST(subscribe_topic_count_above_max_rejected)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topics[MAX_MQTT_TOPICS + 1];
+    int pos = 0;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    g_frames_written = 0;
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    g_canned_buf[pos++] = 0x90;
+    g_canned_buf[pos++] = (byte)(2 + MAX_MQTT_TOPICS + 1);
+    g_canned_buf[pos++] = 0x00;
+    g_canned_buf[pos++] = 0x2F;
+    for (i = 0; i < MAX_MQTT_TOPICS; i++) {
+        g_canned_buf[pos++] = 0x00;
+    }
+    g_canned_buf[pos++] = 0x80;
+    g_canned_len = pos;
+    g_canned_pos = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(topics, 0, sizeof(topics));
+    for (i = 0; i < MAX_MQTT_TOPICS + 1; i++) {
+        topics[i].topic_filter = "t";
+        topics[i].qos = MQTT_QOS_0;
+    }
+    subscribe.packet_id = 0x2F;
+    subscribe.topic_count = MAX_MQTT_TOPICS + 1;
+    subscribe.topics = topics;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+
+    ASSERT_NE(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+    ASSERT_EQ(0, g_frames_written);
+}
+
 /* A broker that rejects a subscription returns a SUBACK whose
  * per-topic return code has the high bit set (0x80 in v3.1.1, any reason
  * code >= 0x80 in v5). MqttClient_Subscribe must surface this as
@@ -3289,6 +3516,64 @@ TEST(subscribe_broker_rejection_returns_subscribe_rejected)
     ASSERT_EQ(MQTT_SUBSCRIBE_ACK_CODE_FAILURE,
         subscribe.topics[0].return_code);
 }
+
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
+/* MqttClient_Ping links its request into the pending response list while it
+ * waits for PINGRESP. Reading another packet, such as a SUBACK, resets the
+ * shared client->msg scratch object; that must not clobber the linked ping
+ * entry, or a PINGRESP read by another thread is no longer routed to it. */
+TEST(ping_pending_response_survives_suback_read)
+{
+    int rc;
+    int i;
+    int found;
+    MqttSubscribe subscribe;
+    MqttTopic topics[1];
+    MqttPendResp* resp;
+    /* SUBACK v3.1.1: type=0x90, remain=3, packet_id=42, return_code=0x00. */
+    static const byte suback[] = { 0x90, 0x03, 0x00, 0x2A, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    g_canned_len = 0;
+    g_canned_pos = 0;
+
+    /* PINGREQ goes out; no PINGRESP yet, so the ping stays pending. */
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+
+    XMEMCPY(g_canned_buf, suback, sizeof(suback));
+    g_canned_len = (int)sizeof(suback);
+    g_canned_pos = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(topics, 0, sizeof(topics));
+    topics[0].topic_filter = "test/topic";
+    topics[0].qos = MQTT_QOS_0;
+    subscribe.packet_id = 42;
+    subscribe.topic_count = 1;
+    subscribe.topics = topics;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+
+    found = 0;
+    for (resp = test_client.firstPendResp; resp != NULL; resp = resp->next) {
+        if (resp->packet_type == MQTT_PACKET_TYPE_PING_RESP) {
+            found = 1;
+        }
+    }
+    ASSERT_TRUE(found);
+}
+#endif /* WOLFMQTT_MULTITHREAD && WOLFMQTT_NONBLOCK */
 
 /* MqttClient_Connect resets its ack wait state so one object can be reused
  * across exchanges; Subscribe, Unsubscribe and Publish leave their ack wait
@@ -5856,6 +6141,7 @@ TEST(replay_paused_write_resumes_before_keep_alive)
 #endif
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_MULTITHREAD) && \
+    defined(WOLFMQTT_THREAD_ID_T) && \
     (defined(__MACH__) || defined(WOLFMQTT_POSIX_SEMAPHORES))
 static void* replay_noop_thread(void* arg)
 {
@@ -7496,6 +7782,123 @@ TEST(publish_stream_cb_nonblock_resume_no_tail_drop)
     ASSERT_EQ(0, guard_seen);
 }
 #endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
+static int g_nb_wire_len;
+
+static int mock_net_write_count(void *context, const byte* buf, int buf_len,
+    int timeout_ms)
+{
+    (void)context; (void)buf; (void)timeout_ms;
+    if (buf_len > 0) {
+        g_nb_wire_len += buf_len;
+    }
+    return buf_len;
+}
+
+/* A nonblocking, non-callback PUBLISH whose buffer_len is the buffer capacity
+ * (larger than total_len) is complete once total_len payload bytes are sent,
+ * the length its Remaining Length was encoded from (MQTT 3.1.1 section
+ * 2.2.3). It must then report success and release the writer, not return
+ * MQTT_CODE_PUB_CONTINUE. Wire: 0x30, VBI 0xDB 0x04 (603), Topic "t", 600
+ * payload bytes. */
+TEST(publish_nonblock_buffer_len_above_total_len_completes)
+{
+    int rc;
+    int i;
+    MqttPublish publish;
+    static byte payload[800];
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_count;
+    test_net.read = mock_net_read;
+    g_nb_wire_len = 0;
+
+    XMEMSET(payload, 'F', sizeof(payload));
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_0;
+    publish.topic_name = "t";
+    publish.buffer = payload;
+    publish.total_len = 600;
+    publish.buffer_len = (word32)sizeof(payload);
+
+    rc = MQTT_CODE_PUB_CONTINUE;
+    for (i = 0; i < 20 && (rc == MQTT_CODE_CONTINUE ||
+            rc == MQTT_CODE_PUB_CONTINUE); i++) {
+        rc = MqttClient_Publish(&test_client, &publish);
+        if (g_nb_wire_len == 1 + 2 + 603) {
+            break;
+        }
+    }
+    ASSERT_EQ(1 + 2 + 603, g_nb_wire_len);
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(0, test_client.write.isActive);
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifndef WOLFMQTT_NONBLOCK
+static int g_count_wire_len;
+static int g_count_wire_guard;
+
+/* Accepts every write, counting the bytes and any 'G' guard bytes. */
+static int mock_net_write_count_guard(void *context, const byte* buf,
+    int buf_len, int timeout_ms)
+{
+    int i;
+    (void)context; (void)timeout_ms;
+    if (buf != NULL && buf_len > 0) {
+        g_count_wire_len += buf_len;
+        for (i = 0; i < buf_len; i++) {
+            if (buf[i] == 'G') {
+                g_count_wire_guard++;
+            }
+        }
+    }
+    return buf_len;
+}
+
+/* MQTT 3.1.1 section 2.2.3: the bytes after the fixed header must equal the
+ * Remaining Length. A blocking, non-callback PUBLISH whose buffer_len is the
+ * buffer capacity (larger than total_len) must send only total_len payload
+ * bytes. Wire: 0x30, Remaining Length 603 (VBI 0xDB 0x04), Topic "t", then
+ * 600 payload bytes; the 200 'G' bytes past total_len must never be sent. */
+TEST(publish_blocking_buffer_len_above_total_len_sends_total_len)
+{
+    int rc;
+    MqttPublish publish;
+    static byte payload[800];
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_count_guard;
+    test_net.read = mock_net_read;
+    g_count_wire_len = 0;
+    g_count_wire_guard = 0;
+
+    XMEMSET(payload, 'F', 600);
+    XMEMSET(&payload[600], 'G', 200);
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_0;
+    publish.topic_name = "t";
+    publish.buffer = payload;
+    publish.total_len = 600;
+    publish.buffer_len = (word32)sizeof(payload);
+
+    rc = MqttClient_Publish(&test_client, &publish);
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(1 + 2 + 603, g_count_wire_len);
+    ASSERT_EQ(0, g_count_wire_guard);
+}
+#endif /* !WOLFMQTT_NONBLOCK */
 
 static byte g_connect_wire[512];
 static int  g_connect_wire_len;
@@ -10128,6 +10531,66 @@ static int test_accept_message_cb(MqttClient* client, MqttMessage* msg,
     return MQTT_CODE_SUCCESS;
 }
 
+/* MQTT 3.1.1 section 2.2.3: once a PUBLISH is abandoned mid-payload, the
+ * bytes left on the transport are not a packet boundary. Here they hold a
+ * forged complete PUBLISH (stream bytes 16-21: 0x30 0x04 0x00 0x01 'z' '!')
+ * inside the real 30-byte payload. After the callback error the client must
+ * refuse to read or send on this stream until it reconnects, so the forged
+ * packet is never parsed or delivered. */
+TEST(wait_message_after_lost_stream_refuses_io)
+{
+    static byte small_rx_buf[16];
+    int rc;
+    int i;
+    int frames;
+    static const byte stream[] = {
+        0x30, 0x21, 0x00, 0x01, 'a',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9', '0',
+        0x30, 0x04, 0x00, 0x01, 'z', '!',
+        '7', '8', '9',
+        '0', '1', '2', '3', '4', '5', '6', '7', '8', '9'
+    };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_Init(&test_client, &test_net,
+        test_failing_message_cb, test_tx_buf, TEST_TX_BUF_SIZE, small_rx_buf,
+        (int)sizeof(small_rx_buf), TEST_CMD_TIMEOUT_MS));
+    test_client_inited = 1;
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT);
+    g_msg_cb_fail_calls = 0;
+    g_msg_cb_fail_on = 1;
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, stream, sizeof(stream));
+    g_canned_len = (int)sizeof(stream);
+    g_canned_pos = 0;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+    ASSERT_EQ(MQTT_CODE_ERROR_CALLBACK, rc);
+    ASSERT_EQ(16, g_canned_pos);
+
+    test_client.msg_cb = test_accept_message_cb;
+    g_msg_cb_calls = 0;
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 20 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    }
+    ASSERT_TRUE(rc < 0);
+    ASSERT_EQ(16, g_canned_pos);
+    ASSERT_EQ(0, g_msg_cb_calls);
+
+    frames = g_frames_written;
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_TRUE(rc < 0);
+    ASSERT_EQ(frames, g_frames_written);
+}
+
 /* MqttClient_WaitMessage waits on the client's shared msg object. Once a
  * packet that needs no reply (here an unsolicited PUBACK, MQTT 3.1.1 section
  * 3.4) has been handled, the next call must read the next packet, not handle
@@ -10201,6 +10664,176 @@ static int mock_net_read_partial_vbi_timeout(void* context, byte* buf,
         default:
             return MQTT_CODE_CONTINUE;
     }
+}
+
+static int g_partial_suback_step;
+
+/* First SUBACK byte, then would-block, then a transport timeout. */
+static int mock_net_read_partial_suback_timeout(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+    (void)buf_len;
+    switch (g_partial_suback_step++) {
+        case 0:
+            buf[0] = 0x90; /* SUBACK fixed header, first byte */
+            return 1;
+        case 1:
+            return MQTT_CODE_CONTINUE;
+        default:
+            return MQTT_CODE_ERROR_TIMEOUT;
+    }
+}
+
+/* A request API ends its wait on a timeout, so a partly read header can never
+ * be resumed by it. The reader must be released (and the stream marked lost,
+ * MQTT 3.1.1 section 2.2.3) rather than left holding lockRecv for a wait
+ * object the request has already reset, which would block every later read. */
+TEST(subscribe_nonblock_timeout_mid_header_releases_reader)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topic;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_partial_suback_timeout;
+    g_partial_suback_step = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(&topic, 0, sizeof(topic));
+    topic.topic_filter = "t";
+    topic.qos = MQTT_QOS_0;
+    subscribe.packet_id = 1;
+    subscribe.topic_count = 1;
+    subscribe.topics = &topic;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_TRUE(rc < 0);
+    ASSERT_NE(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(0, test_client.read.isActive);
+    ASSERT_EQ(0, subscribe.ack.stat.isReadActive);
+}
+
+static int g_same_call_step;
+
+/* Two fixed header bytes whose Remaining Length continues (0x80), then a
+ * transport timeout on the next byte, both within one MqttPacket_Read call.
+ * Then the rest of g_partial_vbi_publish: VBI byte 0x01 and 128 body bytes. */
+static int mock_net_read_header_then_timeout(void* context, byte* buf,
+    int buf_len, int timeout_ms)
+{
+    (void)context;
+    (void)timeout_ms;
+    switch (g_same_call_step++) {
+        case 0:
+            if (buf_len != 2) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            XMEMCPY(buf, g_partial_vbi_publish, 2);
+            return 2;
+        case 1:
+            return MQTT_CODE_ERROR_TIMEOUT;
+        case 2:
+            if (buf_len != 1) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            buf[0] = g_partial_vbi_publish[2];
+            return 1;
+        case 3:
+            if (buf_len != 128) {
+                return MQTT_CODE_ERROR_NETWORK;
+            }
+            XMEMCPY(buf, &g_partial_vbi_publish[3], 128);
+            return 128;
+        default:
+            return MQTT_CODE_CONTINUE;
+    }
+}
+
+/* A request API whose read consumed part of a fixed header and timed out in
+ * the same call cannot resume it, so the stream is lost (MQTT 3.1.1 section
+ * 2.2.3) whatever state the wait object was left in. */
+TEST(subscribe_nonblock_timeout_same_call_as_header_bytes_loses_stream)
+{
+    int rc;
+    int i;
+    MqttSubscribe subscribe;
+    MqttTopic topic;
+
+    g_partial_vbi_publish[0] = 0x90; /* SUBACK */
+    g_partial_vbi_publish[1] = 0x80; /* Remaining Length continues */
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_accept;
+    test_net.read = mock_net_read_header_then_timeout;
+    g_same_call_step = 0;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    XMEMSET(&topic, 0, sizeof(topic));
+    topic.topic_filter = "t";
+    topic.qos = MQTT_QOS_0;
+    subscribe.packet_id = 1;
+    subscribe.topic_count = 1;
+    subscribe.topics = &topic;
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Subscribe(&test_client, &subscribe);
+    }
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, test_client.read.isActive);
+    ASSERT_TRUE((MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST) != 0);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+}
+
+/* MqttClient_WaitMessage resumes a fixed header whose bytes and timeout came
+ * in the same read, instead of restarting at a new packet and parsing the
+ * rest of this one. The fixture is the v3.1.1 QoS 0 PUBLISH of
+ * wait_message_timeout_preserves_partial_vbi (Remaining Length 0x80 0x01). */
+TEST(wait_message_timeout_same_call_as_header_bytes_resumes)
+{
+    int rc;
+
+    XMEMSET(g_partial_vbi_publish, 'x', sizeof(g_partial_vbi_publish));
+    g_partial_vbi_publish[0] = 0x30;
+    g_partial_vbi_publish[1] = 0x80;
+    g_partial_vbi_publish[2] = 0x01;
+    g_partial_vbi_publish[3] = 0x00;
+    g_partial_vbi_publish[4] = 0x02;
+    g_partial_vbi_publish[5] = 'a';
+    g_partial_vbi_publish[6] = 'b';
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client.msg_cb = test_accept_message_cb;
+    test_net.read = mock_net_read_header_then_timeout;
+    g_same_call_step = 0;
+    g_msg_cb_calls = 0;
+
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_ERROR_TIMEOUT, rc);
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(1, g_msg_cb_calls);
 }
 
 /* A transport timeout is resumable and must not destroy a partially received
@@ -10307,6 +10940,45 @@ TEST(wait_message_blocking_timeout_mid_header_fails_connection)
         MQTT_CLIENT_FLAG_IS_CONNECTED));
 }
 
+/* Blocking-build read mock: hands out g_timeout_frame up to g_timeout_after
+ * bytes in total, then reports a zero-byte read. */
+static int mock_net_read_then_zero(void *context, byte* buf, int buf_len,
+    int timeout_ms)
+{
+    int rc = mock_net_read_then_timeout(context, buf, buf_len, timeout_ms);
+
+    return (rc == MQTT_CODE_ERROR_TIMEOUT) ? 0 : rc;
+}
+
+/* A zero-byte read after the fixed header arrived leaves the body on the
+ * transport, so the stream has lost its framing (MQTT 3.1.1 section 2.2.3)
+ * and must be refused for further reads, as after a mid-packet timeout. */
+TEST(wait_message_blocking_zero_read_mid_body_loses_stream)
+{
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client.msg_cb = test_accept_message_cb;
+    (void)MqttClient_Flags(&test_client, 0,
+        MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT);
+    test_net.read = mock_net_read_then_zero;
+    g_timeout_frame = g_timeout_publish;
+    g_timeout_after = 2; /* fixed header only */
+    g_timeout_pos = 0;
+    g_msg_cb_calls = 0;
+
+    rc = MqttClient_WaitMessage(&test_client, TEST_CMD_TIMEOUT_MS);
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_msg_cb_calls);
+    ASSERT_TRUE((MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST) != 0);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+}
+
 /* The same once the fixed header is complete and part of the body is in. */
 TEST(wait_message_blocking_timeout_mid_body_fails_connection)
 {
@@ -10316,6 +10988,32 @@ TEST(wait_message_blocking_timeout_mid_body_fails_connection)
     ASSERT_EQ(0, g_msg_cb_calls);
     ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
         MQTT_CLIENT_FLAG_IS_CONNECTED));
+}
+
+/* Same for a timeout partway through a streamed payload larger than rx_buf:
+ * the rest of the payload would be read as packets. Wire: v3.1.1 QoS 0
+ * PUBLISH, Remaining Length 403 (VBI 0x93 0x03), Topic "a", 400 payload
+ * bytes; only the first 300 stream bytes arrive before the timeout. */
+TEST(wait_message_blocking_timeout_mid_payload_fails_connection)
+{
+    static byte frame[2 + 3 + 400];
+    int rc;
+
+    frame[0] = 0x30;
+    frame[1] = 0x93;
+    frame[2] = 0x03;
+    frame[3] = 0x00;
+    frame[4] = 0x01;
+    frame[5] = 'a';
+    XMEMSET(&frame[6], 'p', sizeof(frame) - 6);
+
+    rc = run_wait_timeout_after(frame, 300);
+
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+        MQTT_CLIENT_FLAG_STREAM_LOST));
 }
 
 /* A timeout before any byte of a packet arrives is an ordinary idle wait and
@@ -11390,6 +12088,7 @@ TEST(wait_message_nonblock_returns_continue_for_deferred_ping)
      * visible liveness handoff that the blocking build deliberately hides. */
     test_client.keep_alive_sec = 3600;
     test_client.last_tx_time = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_ping_sent = test_client.last_tx_time;
     test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
 
     rc = MqttClient_WaitMessage(&test_client, 0);
@@ -11402,6 +12101,543 @@ TEST(wait_message_nonblock_returns_continue_for_deferred_ping)
     /* Restore so the state machine is clean for later assertions. */
     test_client.keep_alive_ping.stat.write = MQTT_MSG_BEGIN;
 }
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
+/* MQTT 3.1.1 and 5.0 section 3.1.2.10: a Client that does not receive a
+ * PINGRESP within a reasonable time should close the Network Connection. An
+ * auto keep-alive PINGREQ sent two Keep Alive periods ago with no PINGRESP
+ * since must end the connection, not return MQTT_CODE_CONTINUE forever. */
+TEST(wait_message_nonblock_expired_keepalive_ping_disconnects)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(1, g_disconnect_calls);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
+/* The keep-alive deadline must not discard a PINGRESP that is already
+ * available: MQTT 3.1.1 and 5.0 section 3.13, a PINGRESP shows the Server is
+ * alive. The pending ping is resumed first and the connection closed only if
+ * the PINGRESP is still missing. */
+TEST(wait_message_nonblock_keepalive_reads_pingresp_before_deadline_close)
+{
+    int rc;
+    word32 now;
+    static const byte pingresp[] = { 0xD0, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_canned;
+    test_net.disconnect = mock_net_disconnect_counting;
+    XMEMCPY(g_canned_buf, pingresp, sizeof(pingresp));
+    g_canned_len = (int)sizeof(pingresp);
+    g_canned_pos = 0;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_NE(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
+}
+
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_THREAD_ID_T)
+/* An expired keep-alive ping on a thread that owns a paused write cannot close
+ * the transport (MqttClient_NetDisconnect_Wait refuses to self-deadlock). The
+ * connection must still be reported down and refuse further I/O, not stay
+ * marked connected behind the network error. */
+TEST(wait_message_expired_keepalive_teardown_refused_marks_unusable)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+    /* This thread owns a paused application write. */
+    test_client.write.isActive = 1;
+    test_client.write_owner = WOLFMQTT_THREAD_SELF();
+    test_client.write_owner_valid = 1;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    test_client.write.isActive = 0;
+    test_client.write_owner_valid = 0;
+    ASSERT_EQ(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_EQ(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_STREAM_LOST));
+}
+#endif
+
+#ifdef WOLFMQTT_MULTITHREAD
+/* Multithreaded form of the case above: another thread's reader received the
+ * PINGRESP and marked the keep-alive ping's pending response done, while the
+ * ping's own state machine still waits. The owner must observe that response
+ * rather than expire the ping past the deadline. */
+TEST(wait_message_keepalive_honors_pingresp_done_by_other_reader)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+
+    g_disconnect_calls = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now;
+    test_client.keep_alive_ping_sent = now - 20;
+    XMEMSET(&test_client.keep_alive_ping, 0,
+        sizeof(test_client.keep_alive_ping));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_RespList_Add(&test_client,
+        MQTT_PACKET_TYPE_PING_RESP, 0, &test_client.keep_alive_ping.pendResp,
+        &test_client.keep_alive_ping));
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+    /* As set by the other thread's reader on a PINGRESP. */
+    test_client.keep_alive_ping.pendResp.packet_ret = MQTT_CODE_SUCCESS;
+    test_client.keep_alive_ping.pendResp.packetDone = 1;
+
+    rc = MqttClient_WaitMessage(&test_client, 0);
+
+    ASSERT_NE(MQTT_CODE_ERROR_NETWORK, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.keep_alive_ping.stat.write);
+    ASSERT_TRUE(test_client.firstPendResp == NULL);
+}
+#endif /* WOLFMQTT_MULTITHREAD */
+
+/* The client clock counts whole seconds, so a PINGREQ sent exactly
+ * keep_alive_sec ticks ago may have been sent less than a full Keep Alive
+ * period ago (MQTT 3.1.1 and 5.0 section 3.1.2.10). It must not expire until
+ * one more tick has passed. */
+TEST(wait_message_nonblock_keepalive_ping_not_expired_at_boundary)
+{
+    int rc = MQTT_CODE_SUCCESS;
+    int tries;
+    word32 now = 0;
+
+    for (tries = 0; tries < 3; tries++) {
+        ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+        test_client_connect_sent();
+        (void)MqttClient_Flags(&test_client, 0,
+            MQTT_CLIENT_FLAG_IS_CONNECTED);
+        g_disconnect_calls = 0;
+        test_net.write = mock_net_write_count_ping;
+        test_net.read = mock_net_read_wouldblock;
+        test_net.disconnect = mock_net_disconnect_counting;
+
+        now = WOLFMQTT_GET_TIME_S();
+        test_client.keep_alive_sec = 10;
+        test_client.last_tx_time = now;
+        test_client.keep_alive_ping_sent = now - 10;
+        test_client.keep_alive_ping.stat.write = MQTT_MSG_WAIT;
+
+        rc = MqttClient_WaitMessage(&test_client, 0);
+        /* Retry if the clock ticked during the call. */
+        if (WOLFMQTT_GET_TIME_S() == now) {
+            break;
+        }
+    }
+    ASSERT_TRUE(tries < 3);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_EQ(MQTT_MSG_WAIT, test_client.keep_alive_ping.stat.write);
+    test_client.keep_alive_ping.stat.write = MQTT_MSG_BEGIN;
+}
+
+static int g_ping_write_defer;
+
+/* Defers the first g_ping_write_defer writes, then accepts and counts. */
+static int mock_net_write_defer_ping(void *context, const byte* buf,
+    int buf_len, int timeout_ms)
+{
+    if (g_ping_write_defer > 0) {
+        g_ping_write_defer--;
+        return MQTT_CODE_CONTINUE;
+    }
+    return mock_net_write_count_ping(context, buf, buf_len, timeout_ms);
+}
+
+/* The PINGRESP can only be expected once the PINGREQ has been sent (MQTT 3.1.1
+ * and 5.0 section 3.1.2.10). A keep-alive PINGREQ whose nonblocking write
+ * finishes late must get a full Keep Alive period from then, not be expired
+ * by the time its write started. */
+TEST(wait_message_nonblock_keepalive_window_starts_after_deferred_write)
+{
+    int rc;
+    word32 now;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    g_disconnect_calls = 0;
+    g_pingreq_writes = 0;
+    g_ping_write_defer = 1;
+    test_net.write = mock_net_write_defer_ping;
+    test_net.read = mock_net_read_wouldblock;
+    test_net.disconnect = mock_net_disconnect_counting;
+
+    now = WOLFMQTT_GET_TIME_S();
+    test_client.keep_alive_sec = 10;
+    test_client.last_tx_time = now - 20;
+
+    /* The PINGREQ write starts and is deferred. */
+    rc = MqttClient_WaitMessage(&test_client, 0);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(MQTT_MSG_HEADER, test_client.keep_alive_ping.stat.write);
+    ASSERT_EQ(0, g_pingreq_writes);
+
+    /* It finishes two Keep Alive periods after it started. */
+    test_client.keep_alive_ping_sent = now - 20;
+    rc = MqttClient_WaitMessage(&test_client, 0);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(1, g_pingreq_writes);
+    ASSERT_EQ(0, g_disconnect_calls);
+    ASSERT_NE(0, (int)(MqttClient_Flags(&test_client, 0, 0) &
+                       MQTT_CLIENT_FLAG_IS_CONNECTED));
+    ASSERT_EQ(MQTT_MSG_WAIT, test_client.keep_alive_ping.stat.write);
+    ASSERT_TRUE(test_client.keep_alive_ping_sent >= now);
+    (void)MqttClient_CancelMessage(&test_client,
+        (MqttObject*)&test_client.keep_alive_ping);
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
+#ifdef WOLFMQTT_NONBLOCK
+/* A MqttClient_Ping still waiting for its PINGRESP belongs to the old Network
+ * Connection. MqttClient_Connect must cancel it, as it does the auto
+ * keep-alive ping, so the next MqttClient_Ping sends a new PINGREQ instead of
+ * waiting on a response the previous connection will never deliver. */
+TEST(connect_cancels_pending_app_ping)
+{
+    int rc;
+    int i;
+    MqttConnect connect;
+    static const byte connack[] = { 0x20, 0x02, 0x00, 0x00 };
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    g_pingreq_writes = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(1, g_pingreq_writes);
+    ASSERT_NE(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+
+    /* Reconnect on a new Network Connection. */
+    (void)MqttClient_Flags(&test_client, MQTT_CLIENT_FLAG_CONNECT_SENT, 0);
+    test_net.read = mock_net_read_canned;
+    XMEMCPY(g_canned_buf, connack, sizeof(connack));
+    g_canned_len = (int)sizeof(connack);
+    g_canned_pos = 0;
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.keep_alive_sec = 0;
+    connect.clean_session = 1;
+    connect.client_id = "test_client";
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Connect(&test_client, &connect);
+    }
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+    ASSERT_EQ(0, test_client.ping.stat.isReadActive);
+    ASSERT_EQ(0, test_client.ping.stat.isWriteActive);
+
+    test_net.read = mock_net_read_wouldblock;
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(2, g_pingreq_writes);
+}
+
+#ifdef WOLFMQTT_MULTITHREAD
+static void* app_ping_thread(void* arg)
+{
+    int* rc = (int*)arg;
+
+    *rc = MqttClient_Ping(&test_client);
+    return NULL;
+}
+
+#ifdef WOLFMQTT_THREAD_ID_T
+/* Shared by the PINGREQ writer thread and the test thread; every field is
+ * accessed with mutex held. */
+typedef struct {
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    int ping_in_write;     /* the PINGREQ write has started and is held */
+    int release_ping;      /* the test lets the held PINGREQ write finish */
+    int write_overlap;     /* a write started while the PINGREQ was held */
+    int disconnect_writes;
+    int sync_error;
+} SlowPingCtx;
+
+static SlowPingCtx g_slow_ping;
+
+/* Holds a PINGREQ write open until the test releases it and flags any write
+ * that starts meanwhile. */
+static int mock_net_write_slow_ping(void *context, const byte* buf,
+    int buf_len, int timeout_ms)
+{
+    SlowPingCtx* sp = &g_slow_ping;
+
+    (void)context;
+    (void)timeout_ms;
+    if (pthread_mutex_lock(&sp->mutex) != 0) {
+        return MQTT_CODE_ERROR_SYSTEM;
+    }
+    if (sp->ping_in_write) {
+        sp->write_overlap = 1;
+    }
+    if (buf != NULL && buf_len >= 1 && buf[0] == 0xE0) {
+        sp->disconnect_writes++;
+    }
+    if (buf != NULL && buf_len >= 2 && buf[0] == 0xC0 && buf[1] == 0x00) {
+        sp->ping_in_write = 1;
+        if (pthread_cond_broadcast(&sp->cond) != 0) {
+            sp->sync_error = 1;
+        }
+        while (sp->sync_error == 0 && sp->release_ping == 0) {
+            if (pthread_cond_wait(&sp->cond, &sp->mutex) != 0) {
+                sp->sync_error = 1;
+            }
+        }
+        sp->ping_in_write = 0;
+    }
+    if (pthread_mutex_unlock(&sp->mutex) != 0) {
+        return MQTT_CODE_ERROR_SYSTEM;
+    }
+    return buf_len;
+}
+
+/* MqttClient_Disconnect must not cancel a MqttClient_Ping that another thread
+ * is still executing: that would reset its state and release the write lock
+ * it holds, letting the DISCONNECT be encoded into tx_buf and written while
+ * the PINGREQ write is still in progress. */
+TEST(disconnect_leaves_app_ping_active_in_other_thread)
+{
+    int rc;
+    int ping_rc = MQTT_CODE_ERROR_SYSTEM;
+    int i;
+    pthread_t ping_thread;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    XMEMSET(&g_slow_ping, 0, sizeof(g_slow_ping));
+    ASSERT_EQ(0, pthread_mutex_init(&g_slow_ping.mutex, NULL));
+    ASSERT_EQ(0, pthread_cond_init(&g_slow_ping.cond, NULL));
+    test_net.write = mock_net_write_slow_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    ASSERT_EQ(0, pthread_create(&ping_thread, NULL, app_ping_thread,
+        &ping_rc));
+    ASSERT_EQ(0, pthread_mutex_lock(&g_slow_ping.mutex));
+    while (g_slow_ping.ping_in_write == 0 && g_slow_ping.sync_error == 0) {
+        ASSERT_EQ(0, pthread_cond_wait(&g_slow_ping.cond,
+            &g_slow_ping.mutex));
+    }
+    ASSERT_EQ(0, pthread_mutex_unlock(&g_slow_ping.mutex));
+
+    /* The PINGREQ write is held open: the other thread owns lockSend */
+    rc = MqttClient_Disconnect(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(MQTT_MSG_HEADER, test_client.ping.stat.write);
+    ASSERT_EQ(1, test_client.ping.stat.isWriteActive);
+
+    ASSERT_EQ(0, pthread_mutex_lock(&g_slow_ping.mutex));
+    g_slow_ping.release_ping = 1;
+    ASSERT_EQ(0, pthread_cond_broadcast(&g_slow_ping.cond));
+    ASSERT_EQ(0, pthread_mutex_unlock(&g_slow_ping.mutex));
+    ASSERT_EQ(0, pthread_join(ping_thread, NULL));
+    ASSERT_EQ(MQTT_CODE_CONTINUE, ping_rc);
+
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Disconnect(&test_client);
+    }
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(0, pthread_mutex_lock(&g_slow_ping.mutex));
+    ASSERT_EQ(0, g_slow_ping.write_overlap);
+    ASSERT_EQ(1, g_slow_ping.disconnect_writes);
+    ASSERT_EQ(0, g_slow_ping.sync_error);
+    ASSERT_EQ(0, pthread_mutex_unlock(&g_slow_ping.mutex));
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+    ASSERT_TRUE(test_client.firstPendResp == NULL);
+    ASSERT_EQ(0, pthread_cond_destroy(&g_slow_ping.cond));
+    ASSERT_EQ(0, pthread_mutex_destroy(&g_slow_ping.mutex));
+}
+#else
+/* Every write would block, so a PINGREQ stays paused holding lockSend. */
+static int mock_net_write_always_wouldblock(void *context, const byte* buf,
+    int buf_len, int timeout_ms)
+{
+    (void)context; (void)buf; (void)buf_len; (void)timeout_ms;
+    return MQTT_CODE_CONTINUE;
+}
+
+/* Without thread identities the owner of a held lock is unknown. A ping
+ * paused by another thread holding lockSend must then be left to that
+ * thread: cancelling it would release a lock this thread does not own. */
+TEST(disconnect_leaves_paused_app_ping_without_thread_ids)
+{
+    int rc;
+    int ping_rc = MQTT_CODE_ERROR_SYSTEM;
+    pthread_t ping_thread;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    test_net.write = mock_net_write_always_wouldblock;
+    test_net.read = mock_net_read_wouldblock;
+
+    ASSERT_EQ(0, pthread_create(&ping_thread, NULL, app_ping_thread,
+        &ping_rc));
+    ASSERT_EQ(0, pthread_join(ping_thread, NULL));
+    ASSERT_EQ(MQTT_CODE_CONTINUE, ping_rc);
+    ASSERT_EQ(MQTT_MSG_HEADER, test_client.ping.stat.write);
+    ASSERT_EQ(1, test_client.ping.stat.isWriteActive);
+
+    rc = MqttClient_Disconnect(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(MQTT_MSG_HEADER, test_client.ping.stat.write);
+    ASSERT_EQ(1, test_client.ping.stat.isWriteActive);
+
+    /* Release the paused ping as its owner would */
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_CancelMessage(&test_client,
+        (MqttObject*)&test_client.ping));
+}
+#endif /* WOLFMQTT_THREAD_ID_T */
+
+/* The cancel decision and the cancel are one step: a thread entering
+ * MqttClient_Ping while a connect or disconnect cancels the ping object is
+ * refused before it touches the object or the network. */
+TEST(app_ping_refused_while_cancel_in_progress)
+{
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    g_pingreq_writes = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    test_client.ping_cancelling = 1;
+    rc = MqttClient_Ping(&test_client);
+    test_client.ping_cancelling = 0;
+    ASSERT_EQ(MQTT_CODE_ERROR_STAT, rc);
+    ASSERT_EQ(0, g_pingreq_writes);
+    ASSERT_EQ(MQTT_MSG_BEGIN, test_client.ping.stat.write);
+    ASSERT_EQ(0, test_client.ping_calls);
+}
+
+/* A thread inside MqttClient_Ping that has not yet taken an I/O lock owns the
+ * ping object as much as one holding a lock: a disconnect must not reset it
+ * or unlink its pending response under it. */
+TEST(disconnect_leaves_app_ping_inside_another_call)
+{
+    int rc;
+    int i;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+#ifdef WOLFMQTT_V5
+    test_client.protocol_level = MQTT_CONNECT_PROTOCOL_LEVEL_4;
+#endif
+    test_client_connect_sent();
+    (void)MqttClient_Flags(&test_client, 0, MQTT_CLIENT_FLAG_IS_CONNECTED);
+    g_pingreq_writes = 0;
+    test_net.write = mock_net_write_count_ping;
+    test_net.read = mock_net_read_wouldblock;
+
+    /* Leave the ping waiting for its PINGRESP with no lock held */
+    rc = MqttClient_Ping(&test_client);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(MQTT_MSG_WAIT, test_client.ping.stat.write);
+    ASSERT_EQ(0, test_client.ping.stat.isWriteActive);
+    ASSERT_TRUE(test_client.firstPendResp != NULL);
+
+    /* As if another thread had just entered MqttClient_Ping */
+    test_client.ping_calls = 1;
+    rc = MQTT_CODE_CONTINUE;
+    for (i = 0; i < 10 && rc == MQTT_CODE_CONTINUE; i++) {
+        rc = MqttClient_Disconnect(&test_client);
+    }
+    test_client.ping_calls = 0;
+    ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
+    ASSERT_EQ(MQTT_MSG_WAIT, test_client.ping.stat.write);
+    ASSERT_TRUE(test_client.firstPendResp != NULL);
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_CancelMessage(&test_client,
+        (MqttObject*)&test_client.ping));
+}
+#endif /* WOLFMQTT_MULTITHREAD */
 #endif /* WOLFMQTT_NONBLOCK */
 
 TEST(connect_arms_keepalive_and_disconnect_disarms)
@@ -11746,6 +12982,9 @@ void run_mqtt_client_tests(void)
     RUN_TEST(connect_clean_session_present_mismatch_refused);
     RUN_TEST(connect_resume_session_present_accepted);
     RUN_TEST(connect_refused_connack_returns_connect_refused);
+#ifdef WOLFMQTT_V5
+    RUN_TEST(connect_v5_v311_protocol_level_refusal_returns_connect_refused);
+#endif
 #if defined(WOLFMQTT_V5)
     RUN_TEST(connect_accepted_connack_latches_v5_props);
     RUN_TEST(connect_v5_scrubs_connack_auth_data_from_rx_buf);
@@ -11879,6 +13118,7 @@ void run_mqtt_client_tests(void)
 #endif
 #endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_MULTITHREAD) && \
+    defined(WOLFMQTT_THREAD_ID_T) && \
     (defined(__MACH__) || defined(WOLFMQTT_POSIX_SEMAPHORES))
     RUN_TEST(replay_flush_does_not_join_another_threads_write);
 #endif
@@ -11923,6 +13163,14 @@ void run_mqtt_client_tests(void)
     RUN_TEST(subscribe_null_client);
     RUN_TEST(subscribe_null_subscribe);
     RUN_TEST(subscribe_broker_rejection_returns_subscribe_rejected);
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY) && \
+    WOLFMQTT_MAX_QOS >= 1
+    RUN_TEST(publish_v5_alias_only_qos1_persistent_session_rejected);
+#endif
+    RUN_TEST(subscribe_topic_count_above_max_rejected);
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_NONBLOCK)
+    RUN_TEST(ping_pending_response_survives_suback_read);
+#endif
     RUN_TEST(subscribe_too_few_return_codes_clears_connected);
     RUN_TEST(subscribe_reused_object_reads_new_suback);
     RUN_TEST(unsubscribe_reused_object_reads_new_unsuback);
@@ -12053,6 +13301,7 @@ void run_mqtt_client_tests(void)
 #endif
     RUN_TEST(wait_message_cb_error_first_chunk_clears_connected);
     RUN_TEST(wait_message_cb_error_later_chunk_clears_connected);
+    RUN_TEST(wait_message_after_lost_stream_refuses_io);
 #if (WOLFMQTT_MAX_QOS >= 2) && (MQTT_MAX_RECV_QOS2 < 65535)
     RUN_TEST(wait_message_qos2_full_dedup_table_v311_errors_no_ack);
 #ifdef WOLFMQTT_V5
@@ -12078,13 +13327,24 @@ void run_mqtt_client_tests(void)
 #endif
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_timeout_preserves_partial_vbi);
+    RUN_TEST(subscribe_nonblock_timeout_mid_header_releases_reader);
+    RUN_TEST(subscribe_nonblock_timeout_same_call_as_header_bytes_loses_stream);
+    RUN_TEST(wait_message_timeout_same_call_as_header_bytes_resumes);
 #else
     RUN_TEST(wait_message_blocking_timeout_mid_header_fails_connection);
+    RUN_TEST(wait_message_blocking_zero_read_mid_body_loses_stream);
     RUN_TEST(wait_message_blocking_timeout_mid_body_fails_connection);
+    RUN_TEST(wait_message_blocking_timeout_mid_payload_fails_connection);
     RUN_TEST(wait_message_blocking_idle_timeout_keeps_connection);
 #endif
     RUN_TEST(wait_message_reads_each_packet_once);
     RUN_TEST(publish_header_fills_tx_buf_sends_payload);
+#ifndef WOLFMQTT_NONBLOCK
+    RUN_TEST(publish_blocking_buffer_len_above_total_len_sends_total_len);
+#endif
+#ifdef WOLFMQTT_NONBLOCK
+    RUN_TEST(publish_nonblock_buffer_len_above_total_len_completes);
+#endif
     RUN_TEST(wait_message_qos0_publish_no_ack);
 #if WOLFMQTT_MAX_QOS >= 1
     RUN_TEST(wait_message_qos1_publish_acks_puback);
@@ -12111,8 +13371,11 @@ void run_mqtt_client_tests(void)
     RUN_TEST(wait_message_pubcomp_emits_no_ack);
     RUN_TEST(wait_message_malformed_fixed_header_disconnects);
     RUN_TEST(wait_message_fatal_packet_type_clears_is_connected);
+    RUN_TEST(wait_message_nonfatal_decode_error_resets_read_state);
+    RUN_TEST(wait_message_stale_payload_state_restarts_read);
 #ifdef WOLFMQTT_V5
     RUN_TEST(wait_message_fatal_property_clears_is_connected);
+    RUN_TEST(wait_message_fatal_property_out_of_table_clears_is_connected);
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_fatal_property_pending_ack_scrubs_rx_buf);
 #endif
@@ -12135,6 +13398,28 @@ void run_mqtt_client_tests(void)
     RUN_TEST(wait_message_resumes_inflight_ping);
 #ifdef WOLFMQTT_NONBLOCK
     RUN_TEST(wait_message_nonblock_returns_continue_for_deferred_ping);
+    RUN_TEST(wait_message_nonblock_expired_keepalive_ping_disconnects);
+    RUN_TEST(wait_message_nonblock_keepalive_reads_pingresp_before_deadline_close);
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_THREAD_ID_T)
+    RUN_TEST(wait_message_expired_keepalive_teardown_refused_marks_unusable);
+#endif
+    RUN_TEST(wait_message_nonblock_keepalive_ping_not_expired_at_boundary);
+    RUN_TEST(wait_message_nonblock_keepalive_window_starts_after_deferred_write);
+#ifdef WOLFMQTT_MULTITHREAD
+    RUN_TEST(wait_message_keepalive_honors_pingresp_done_by_other_reader);
+#endif
+#endif
+#ifdef WOLFMQTT_NONBLOCK
+    RUN_TEST(connect_cancels_pending_app_ping);
+#ifdef WOLFMQTT_MULTITHREAD
+#ifdef WOLFMQTT_THREAD_ID_T
+    RUN_TEST(disconnect_leaves_app_ping_active_in_other_thread);
+#else
+    RUN_TEST(disconnect_leaves_paused_app_ping_without_thread_ids);
+#endif
+    RUN_TEST(app_ping_refused_while_cancel_in_progress);
+    RUN_TEST(disconnect_leaves_app_ping_inside_another_call);
+#endif
 #endif
     RUN_TEST(connect_arms_keepalive_and_disconnect_disarms);
     RUN_TEST(connect_refused_leaves_keepalive_disarmed);

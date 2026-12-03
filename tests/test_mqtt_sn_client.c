@@ -3755,6 +3755,25 @@ static void test_sn_nondtls_reads_full_frames(void)
     ASSERT_EQ(MQTT_CODE_SUCCESS, rc);
 }
 
+/* MqttSocket_Peek always peeks from offset 0 and starts a new packet, so a
+ * read position left over from an earlier read must not make it fail; it is
+ * reset instead. */
+TEST(sn_socket_peek_ignores_stale_read_pos)
+{
+    byte hdr[2];
+    int rc;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, sn_client_init(0));
+    mock_net_push(&g_mock, CONNACK_FRAME, (int)sizeof(CONNACK_FRAME));
+    g_client.read.pos = 5;
+
+    rc = MqttSocket_Peek(&g_client, hdr, (int)sizeof(hdr), 0);
+    ASSERT_EQ((int)sizeof(hdr), rc);
+    ASSERT_EQ(CONNACK_FRAME[0], hdr[0]);
+    ASSERT_EQ(CONNACK_FRAME[1], hdr[1]);
+    ASSERT_EQ(0, g_client.read.pos);
+}
+
 /* The MQTT-SN Length field counts itself, so the shortest legal frame is the
  * two byte Length plus MsgType. A frame that claims fewer bytes than the
  * header just parsed is malformed and must be rejected. On the non-DTLS
@@ -3990,6 +4009,7 @@ int main(int argc, char** argv)
     RUN_TEST(sn_packet_read_rejects_header_past_buffer);
     RUN_TEST(sn_nondtls_reads_full_frames);
     RUN_TEST(sn_packet_read_rejects_undersized_length);
+    RUN_TEST(sn_socket_peek_ignores_stale_read_pos);
     RUN_TEST(sn_nondtls_zero_length_frame_does_not_spin);
     RUN_TEST(sn_packet_read_zero_length_resume_errors);
 #ifndef WOLFMQTT_NONBLOCK

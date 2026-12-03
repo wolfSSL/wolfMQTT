@@ -865,6 +865,70 @@ TEST(sn_connack_long_len_rejected)
     ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, rc);
 }
 
+/* MQTT-SN 1.2 sections 5.4.11, 5.4.13 and 5.4.16 fix the REGACK and PUBACK
+ * Length at 7 and SUBACK at 8, with the ReturnCode last. A frame of any other
+ * Length must be rejected before ReturnCode is read. Buffers are sized to the
+ * declared Length so an over-read is also visible to ASan. */
+TEST(sn_suback_wrong_len_rejected)
+{
+    /* Length 7: Length, MsgType, Flags, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[7] = { 0x07, SN_MSG_TYPE_SUBACK, 0x00, 0x00, 0x01,
+                          0x00, 0x01 };
+    /* Length 9: the standard 8 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[9] = { 0x09, SN_MSG_TYPE_SUBACK, 0x00, 0x00, 0x01,
+                         0x00, 0x01, SN_RC_ACCEPTED, 0x00 };
+    SN_SubAck ack;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_SubscribeAck(short_buf, (int)sizeof(short_buf), &ack));
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_SubscribeAck(long_buf, (int)sizeof(long_buf), &ack));
+}
+
+TEST(sn_regack_wrong_len_rejected)
+{
+    /* Length 6: Length, MsgType, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[6] = { 0x06, SN_MSG_TYPE_REGACK, 0x00, 0x01, 0x00, 0x01 };
+    /* Length 8: the standard 7 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[8] = { 0x08, SN_MSG_TYPE_REGACK, 0x00, 0x01, 0x00, 0x01,
+                         SN_RC_ACCEPTED, 0x00 };
+    SN_RegAck ack;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_RegAck(short_buf, (int)sizeof(short_buf), &ack));
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_RegAck(long_buf, (int)sizeof(long_buf), &ack));
+}
+
+TEST(sn_puback_wrong_len_rejected)
+{
+    /* Length 6: Length, MsgType, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[6] = { 0x06, SN_MSG_TYPE_PUBACK, 0x00, 0x01, 0x00, 0x01 };
+    /* Length 8: the standard 7 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[8] = { 0x08, SN_MSG_TYPE_PUBACK, 0x00, 0x01, 0x00, 0x01,
+                         SN_RC_ACCEPTED, 0x00 };
+    /* MQTT-SN 1.2 section 5.4.14: PUBREC is Length 4; Length 5 is wrong */
+    byte pubrec_buf[5] = { 0x05, SN_MSG_TYPE_PUBREC, 0x00, 0x01, 0x00 };
+    SN_PublishResp resp;
+
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(short_buf, (int)sizeof(short_buf),
+            SN_MSG_TYPE_PUBACK, &resp));
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(long_buf, (int)sizeof(long_buf),
+            SN_MSG_TYPE_PUBACK, &resp));
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(pubrec_buf, (int)sizeof(pubrec_buf),
+            SN_MSG_TYPE_PUBREC, &resp));
+}
+
 TEST(sn_connack_total_len_exceeds_buffer_rejected)
 {
     /* Declared length 3 but only 2 bytes are actually available. Must be
@@ -2144,6 +2208,9 @@ int main(int argc, char** argv)
     RUN_TEST(sn_connack_rejected_valid);
     RUN_TEST(sn_connack_short_len_rejected);
     RUN_TEST(sn_connack_long_len_rejected);
+    RUN_TEST(sn_suback_wrong_len_rejected);
+    RUN_TEST(sn_regack_wrong_len_rejected);
+    RUN_TEST(sn_puback_wrong_len_rejected);
     RUN_TEST(sn_connack_total_len_exceeds_buffer_rejected);
     RUN_TEST(sn_connack_wrong_type_rejected);
     RUN_TEST(sn_connack_null_buf_rejected);

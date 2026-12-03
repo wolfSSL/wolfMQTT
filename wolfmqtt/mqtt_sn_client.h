@@ -129,7 +129,8 @@ WOLFMQTT_API int SN_Client_Register(
 
 /*! \brief      Sets a register callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      regCb       Pointer to register callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
