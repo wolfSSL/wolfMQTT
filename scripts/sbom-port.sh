@@ -338,25 +338,42 @@ compdb)
     # Keep the wolfMQTT library sources. Drop examples and the application.
     # When the compile command names a wolfMQTT settings header, pass
     # --settings-h so the host compiler expands the macros that header
-    # derives. --dep-wolfssl follows ENABLE_MQTT_TLS.
+    # derives. -I and -isystem from those commands are forwarded, so a
+    # header such as sdkconfig.h resolves. --dep-wolfssl follows
+    # ENABLE_MQTT_TLS on the selected sources, or on a header the caller
+    # already passed.
     state=$(mktemp)
     python3 - "$state" "$ROOT" "$@" <<'PY'
 import json
 import os
+import re
 import shlex
 import sys
 
 state, root, *args = sys.argv[1:]
 
-def write(dep, settings):
+def write(dep, settings, includes):
     with open(state, "w", encoding="utf-8") as out:
         out.write("%s\n%s\n" % (dep, settings))
+        for inc in includes:
+            out.write(inc + "\n")
+
+def flag_values(name):
+    vals = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == name and i + 1 < len(args):
+            vals.append(args[i + 1])
+            i += 2
+            continue
+        if arg.startswith(name + "="):
+            vals.append(arg.split("=", 1)[1])
+        i += 1
+    return vals
 
 def has_flag(name):
-    for arg in args:
-        if arg == name or arg.startswith(name + "="):
-            return True
-    return False
+    return bool(flag_values(name))
 
 compdb = None
 i = 0
@@ -374,14 +391,22 @@ while i < len(args):
     compdb = arg
     break
 
+if not compdb or not os.path.isfile(compdb):
+    sys.stderr.write(
+        "ERROR: compdb mode requires the path of a compile_commands.json file.\n")
+    sys.exit(1)
+
+caller_headers = flag_values("--options-h") + flag_values("--settings-h")
+caller_header = caller_headers[-1] if caller_headers else ""
+if caller_header and not os.path.isfile(caller_header):
+    sys.stderr.write("ERROR: configuration header %s is missing.\n" % caller_header)
+    sys.exit(1)
+
 if has_flag("--dep-wolfssl"):
     dep = "keep"
 else:
     dep = "no"
 settings = ""
-if not compdb or not os.path.isfile(compdb) or has_flag("--options-h") or has_flag("--settings-h"):
-    write(dep, "")
-    sys.exit(0)
 
 def mqtt_settings(path):
     base = os.path.basename(path)
@@ -406,26 +431,65 @@ def macro_on(text, name):
             return val.strip().strip('"') not in ("0", "n")
     return False
 
+# The frontend keeps a source when any --include matches and no --exclude
+# matches, inside --root. This mode always passes one include for the
+# library sources. An application entry must not choose the dependency.
+include_res = [re.compile(r"(^|/)src/mqtt_[^/]+\.c$")]
+include_res += [re.compile(p) for p in flag_values("--include")]
+exclude_res = [re.compile(p) for p in flag_values("--exclude")]
+root_abs = os.path.realpath(root)
+
+def selected(entry):
+    fpath = entry.get("file") or ""
+    directory = entry.get("directory") or root
+    if not os.path.isabs(fpath):
+        fpath = os.path.join(directory, fpath)
+    fpath = os.path.normpath(fpath)
+    real = os.path.realpath(fpath)
+    try:
+        inside = os.path.commonpath([real, root_abs]) == root_abs
+    except ValueError:
+        inside = False
+    if not inside:
+        return False
+    if not any(pat.search(fpath) for pat in include_res):
+        return False
+    if any(pat.search(fpath) for pat in exclude_res):
+        return False
+    return True
+
+def read_text(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
 db = json.load(open(compdb, encoding="utf-8"))
 tls = False
 curl = False
-seen = set()
+include_dirs = []
+seen_inc = set()
 for entry in db:
+    if not selected(entry):
+        continue
     directory = entry.get("directory") or root
     if entry.get("arguments"):
         tokens = entry["arguments"]
     else:
         tokens = shlex.split(entry.get("command") or "")
     i = 0
-    includes = []
+    entry_includes = []
     while i < len(tokens):
         tok = tokens[i]
         arg = None
-        if tok in ("-I", "-include", "-imacros", "-D", "-U") and i + 1 < len(tokens):
+        if tok in ("-I", "-isystem", "-include", "-imacros", "-D", "-U") and i + 1 < len(tokens):
             arg = tokens[i + 1]
             i += 2
         else:
-            if tok.startswith("-I") and tok != "-I":
+            if tok.startswith("-isystem") and tok != "-isystem":
+                arg = tok[len("-isystem"):]
+                tok = "-isystem"
+            elif tok.startswith("-I") and tok != "-I":
                 arg = tok[2:]
                 tok = "-I"
             elif tok.startswith("-D"):
@@ -446,19 +510,24 @@ for entry in db:
             tls = False
         elif tok == "-U" and arg == "ENABLE_MQTT_CURL":
             curl = False
-        elif tok == "-I" and arg:
+        elif tok in ("-I", "-isystem") and arg:
             inc = arg if os.path.isabs(arg) else os.path.join(directory, arg)
-            includes.append(inc)
-        elif tok in ("-include", "-imacros") and arg and not settings:
+            inc = os.path.abspath(inc)
+            entry_includes.append(inc)
+            if inc.startswith(("/usr", "/Library", "/Applications")):
+                continue
+            if inc not in seen_inc:
+                seen_inc.add(inc)
+                include_dirs.append(inc)
+        elif tok in ("-include", "-imacros") and arg and not settings and not caller_header:
             path = arg if os.path.isabs(arg) else os.path.join(directory, arg)
             if os.path.isfile(path) and mqtt_settings(path):
                 settings = os.path.abspath(path)
-    if settings:
+    if settings or caller_header:
         continue
-    for inc in includes:
-        if inc in seen or inc.startswith(("/usr", "/Library", "/Applications")):
+    for inc in entry_includes:
+        if inc.startswith(("/usr", "/Library", "/Applications")):
             continue
-        seen.add(inc)
         for base in ("user_settings.h", "wolfSSL.I-CUBE-wolfMQTT_conf.h"):
             path = os.path.join(inc, base)
             if os.path.isfile(path) and mqtt_settings(path):
@@ -468,11 +537,13 @@ for entry in db:
             break
 
 if dep != "keep":
-    if settings:
-        try:
-            text = open(settings, encoding="utf-8", errors="replace").read()
-        except OSError:
-            text = ""
+    text = ""
+    if caller_header:
+        text = read_text(caller_header)
+        tls = macro_on(text, "ENABLE_MQTT_TLS")
+        curl = macro_on(text, "ENABLE_MQTT_CURL")
+    elif settings:
+        text = read_text(settings)
         if macro_on(text, "ENABLE_MQTT_TLS"):
             tls = True
         if macro_on(text, "ENABLE_MQTT_CURL"):
@@ -480,17 +551,39 @@ if dep != "keep":
     # ENABLE_MQTT_CURL keeps ENABLE_MQTT_TLS and links libcurl. That
     # configuration references no wolfSSL symbol.
     dep = "yes" if tls and not curl else "no"
-write(dep, settings)
+if caller_header:
+    settings = ""
+write(dep, settings, include_dirs)
 PY
     dep=$(sed -n '1p' "$state")
     settings=$(sed -n '2p' "$state")
+    incs=$(mktemp)
+    sed -n '3,$p' "$state" > "$incs"
     rm -f "$state"
+    # --include-dir feeds settings-header capture. The frontend rejects it
+    # together with --options-h, which is already a flat header.
+    forward_inc=yes
+    for a in "$@"; do
+        case "$a" in
+            --options-h|--options-h=*)
+                forward_inc=no
+                ;;
+        esac
+    done
     if [ -n "$settings" ]; then
         set -- --settings-h "$settings" \
             --include-dir "$(dirname "$settings")" \
             --include-dir "$ROOT" \
             "$@"
     fi
+    if [ "$forward_inc" = yes ]; then
+        while IFS= read -r inc; do
+            if [ -n "$inc" ]; then
+                set -- --include-dir "$inc" "$@"
+            fi
+        done < "$incs"
+    fi
+    rm -f "$incs"
     if [ "$dep" != keep ]; then
         set -- --dep-wolfssl "$dep" "$@"
     fi

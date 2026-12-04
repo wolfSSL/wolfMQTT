@@ -301,6 +301,100 @@ jobs:
           print("curl backend ok")
           PY
 
+          if scripts/sbom-port.sh compdb "$stub/missing.json" \
+              --cdx-out missing.cdx.json --spdx-out missing.spdx.json
+          then
+            echo "ERROR: compdb mode accepted a missing database." >&2
+            exit 1
+          fi
+          cat > "$stub/tls-options.h" <<'EOF'
+          #define ENABLE_MQTT_TLS
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "caller-options.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c src/mqtt_client.c",
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/caller-options.json" \
+            --options-h "$stub/tls-options.h" \
+            --cdx-out caller-options.cdx.json --spdx-out caller-options.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("caller-options.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("caller options tls ok")
+          PY
+
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "excluded-curl.json")
+          entries = [
+              {
+                  "directory": root,
+                  "file": "src/mqtt_client.c",
+                  "command": "cc -c -DENABLE_MQTT_TLS src/mqtt_client.c",
+              },
+              {
+                  "directory": root,
+                  "file": "examples/mqttclient/mqttclient.c",
+                  "command": "cc -c -DENABLE_MQTT_CURL examples/mqttclient/mqttclient.c",
+              },
+          ]
+          with open(out, "w") as f:
+              json.dump(entries, f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/excluded-curl.json" \
+            --cdx-out excluded-curl.cdx.json --spdx-out excluded-curl.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("excluded-curl.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("excluded curl ok")
+          PY
+
+          mkdir -p "$stub/cfg" "$stub/idfinc"
+          echo '#define CONFIG_FROM_SDKCONFIG 1' > "$stub/cfg/sdkconfig.h"
+          cat > "$stub/idfinc/user_settings.h" <<'EOF'
+          #include <sdkconfig.h>
+          #define ENABLE_MQTT_TLS
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "sdkconfig.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c -I%s/cfg -I%s/idfinc src/mqtt_client.c" % (stub, stub),
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/sdkconfig.json" \
+            --cdx-out sdkconfig.cdx.json --spdx-out sdkconfig.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("sdkconfig.cdx.json"))
+          names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert any(n.endswith("CONFIG_FROM_SDKCONFIG") for n in names), names
+          assert "wolfssl" in comps, comps
+          print("sdkconfig include ok")
+          PY
+
           scripts/sbom-port.sh visual-studio \
             --cdx-out vs.cdx.json --spdx-out vs.spdx.json
           python3 tools/sbom/validate_sbom.py --name-prefix wolfmqtt \
