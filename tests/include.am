@@ -207,6 +207,13 @@ tests_test_broker_connect_static_DEPENDENCIES = src/libwolfmqtt.la
 endif
 
 if BUILD_FUZZ
+noinst_PROGRAMS += tests/fuzz/packet_codec_fuzz
+tests_fuzz_packet_codec_fuzz_SOURCES = tests/fuzz/packet_codec_fuzz.c
+tests_fuzz_packet_codec_fuzz_CFLAGS   = $(AM_CFLAGS)
+tests_fuzz_packet_codec_fuzz_CPPFLAGS = $(AM_CPPFLAGS)
+tests_fuzz_packet_codec_fuzz_LDFLAGS  = -fsanitize=fuzzer $(AM_LDFLAGS)
+tests_fuzz_packet_codec_fuzz_LDADD    = src/libwolfmqtt.la $(LIB_STATIC_ADD)
+tests_fuzz_packet_codec_fuzz_DEPENDENCIES = src/libwolfmqtt.la
 if BUILD_BROKER
 noinst_PROGRAMS += tests/fuzz/broker_fuzz
 tests_fuzz_broker_fuzz_SOURCES = \
