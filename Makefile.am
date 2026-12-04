@@ -147,10 +147,18 @@ SBOM_OPTIONS_H    = $(abs_builddir)/wolfmqtt/options.h
 # file is the GPL-3 text, which does not say "or later", so name the
 # expression here. A commercial build can override this.
 SBOM_LICENSE_OVERRIDE ?= GPL-3.0-or-later
+# ENABLE_MQTT_CURL builds the socket backend on libcurl. That configuration
+# defines ENABLE_MQTT_TLS and does not reference a wolfSSL symbol, so the
+# SBOM must not record a wolfSSL component. The generator has no libcurl
+# dependency slot yet.
+if HAVE_LIBCURL
+SBOM_DEP_WOLFSSL = no
+else
 if HAVE_LIBWOLFSSL
 SBOM_DEP_WOLFSSL = yes
 else
 SBOM_DEP_WOLFSSL = no
+endif
 endif
 
 EXTRA_DIST += tools/sbom/sbom-driver

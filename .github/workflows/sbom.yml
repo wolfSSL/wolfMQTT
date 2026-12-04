@@ -168,6 +168,74 @@ jobs:
           print("zephyr settings ok")
           PY
 
+          # CONFIG_WOLFMQTT_TLS lives in autoconf.h. The sample settings
+          # header is nested and includes a Zephyr header, so the host
+          # compiler must not be asked to preprocess it.
+          mkdir -p "$stub/nested/samples/client_tls"
+          cat > "$stub/autoconf.h" <<'EOF'
+          #define CONFIG_WOLFMQTT_TLS 1
+          #define CONFIG_WOLFMQTT_SETTINGS_FILE "samples/client_tls/user_settings.h"
+          EOF
+          cat > "$stub/nested/samples/client_tls/user_settings.h" <<'EOF'
+          #include <zephyr/net/socket_select.h>
+          #define ENABLE_MQTT_TLS
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "zephyr-autoconf.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "output": "CMakeFiles/app.dir/src/mqtt_client.c.obj",
+              "command": "cc -c -DWOLFMQTT_ZEPHYR -imacros %s/autoconf.h -I%s/nested -o CMakeFiles/app.dir/src/mqtt_client.c.obj src/mqtt_client.c" % (stub, stub),
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh zephyr --compdb "$stub/zephyr-autoconf.json" \
+            --cdx-out zephyr-autoconf.cdx.json --spdx-out zephyr-autoconf.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("zephyr-autoconf.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("zephyr autoconf tls ok")
+          PY
+
+          cat > "$stub/autoconf-plain.h" <<'EOF'
+          #define CONFIG_WOLFMQTT_SETTINGS_FILE "samples/client/user_settings.h"
+          EOF
+          mkdir -p "$stub/nested/samples/client"
+          cat > "$stub/nested/samples/client/user_settings.h" <<'EOF'
+          #include <zephyr/net/socket_select.h>
+          #define NO_FILESYSTEM
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "zephyr-plain.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "output": "CMakeFiles/app.dir/src/mqtt_client.c.obj",
+              "command": "cc -c -DWOLFMQTT_ZEPHYR -imacros %s/autoconf-plain.h -I%s/nested -o CMakeFiles/app.dir/src/mqtt_client.c.obj src/mqtt_client.c" % (stub, stub),
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh zephyr --compdb "$stub/zephyr-plain.json" \
+            --cdx-out zephyr-plain.cdx.json --spdx-out zephyr-plain.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("zephyr-plain.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" not in comps, comps
+          print("zephyr plain ok")
+          PY
+
           python3 - <<PY
           import json, os
           root = os.getcwd()
@@ -195,6 +263,42 @@ jobs:
           print("compdb settings ok")
           PY
 
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "curl.json")
+          files = [
+              "src/mqtt_client.c",
+              "src/mqtt_packet.c",
+              "src/mqtt_socket.c",
+              "src/mqtt_broker.c",
+              "src/mqtt_broker_persist.c",
+              "src/mqtt_broker_persist_posix.c",
+          ]
+          entries = []
+          for name in files:
+              entries.append({
+                  "directory": root,
+                  "file": name,
+                  "command": "cc -c -DENABLE_MQTT_TLS -DENABLE_MQTT_CURL " + name,
+              })
+          with open(out, "w") as f:
+              json.dump(entries, f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/curl.json" \
+            --cdx-out curl.cdx.json --spdx-out curl.spdx.json \
+            > curl-port.out
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("curl.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" not in comps, comps
+          text = open("curl-port.out", encoding="utf-8").read()
+          assert "6 sources" in text, text
+          print("curl backend ok")
+          PY
+
           scripts/sbom-port.sh visual-studio \
             --cdx-out vs.cdx.json --spdx-out vs.spdx.json
           python3 tools/sbom/validate_sbom.py --name-prefix wolfmqtt \
@@ -205,7 +309,27 @@ jobs:
           names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
           assert any(n.endswith("ENABLE_MQTT_TLS") for n in names), names
           assert any(n.endswith("WOLFMQTT_PROPERTY_CB") for n in names), names
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
           print("visual studio macro ok")
+          PY
+
+          cat > "$stub/hostcc" <<'EOF'
+          #!/bin/sh
+          printf '%s\n' "$*" >> "$HOSTCC_LOG"
+          exec cc "$@"
+          EOF
+          chmod +x "$stub/hostcc"
+          HOSTCC_LOG="$stub/hostcc.log" scripts/sbom-port.sh visual-studio \
+            --hostcc "$stub/hostcc" \
+            --cdx-out vs-hostcc.cdx.json --spdx-out vs-hostcc.spdx.json
+          grep -q 'vs_settings.h' "$stub/hostcc.log"
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("vs-hostcc.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("visual studio hostcc ok")
           PY
 
           cat > "$stub/arduino-options.h" <<'EOF'

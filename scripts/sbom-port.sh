@@ -41,10 +41,34 @@ need_file() {
 
 need_file "$DRIVER"
 
-# Read ENABLE_MQTT_TLS from a flat header. A generated options.h is already
-# expanded, so a literal #define is the configured value.
+# Read a literal #define from a flat header. A generated options.h is already
+# expanded, so the literal is the configured value.
+header_defines() {
+    grep -E -q "^[[:space:]]*#define[[:space:]]+$2([[:space:]]|\$)" "$1"
+}
+
 header_enables_tls() {
-    grep -E -q '^[[:space:]]*#define[[:space:]]+ENABLE_MQTT_TLS([[:space:]]|$)' "$1"
+    header_defines "$1" ENABLE_MQTT_TLS
+}
+
+# The caller can pass --hostcc, or set HOSTCC. The stock default is cc.
+resolve_hostcc() {
+    hostcc=${HOSTCC:-cc}
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "--hostcc" ]; then
+            hostcc=$arg
+            break
+        fi
+        case "$arg" in
+            --hostcc=*)
+                hostcc=${arg#--hostcc=}
+                break
+                ;;
+        esac
+        prev=$arg
+    done
+    printf '%s\n' "$hostcc"
 }
 
 case "$MODE" in
@@ -99,23 +123,56 @@ entries, _outside = mod.compdb_entries(
     compdb, root, mod.module_name(root), "app")
 flags = mod._defines(entries)
 
-def tls_from_flags(tokens):
+def flag_on(tokens, name):
     on = False
     i = 0
     while i < len(tokens):
         tok = tokens[i]
         if tok in ("-D", "-U") and i + 1 < len(tokens):
-            name = tokens[i + 1].split("=", 1)[0]
-            if name == "ENABLE_MQTT_TLS":
+            got = tokens[i + 1].split("=", 1)[0]
+            if got == name:
                 on = tok == "-D"
             i += 2
             continue
-        if tok.startswith("-D") and tok[2:].split("=", 1)[0] == "ENABLE_MQTT_TLS":
+        if tok.startswith("-D") and tok[2:].split("=", 1)[0] == name:
             on = True
-        elif tok == "-UENABLE_MQTT_TLS":
+        elif tok == "-U" + name:
             on = False
         i += 1
     return on
+
+def read_text(path):
+    try:
+        return open(path, encoding="utf-8", errors="replace").read()
+    except OSError:
+        return ""
+
+def define_value(text, name):
+    for raw in text.splitlines():
+        line = raw.split("/*", 1)[0].split("//", 1)[0].strip()
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "#define" and parts[1] == name:
+            return parts[2] if len(parts) >= 3 else ""
+    return None
+
+def macro_on(text, name):
+    val = define_value(text, name)
+    if val is None:
+        return False
+    return val.strip().strip('"') not in ("0", "n")
+
+def quoted_define(text, name):
+    val = define_value(text, name)
+    if not val:
+        return ""
+    val = val.strip()
+    if len(val) >= 2 and val[0] == '"' and val.endswith('"'):
+        return val[1:-1]
+    return ""
+
+def pulls_zephyr(path):
+    text = read_text(path)
+    return "#include <zephyr/" in text or '#include "zephyr/' in text
 
 def resolve(directory, path):
     if os.path.isabs(path):
@@ -137,50 +194,72 @@ def mqtt_settings(path):
     return "WOLFMQTT" in text or "ENABLE_MQTT" in text
 
 settings = ""
+header_tls = False
+header_curl = False
+
+def note_header(path, accept):
+    global settings, header_tls, header_curl
+    if not os.path.isfile(path):
+        return
+    text = read_text(path)
+    if macro_on(text, "ENABLE_MQTT_TLS"):
+        header_tls = True
+    if macro_on(text, "ENABLE_MQTT_CURL"):
+        header_curl = True
+    # A Zephyr sample settings header includes zephyr/net/socket_select.h.
+    # The host compiler cannot preprocess that file, so it stays out of
+    # --user-settings. CONFIG_WOLFMQTT_TLS from autoconf.h still selects
+    # the wolfSSL dependency.
+    if pulls_zephyr(path) or settings or not accept:
+        return
+    settings = os.path.abspath(path)
+
 if not caller_cfg:
+    includes = []
+    forced = []
     for _src, entry in entries:
         directory = entry.get("directory") or root
         for opt, arg in mod._options(entry):
-            if opt in ("-include", "-imacros") and arg:
-                path = resolve(directory, arg)
-                if os.path.isfile(path) and mqtt_settings(path):
-                    settings = os.path.abspath(path)
+            if not arg:
+                continue
+            path = resolve(directory, arg)
+            if opt == "-I":
+                includes.append(path)
+            elif opt in ("-include", "-imacros") and os.path.isfile(path):
+                forced.append(path)
+    for path in forced:
+        text = read_text(path)
+        if macro_on(text, "CONFIG_WOLFMQTT_TLS"):
+            header_tls = True
+        if macro_on(text, "ENABLE_MQTT_CURL"):
+            header_curl = True
+        rel = quoted_define(text, "CONFIG_WOLFMQTT_SETTINGS_FILE")
+        if rel:
+            candidates = [os.path.join(inc, rel) for inc in includes]
+            candidates.append(os.path.join(root, "zephyr", rel))
+            candidates.append(os.path.join(root, rel))
+            for cand in candidates:
+                if os.path.isfile(cand):
+                    note_header(cand, mqtt_settings(cand))
                     break
-        if settings:
-            break
+        note_header(path, mqtt_settings(path))
     if not settings:
         seen = set()
-        for _src, entry in entries:
-            directory = entry.get("directory") or root
-            for opt, arg in mod._options(entry):
-                if opt != "-I" or not arg:
-                    continue
-                inc = resolve(directory, arg)
-                if inc in seen or inc.startswith(("/usr", "/Library", "/Applications")):
-                    continue
-                seen.add(inc)
-                for base in ("user_settings.h", "wolfSSL.I-CUBE-wolfMQTT_conf.h"):
-                    path = os.path.join(inc, base)
-                    if os.path.isfile(path) and mqtt_settings(path):
-                        settings = os.path.abspath(path)
-                        break
+        for inc in includes:
+            if inc in seen or inc.startswith(("/usr", "/Library", "/Applications")):
+                continue
+            seen.add(inc)
+            for base in ("user_settings.h", "wolfSSL.I-CUBE-wolfMQTT_conf.h"):
+                note_header(os.path.join(inc, base), mqtt_settings(os.path.join(inc, base)))
                 if settings:
                     break
-            if settings:
-                break
 
-dep = "yes" if tls_from_flags(flags) else "no"
-tls_header = caller_header or settings
-if tls_header and dep == "no":
-    try:
-        text = open(tls_header, encoding="utf-8", errors="replace").read()
-    except OSError:
-        text = ""
-    for line in text.splitlines():
-        parts = line.split("/*", 1)[0].strip().split()
-        if len(parts) >= 2 and parts[0] == "#define" and parts[1] == "ENABLE_MQTT_TLS":
-            dep = "yes"
-            break
+if caller_header:
+    note_header(caller_header, True)
+
+tls = flag_on(flags, "ENABLE_MQTT_TLS") or header_tls
+curl = flag_on(flags, "ENABLE_MQTT_CURL") or header_curl
+dep = "yes" if tls and not curl else "no"
 
 if caller_cfg:
     write("caller", "", dep)
@@ -222,7 +301,7 @@ PY
             optfile=$path
             set -- --options-h "$optfile" "$@"
         elif [ "$mode" = user ]; then
-            set -- --user-settings "$path" --hostcc cc "$@"
+            set -- --user-settings "$path" --hostcc "$(resolve_hostcc "$@")" "$@"
         fi
         set -- --dep-wolfssl "$dep" "$@"
     fi
@@ -306,8 +385,18 @@ def mqtt_settings(path):
         return False
     return "WOLFMQTT" in text or "ENABLE_MQTT" in text
 
+def macro_on(text, name):
+    for raw in text.splitlines():
+        line = raw.split("/*", 1)[0].split("//", 1)[0].strip()
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "#define" and parts[1] == name:
+            val = parts[2] if len(parts) >= 3 else ""
+            return val.strip().strip('"') not in ("0", "n")
+    return False
+
 db = json.load(open(compdb, encoding="utf-8"))
 tls = False
+curl = False
 seen = set()
 for entry in db:
     directory = entry.get("directory") or root
@@ -332,11 +421,19 @@ for entry in db:
                 tok = "-D"
             elif tok == "-UENABLE_MQTT_TLS":
                 tls = False
+            elif tok == "-UENABLE_MQTT_CURL":
+                curl = False
             i += 1
-        if tok == "-D" and arg is not None and arg.split("=", 1)[0] == "ENABLE_MQTT_TLS":
-            tls = True
+        if tok == "-D" and arg is not None:
+            name = arg.split("=", 1)[0]
+            if name == "ENABLE_MQTT_TLS":
+                tls = True
+            elif name == "ENABLE_MQTT_CURL":
+                curl = True
         elif tok == "-U" and arg == "ENABLE_MQTT_TLS":
             tls = False
+        elif tok == "-U" and arg == "ENABLE_MQTT_CURL":
+            curl = False
         elif tok == "-I" and arg:
             inc = arg if os.path.isabs(arg) else os.path.join(directory, arg)
             includes.append(inc)
@@ -359,17 +456,18 @@ for entry in db:
             break
 
 if dep != "keep":
-    dep = "yes" if tls else "no"
-    if settings and dep == "no":
+    if settings:
         try:
             text = open(settings, encoding="utf-8", errors="replace").read()
         except OSError:
             text = ""
-        for line in text.splitlines():
-            parts = line.split("/*", 1)[0].strip().split()
-            if len(parts) >= 2 and parts[0] == "#define" and parts[1] == "ENABLE_MQTT_TLS":
-                dep = "yes"
-                break
+        if macro_on(text, "ENABLE_MQTT_TLS"):
+            tls = True
+        if macro_on(text, "ENABLE_MQTT_CURL"):
+            curl = True
+    # ENABLE_MQTT_CURL keeps ENABLE_MQTT_TLS and links libcurl. That
+    # configuration references no wolfSSL symbol.
+    dep = "yes" if tls and not curl else "no"
 write(dep, settings)
 PY
     dep=$(sed -n '1p' "$state")
@@ -392,7 +490,7 @@ PY
         --license-override GPL-3.0-or-later \
         --supplier "wolfSSL Inc." \
         --root "$ROOT" \
-        --include 'src/mqtt_(client|packet|socket|sn_client|sn_packet)\.c$' \
+        --include '(^|/)src/mqtt_[^/]+\.c$' \
         "$@"
     ;;
 visual-studio)
@@ -406,14 +504,35 @@ $ROOT/src/mqtt_socket.c
 $ROOT/src/mqtt_sn_client.c
 $ROOT/src/mqtt_sn_packet.c
 EOF
-    # Preprocess wolfmqtt/vs_settings.h with the host compiler. -D_WIN32
-    # selects the template. HAVE_CONFIG_H stays unset, so the template body
-    # is visible. WOLFMQTT_PROPERTY_CB sits inside #ifdef WOLFMQTT_V5 and
-    # is recorded only after the preprocessor runs.
+    # Preprocess wolfmqtt/vs_settings.h with the same compiler the driver
+    # uses. -D_WIN32 selects the template. HAVE_CONFIG_H stays unset, so
+    # the template body is visible. WOLFMQTT_PROPERTY_CB sits inside
+    # #ifdef WOLFMQTT_V5 and is recorded only after the preprocessor runs.
+    # The stock template defines ENABLE_MQTT_TLS. A missing compiler must
+    # not record that dependency as absent.
+    hostcc=$(resolve_hostcc "$@")
+    probe=$(mktemp)
     dep=no
-    if cc -D_WIN32 -dM -E -I"$ROOT" -include "$ROOT/wolfmqtt/vs_settings.h" \
-            -x c /dev/null | grep -q '^#define ENABLE_MQTT_TLS'; then
-        dep=yes
+    curl=no
+    if "$hostcc" -D_WIN32 -dM -E -I"$ROOT" -include "$ROOT/wolfmqtt/vs_settings.h" \
+            -x c /dev/null >"$probe" 2>/dev/null; then
+        if grep -E -q '^#define ENABLE_MQTT_TLS( |$)' "$probe"; then
+            dep=yes
+        fi
+        if grep -E -q '^#define ENABLE_MQTT_CURL( |$)' "$probe"; then
+            curl=yes
+        fi
+    else
+        if header_enables_tls "$ROOT/wolfmqtt/vs_settings.h"; then
+            dep=yes
+        fi
+        if header_defines "$ROOT/wolfmqtt/vs_settings.h" ENABLE_MQTT_CURL; then
+            curl=yes
+        fi
+    fi
+    rm -f "$probe"
+    if [ "$curl" = yes ]; then
+        dep=no
     fi
     "$DRIVER" \
         --name wolfmqtt \
@@ -428,6 +547,7 @@ EOF
         --include-dir "$ROOT" \
         --srcs-file "$srcs" \
         --dep-wolfssl "$dep" \
+        --hostcc "$hostcc" \
         "$@"
     ;;
 arduino)
@@ -453,7 +573,8 @@ arduino)
         exit 2
     fi
     dep=no
-    if header_enables_tls "$options_h"; then
+    if header_enables_tls "$options_h" && \
+            ! header_defines "$options_h" ENABLE_MQTT_CURL; then
         dep=yes
     fi
     srcs=$(mktemp)
