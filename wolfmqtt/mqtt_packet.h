@@ -59,12 +59,9 @@
 #endif
 
 /* WOLFMQTT_NO_UTF8_VALIDATION
- *   Define to disable RFC 3629 UTF-8 well-formedness validation on the
- *   encode side (MqttEncode_Utf8Ok). Decode-side validation in
- *   MqttDecode_String is mandatory per [MQTT-1.5.3-1] and cannot be
- *   disabled. The independent embedded-NUL check ([MQTT-1.5.3-2]) also
- *   remains active either way because it also guards downstream
- *   C-string handling. */
+ *   No longer has any effect. [MQTT-1.5.3-1] requires every MQTT UTF-8
+ *   Encoded String to be well-formed, so RFC 3629 validation is always
+ *   applied on both the encode and decode sides. */
 
 #ifdef WOLFMQTT_V5
 
@@ -844,7 +841,11 @@ WOLFMQTT_API int MqttEncode_Num(byte *buf, word16 len);
 WOLFMQTT_LOCAL int MqttDecode_Int(byte* buf, word32* len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_Int(byte* buf, word32 len);
 
-WOLFMQTT_LOCAL int MqttDecode_String(byte *buf, const char **pstr,
+/* Decode an MQTT UTF-8 Encoded String at buf (2-byte length, then the
+ * bytes), rejecting ill-formed UTF-8 and U+0000 [MQTT-1.5.3-1]/[MQTT-1.5.3-2].
+ * Returns the bytes consumed or a negative MQTT_CODE_ERROR_*. Exported so the
+ * broker can validate strings the packet decoders do not keep. */
+WOLFMQTT_API int MqttDecode_String(byte *buf, const char **pstr,
     word16 *pstr_len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_String(byte *buf, const char *str);
 

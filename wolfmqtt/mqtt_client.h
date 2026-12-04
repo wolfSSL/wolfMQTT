@@ -132,8 +132,11 @@ struct _MqttClient;
                             name / len is provided and valid.
  *  \param      msg_done    If non-zero value then we have received the entire
                             message and payload.
- *  \return     MQTT_CODE_SUCCESS to remain connected (other values will cause
-                net disconnect - see enum MqttPacketResponseCodes)
+ *  \return     MQTT_CODE_SUCCESS to continue. Any other value is returned
+                to the caller of MqttClient_WaitMessage, and the connected
+                flag is cleared if payload bytes remain unread. The library
+                does not close the transport; the application must call
+                MqttClient_NetDisconnect (see enum MqttPacketResponseCodes)
  */
 typedef int (*MqttMsgCb)(struct _MqttClient *client, MqttMessage *message,
     byte msg_new, byte msg_done);
@@ -216,7 +219,13 @@ enum MqttClientFlags {
      * Clean Start = 1 ([MQTT-3.2.2-4]). Off by default: Session State lives
      * only in memory, so a restarted client always lacks it. Needs a build
      * that tracks the Session ClientId (session replay or QoS 2). */
-    MQTT_CLIENT_FLAG_STRICT_SESSION = 0x01 << 13
+    MQTT_CLIENT_FLAG_STRICT_SESSION = 0x01 << 13,
+    /* The receive stream lost its packet framing (or a fatal protocol error
+     * ended the connection), so unread bytes may sit mid-packet. Reads and
+     * sends are refused with MQTT_CODE_ERROR_NETWORK until a new transport
+     * is opened. Managed by the library - cleared by MqttSocket_Connect and
+     * MqttSocket_Disconnect. */
+    MQTT_CLIENT_FLAG_STREAM_LOST = 0x01 << 14
 };
 /*! \brief      Sets flags in the MqttClient structure. To be used from
                 the application before calling MqttClient_NetConnect.
@@ -610,6 +619,20 @@ typedef struct _MqttClient {
      * instead of a non-owner scrubbing its frame and unlocking its lockSend. */
     byte replay_cancel;
 #endif
+    /* Request object for MqttClient_Ping. Separate from msg, which every
+     * read resets, because its pending response stays linked while waiting. */
+    MqttPing ping;
+#ifndef WOLFMQTT_NO_TIME
+    /* WOLFMQTT_GET_TIME_S() when the auto keep-alive PINGREQ was sent */
+    word32 keep_alive_ping_sent;
+#endif
+#ifdef WOLFMQTT_MULTITHREAD
+    /* Under lockClient: threads inside MqttClient_Ping, and set while a
+     * connect or disconnect cancels the ping object, which MqttClient_Ping
+     * then refuses to start or resume. */
+    word16 ping_calls;
+    byte   ping_cancelling;
+#endif
 } MqttClient;
 
 #ifdef WOLFMQTT_SN
@@ -662,7 +685,8 @@ WOLFMQTT_API void MqttClient_DeInit(MqttClient *client);
 #ifdef WOLFMQTT_DISCONNECT_CB
 /*! \brief      Sets a disconnect callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      discb       Pointer to disconnect callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -677,7 +701,8 @@ WOLFMQTT_API int MqttClient_SetDisconnectCallback(
 #ifdef WOLFMQTT_PROPERTY_CB
 /*! \brief      Sets a property callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      propCb      Pointer to property callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -740,6 +765,9 @@ WOLFMQTT_API int MqttClient_Connect(
                 MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
+                MQTT_CODE_ERROR_BAD_ARG for a v5 QoS>0 PUBLISH on a persistent
+                Session that carries a Topic Alias without a Topic Name (it
+                could not be re-sent after a reconnect [MQTT-4.4.0-1]),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
     \sa         MqttClient_Publish_WriteOnly
     \sa         MqttClient_Publish_ex

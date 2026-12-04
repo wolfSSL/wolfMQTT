@@ -466,11 +466,8 @@ int MqttSocket_Peek(MqttClient *client, byte* buf, int buf_len, int timeout_ms)
         return MQTT_CODE_ERROR_BAD_ARG;
     }
 
-    /* check for buffer position overflow */
-    if (client->read.pos >= buf_len) {
-        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-    }
-
+    /* A peek always fills buf from offset 0 and starts a new packet, so
+     * read.pos does not bound it; it is reset below. */
     rc = client->net->peek(client->net->context, buf, buf_len, timeout_ms);
     if (rc > 0) {
     #ifdef WOLFMQTT_DEBUG_SOCKET
@@ -522,7 +519,8 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_CONNECT_SENT |
              MQTT_CLIENT_FLAG_DISCONNECT_SENT |
-             MQTT_CLIENT_FLAG_AUTH_PENDING),
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST),
             MQTT_CLIENT_FLAG_IS_CONNECTED);
     }
 
@@ -651,8 +649,11 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
         MqttClient_Flags(client, 0, MQTT_CLIENT_FLAG_IS_TLS);
         rc = wolfSSL_connect(client->tls.ssl);
         if (rc != WOLFSSL_SUCCESS) {
+            /* Keep IS_TLS while the handshake is only paused (WANT_READ or
+             * WANT_WRITE) so nothing written meanwhile goes out in plaintext
+             * on the connected socket. A hard failure clears it in
+             * MqttSocket_Disconnect below. */
             rc = MQTT_CODE_ERROR_TLS_CONNECT;
-            MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_TLS, 0);
             goto exit;
         }
 
@@ -744,7 +745,8 @@ int MqttSocket_Disconnect(MqttClient *client)
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT |
              MQTT_CLIENT_FLAG_DISCONNECT_SENT |
-             MQTT_CLIENT_FLAG_AUTH_PENDING), 0);
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST), 0);
 
     #ifdef ENABLE_MQTT_CURL
         if (client->curl_initialized) {

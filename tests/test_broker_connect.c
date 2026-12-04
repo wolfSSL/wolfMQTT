@@ -1731,6 +1731,59 @@ TEST(connect_auth_pass_only_start_rejected)
     MqttBroker_Free(&broker);
 }
 
+#ifdef ENABLE_MQTT_WEBSOCKET
+/* A WSS client CA without a server certificate and key would otherwise start
+ * a plaintext WebSocket listener with no client authentication at all. */
+TEST(broker_start_ws_ca_without_cert_rejected)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    broker.use_websocket = 1;
+    broker.ws_port = (word16)(broker.port + 1);
+    broker.ws_tls_ca = "ca-cert.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    broker.ws_tls_cert = "server-cert.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    MqttBroker_Free(&broker);
+}
+
+/* The WSS server certificate and private key are a pair: with only one, the
+ * WebSocket listener would start in plaintext and ignore the other. */
+TEST(broker_start_ws_cert_without_key_rejected)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    broker.use_websocket = 1;
+    broker.ws_port = (word16)(broker.port + 1);
+    broker.ws_tls_key = "server-key.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    broker.ws_tls_key = NULL;
+    broker.ws_tls_cert = "server-cert.pem";
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, MqttBroker_Start(&broker));
+    ASSERT_EQ(0, g_listen_count);
+    ASSERT_TRUE(broker.ws_ctx == NULL);
+
+    MqttBroker_Free(&broker);
+}
+#endif /* ENABLE_MQTT_WEBSOCKET */
+
 #ifdef ENABLE_MQTT_TLS
 TEST(broker_start_partial_listener_failure_cleans_up)
 {
@@ -2130,6 +2183,83 @@ TEST(broker_publish_scrubs_topic_copy)
 }
 #endif
 
+#if defined(WOLFMQTT_BROKER_PERSIST) && !defined(WOLFMQTT_STATIC_MEMORY)
+/* Each subscription keeps its own heap copy of the subscriber's ClientId.
+ * Like BrokerSubs_FreeAll, the per-operation teardown paths must wipe it
+ * before freeing. ClientId "subscriberZ" (11 bytes + NUL = 12) is the first
+ * 12-byte allocation after CONNECT: the subscription's copy. */
+static int broker_sub_client_id_scrub_run(int unsubscribe)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    size_t i;
+    int seen;
+    int zeroed = 1;
+    static const byte connect[] = {
+        0x10, 0x17, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x0B,
+        's', 'u', 'b', 's', 'c', 'r', 'i', 'b', 'e', 'r', 'Z'
+    };
+    /* SUBSCRIBE packet id 1, filter "f", QoS 0 */
+    static const byte subscribe_f[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'f', 0x00
+    };
+    /* UNSUBSCRIBE packet id 2, filter "f" */
+    static const byte unsubscribe_f[] = {
+        0xA2, 0x05, 0x00, 0x02, 0x00, 0x01, 'f'
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect, sizeof(connect));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    broker_test_capture_free(11 + 1);
+    mock_client_input_append(0, subscribe_f, sizeof(subscribe_f));
+    if (unsubscribe) {
+        mock_client_input_append(0, unsubscribe_f, sizeof(unsubscribe_f));
+    }
+    else {
+        mock_client_input_append(0, disconnect, sizeof(disconnect));
+    }
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    seen = g_capture_free_seen;
+    for (i = 0; i < g_capture_freed_len; i++) {
+        if (g_capture_freed[i] != 0) {
+            zeroed = 0;
+        }
+    }
+    broker_test_disable_free_capture();
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+
+    if (!seen) {
+        return -2;
+    }
+    return zeroed;
+}
+
+TEST(broker_unsubscribe_scrubs_sub_client_id)
+{
+    ASSERT_EQ(1, broker_sub_client_id_scrub_run(1));
+}
+
+TEST(broker_clean_session_close_scrubs_sub_client_id)
+{
+    ASSERT_EQ(1, broker_sub_client_id_scrub_run(0));
+}
+#endif
+
 #if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
 /* A packet rejected with a reason-coded DISCONNECT may carry sensitive data
  * (e.g. a PUBLISH payload). While that DISCONNECT write is deferred the client
@@ -2381,6 +2511,149 @@ TEST(broker_v311_client_dollar_topic_publish_closes)
 #endif
 
 #ifdef WOLFMQTT_BROKER_WILDCARDS
+/* Independent reference matcher for the cases below: split both strings on
+ * '/' and compare level by level (MQTT 3.1.1 sections 4.7.1.2 and 4.7.1.3).
+ * '#' matches its parent level and any number of child levels; '+' matches
+ * exactly one level, which may be empty. Topics here never start with '$'. */
+#define REF_MAX_LEVELS 8
+static int ref_split(const char* s, const char** lv, int* ln)
+{
+    int n = 0;
+    const char* start = s;
+
+    for (;;) {
+        if (*s == '/' || *s == '\0') {
+            if (n >= REF_MAX_LEVELS) {
+                return -1;
+            }
+            lv[n] = start;
+            ln[n] = (int)(s - start);
+            n++;
+            if (*s == '\0') {
+                break;
+            }
+            start = s + 1;
+        }
+        s++;
+    }
+    return n;
+}
+
+static int ref_topic_match(const char* filter, const char* topic)
+{
+    const char* fl[REF_MAX_LEVELS];
+    const char* tl[REF_MAX_LEVELS];
+    int fn[REF_MAX_LEVELS];
+    int tn[REF_MAX_LEVELS];
+    int fc = ref_split(filter, fl, fn);
+    int tc = ref_split(topic, tl, tn);
+    int i;
+
+    if (fc < 0 || tc < 0) {
+        return -1;
+    }
+    for (i = 0; i < fc; i++) {
+        if (fn[i] == 1 && fl[i][0] == '#') {
+            return 1;
+        }
+        if (i >= tc) {
+            return 0;
+        }
+        if (fn[i] == 1 && fl[i][0] == '+') {
+            continue;
+        }
+        if (fn[i] != tn[i] || XMEMCMP(fl[i], tl[i], (size_t)fn[i]) != 0) {
+            return 0;
+        }
+    }
+    return (fc == tc);
+}
+
+/* Append src to the NUL-terminated dst of capacity cap, truncating. */
+static void ref_append(char* dst, size_t cap, const char* src)
+{
+    size_t len = XSTRLEN(dst);
+
+    while (*src != '\0' && len + 1 < cap) {
+        dst[len++] = *src++;
+    }
+    dst[len] = '\0';
+}
+
+/* Adding a trailing "/#" never removes a match, and '+' may match an empty
+ * last level. Fixed vectors from MQTT 3.1.1 sections 4.7.1.2 and 4.7.1.3,
+ * then every filter of up to three levels from {"a", "", "+"} (with and
+ * without "/#") against every non-empty topic of up to three levels from
+ * {"a", "b", ""}, compared with the reference matcher above. */
+TEST(broker_topic_match_plus_then_hash_matches_empty_level)
+{
+    static const char* flv[] = { "a", "", "+" };
+    static const char* tlv[] = { "a", "b", "" };
+    char filter[32];
+    char topic[32];
+    int nf, nt, fi, ti, hash, k, idx;
+    int ref;
+
+    ASSERT_EQ(1, BrokerTopicMatch("a/+", "a/"));
+    ASSERT_EQ(1, BrokerTopicMatch("a/+/#", "a/"));
+    ASSERT_EQ(1, BrokerTopicMatch("a/+/+/#", "a//"));
+    ASSERT_EQ(1, BrokerTopicMatch("+/+/#", "a/"));
+    ASSERT_EQ(0, BrokerTopicMatch("a/+/#", "a"));
+    ASSERT_EQ(0, BrokerTopicMatch("a/+", "a"));
+    ASSERT_EQ(1, BrokerTopicMatch("sport/tennis/player1/#",
+        "sport/tennis/player1"));
+
+    for (nf = 1; nf <= 3; nf++) {
+        for (fi = 0; fi < 27; fi++) {
+            if (nf < 3 && fi >= (nf == 1 ? 3 : 9)) {
+                continue;
+            }
+            for (hash = 0; hash <= 1; hash++) {
+                filter[0] = '\0';
+                idx = fi;
+                for (k = 0; k < nf; k++) {
+                    if (k > 0) {
+                        ref_append(filter, sizeof(filter), "/");
+                    }
+                    ref_append(filter, sizeof(filter), flv[idx % 3]);
+                    idx /= 3;
+                }
+                if (hash) {
+                    ref_append(filter, sizeof(filter), "/#");
+                }
+                for (nt = 1; nt <= 3; nt++) {
+                    for (ti = 0; ti < 27; ti++) {
+                        if (nt < 3 && ti >= (nt == 1 ? 3 : 9)) {
+                            continue;
+                        }
+                        topic[0] = '\0';
+                        idx = ti;
+                        for (k = 0; k < nt; k++) {
+                            if (k > 0) {
+                                ref_append(topic, sizeof(topic), "/");
+                            }
+                            ref_append(topic, sizeof(topic), tlv[idx % 3]);
+                            idx /= 3;
+                        }
+                        /* [MQTT-4.7.3-1] Topic Names and Topic Filters
+                         * are at least one character long. */
+                        if (topic[0] == '\0' || filter[0] == '\0') {
+                            continue;
+                        }
+                        ref = ref_topic_match(filter, topic);
+                        ASSERT_TRUE(ref >= 0);
+                        if (BrokerTopicMatch(filter, topic) != ref) {
+                            PRINTF("filter \"%s\" topic \"%s\": expected %d",
+                                filter, topic, ref);
+                        }
+                        ASSERT_EQ(ref, BrokerTopicMatch(filter, topic));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /* [MQTT-4.7.2-1] A Topic Filter starting with a wildcard must not match a
  * Topic Name starting with '$'; a filter that names the '$' level still does.
  * Clients cannot produce such a message (the broker refuses $ Topic Names on
@@ -2528,6 +2801,669 @@ TEST(broker_v5_subscription_identifier_not_supported)
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
+}
+#endif
+
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+static int pending_will_count(MqttBroker* broker)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        n += broker->pending_wills[i].in_use ? 1 : 0;
+    }
+#else
+    BrokerPendingWill* pw;
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        n++;
+    }
+#endif
+    return n;
+}
+
+/* [MQTT-3.1.2-8] A delayed Will may only be published once its Will Delay
+ * Interval has passed or its Session has ended. With every pending-Will slot
+ * taken, a new CONNECT carrying a delayed Will is refused with CONNACK 0x97
+ * (Quota exceeded, MQTT 5.0 section 3.2.2.2) rather than accepted with a Will
+ * that would have to be published early. Wire: v5 CONNECT, Will Flag and
+ * Clean Start, Session Expiry 300, ClientId "W<n>", Will Delay 60, Will Topic
+ * "w", Will Payload "x". */
+TEST(connect_v5_delayed_will_refused_when_pending_pool_full)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int k;
+    int i;
+    byte connect[34] = {
+        0x10, 0x20, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x02, 'W', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(BROKER_MAX_PENDING_WILLS + 1);
+
+    /* Hand out one connection per phase so none is accepted early while
+     * the dynamic test build's client cap is still full. */
+    for (k = 0; k < BROKER_MAX_PENDING_WILLS; k++) {
+        g_clients_active = k + 1;
+        connect[21] = (byte)('0' + k);
+        mock_client_input_append(k, connect, sizeof(connect));
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_EQ(0x20, g_clients[k].out_buf[0]);
+        ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+        g_clients[k].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_TRUE(g_clients[k].closed);
+    }
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    g_clients_active = BROKER_MAX_PENDING_WILLS + 1;
+    connect[21] = '9';
+    mock_client_input_append(BROKER_MAX_PENDING_WILLS, connect,
+        sizeof(connect));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[BROKER_MAX_PENDING_WILLS].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[BROKER_MAX_PENDING_WILLS].out_buf[0]);
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
+        g_clients[BROKER_MAX_PENDING_WILLS].out_buf[3]);
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+#ifdef WOLFMQTT_STATIC_MEMORY
+    /* The refused CONNECT has no Session, so it must not hold a static
+     * Session slot that later CONNECTs would find full. */
+    for (i = 0; i < BROKER_MAX_STATIC_ORPHAN_SESSIONS; i++) {
+        ASSERT_FALSE(broker.static_orphans[i].in_use &&
+            XSTRCMP(broker.static_orphans[i].client_id, "W9") == 0);
+    }
+#endif
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* MQTT 5.0 section 3.1.3.2.2: the Will is published at the earlier of its Will
+ * Delay and the end of the Session. With Session Expiry 0 the Session ends
+ * when the connection does ([MQTT-3.1.2-8]), and a DISCONNECT cannot raise it
+ * from 0 (MQTT 5.0 section 3.14.2.2.2), so the Will is due at close and needs
+ * no pending-Will slot: a full pool must not refuse the CONNECT. Wire: v5
+ * CONNECT, Will Flag and Clean Start, no Session Expiry (0), ClientId "Z0",
+ * Will Delay 60, Will Topic "w", Will Payload "x". */
+TEST(connect_v5_delayed_will_zero_expiry_needs_no_pending_slot)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int k;
+    int i;
+    byte connect[34] = {
+        0x10, 0x20, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x02, 'W', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+    static const byte connect_zero[29] = {
+        0x10, 0x1B, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x00,
+        0x00, 0x02, 'Z', '0',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x01, 'w',
+        0x00, 0x01, 'x'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(BROKER_MAX_PENDING_WILLS + 1);
+
+    for (k = 0; k < BROKER_MAX_PENDING_WILLS; k++) {
+        g_clients_active = k + 1;
+        connect[21] = (byte)('0' + k);
+        mock_client_input_append(k, connect, sizeof(connect));
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+        g_clients[k].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        ASSERT_TRUE(g_clients[k].closed);
+    }
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    k = BROKER_MAX_PENDING_WILLS;
+    g_clients_active = k + 1;
+    mock_client_input_append(k, connect_zero, sizeof(connect_zero));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[k].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[k].out_buf[0]);
+    ASSERT_EQ(MQTT_REASON_SUCCESS, g_clients[k].out_buf[3]);
+
+    /* Its abnormal close publishes the Will at once, not into the pool. */
+    g_clients[k].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[k].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[k].closed);
+    ASSERT_EQ(BROKER_MAX_PENDING_WILLS, pending_will_count(&broker));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 && WOLFMQTT_BROKER_WILL */
+
+#ifdef WOLFMQTT_V5
+/* Return 1 if needle (nlen bytes) occurs in the first hlen bytes of hay. */
+static int out_contains(const byte* hay, size_t hlen, const byte* needle,
+    size_t nlen)
+{
+    size_t i;
+
+    for (i = 0; i + nlen <= hlen; i++) {
+        if (XMEMCMP(hay + i, needle, nlen) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* [MQTT-3.8.3-3] With No Local set, the Server MUST NOT forward Application
+ * Messages to a connection with the ClientID of the publishing connection.
+ * A subscribes to "x" with No Local, B without it; A's PUBLISH reaches B but
+ * not A, and B's PUBLISH reaches A. Wire: v5 SUBSCRIBE options byte 0x04
+ * (No Local, QoS 0); v5 PUBLISH QoS 0 "x", no properties, payload "a"/"b". */
+TEST(broker_v5_no_local_not_forwarded_to_publisher)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    size_t a_mark;
+    static const byte connect_a[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'A'
+    };
+    static const byte connect_b[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'B'
+    };
+    static const byte subscribe_x_nl[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x04
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x00
+    };
+    static const byte publish_a[] = { 0x30, 0x05, 0x00, 0x01, 'x', 0x00, 'a' };
+    static const byte publish_b[] = { 0x30, 0x05, 0x00, 0x01, 'x', 0x00, 'b' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_a, sizeof(connect_a));
+    mock_client_input_append(0, subscribe_x_nl, sizeof(subscribe_x_nl));
+    mock_client_input_append(1, connect_b, sizeof(connect_b));
+    mock_client_input_append(1, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    a_mark = g_clients[0].out_len;
+
+    mock_client_input_append(0, publish_a, sizeof(publish_a));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf + a_mark,
+        g_clients[0].out_len - a_mark, MQTT_PACKET_TYPE_PUBLISH));
+    ASSERT_TRUE(out_contains(g_clients[1].out_buf, g_clients[1].out_len,
+        publish_a, sizeof(publish_a)));
+
+    mock_client_input_append(1, publish_b, sizeof(publish_b));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(out_contains(g_clients[0].out_buf, g_clients[0].out_len,
+        publish_b, sizeof(publish_b)));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+#ifdef WOLFMQTT_BROKER_WILL
+/* S subscribes to "lwt" without No Local. P connects with Clean Start 0,
+ * Session Expiry 300 and a QoS 1 Will "bye" on "lwt" with Will Delay
+ * will_delay, then subscribes to "lwt" with No Local at QoS 1. P's Will is
+ * published by an abnormal close, after which P's ClientID reconnects
+ * (takeover 0), or by P's ClientID connecting while P is still connected
+ * (takeover 1). With plain_too 1 or 2, P also subscribes to "+" at QoS 1
+ * without No Local, before or after its No Local subscription. Reports the PUBLISH packets S got and those the second "P"
+ * connection got. Returns 0, or -1 if the broker could not start. */
+static int no_local_will(byte will_delay, int takeover, int plain_too,
+    int* s_pubs, int* p_pubs)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    /* v5 CONNECT "S", Clean Start 1, no properties */
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    /* v5 SUBSCRIBE id 1, no properties, "lwt", options 0x00 (QoS 0) */
+    static const byte subscribe_s[] = {
+        0x82, 0x09, 0x00, 0x01, 0x00, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT "P": flags 0x0C (Will QoS 1, Will, Clean Start 0),
+     * Keep Alive 60, Session Expiry Interval (0x11) 300, Will Properties
+     * Will Delay Interval (0x18), Will Topic "lwt", Will Payload "bye". */
+    byte connect_p[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x0C, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x00,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+    /* v5 SUBSCRIBE id 1, no properties, "lwt", options 0x05 (No Local,
+     * QoS 1) */
+    static const byte subscribe_p[] = {
+        0x82, 0x09, 0x00, 0x01, 0x00, 0x00, 0x03, 'l', 'w', 't', 0x05
+    };
+    /* v5 SUBSCRIBE id 2, no properties, "+", options 0x01 (QoS 1) */
+    static const byte subscribe_p_plain[] = {
+        0x82, 0x07, 0x00, 0x02, 0x00, 0x00, 0x01, '+', 0x01
+    };
+    /* v5 CONNECT "P", Clean Start 0, Session Expiry Interval 300, no Will */
+    static const byte reconnect_p[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P'
+    };
+
+    connect_p[26] = will_delay;
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    if (MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        MqttBroker_Free(&broker);
+        return -1;
+    }
+    reset_mock_clients(3);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_s, sizeof(subscribe_s));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    if (plain_too == 1) {
+        mock_client_input_append(1, subscribe_p_plain,
+            sizeof(subscribe_p_plain));
+    }
+    mock_client_input_append(1, subscribe_p, sizeof(subscribe_p));
+    if (plain_too == 2) {
+        mock_client_input_append(1, subscribe_p_plain,
+            sizeof(subscribe_p_plain));
+    }
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    if (!takeover) {
+        g_clients[1].read_err = 1;
+        for (i = 0; i < 4 && !g_clients[1].closed; i++) {
+            MqttBroker_Step(&broker);
+        }
+        g_broker_time_s = 100 + will_delay + 1;
+        for (i = 0; i < 4; i++) {
+            MqttBroker_Step(&broker);
+        }
+    }
+    mock_client_input_append(2, reconnect_p, sizeof(reconnect_p));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    *s_pubs = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+    *p_pubs = count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return 0;
+}
+
+/* [MQTT-3.8.3-3] The Will is an Application Message published for P's
+ * ClientID, so P's own No Local subscription must not be given it, not even
+ * queued in P's offline Session for when it resumes. */
+TEST(broker_v5_no_local_skips_own_immediate_will)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(0, 0, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* [MQTT-3.8.3-3] As above for a Will published after its Will Delay
+ * Interval, when only the pending Will still names its ClientID. */
+TEST(broker_v5_no_local_skips_own_delayed_will)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(2, 0, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* [MQTT-3.8.3-3] A takeover publishes the old connection's Will while the
+ * new connection has the same ClientID; that connection must not get it. */
+TEST(broker_v5_no_local_skips_own_will_on_takeover)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+
+    ASSERT_EQ(0, no_local_will(0, 1, 0, &s_pubs, &p_pubs));
+    ASSERT_EQ(1, s_pubs);
+    ASSERT_EQ(0, p_pubs);
+}
+
+/* An offline Session gets one copy for all of its matching subscriptions
+ * [MQTT-3.3.4-2]. A No Local subscription that is skipped for the Will must
+ * not stand in for that copy: P's "+" subscription still queues the delayed
+ * Will once, delivered when P resumes, whichever was subscribed first. */
+TEST(broker_v5_no_local_will_still_queued_by_other_sub)
+{
+    int s_pubs = -1;
+    int p_pubs = -1;
+    int order;
+
+    for (order = 1; order <= 2; order++) {
+        ASSERT_EQ(0, no_local_will(2, 0, order, &s_pubs, &p_pubs));
+        ASSERT_EQ(1, s_pubs);
+        ASSERT_EQ(1, p_pubs);
+    }
+}
+#endif /* WOLFMQTT_BROKER_WILL */
+
+/* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] A forwarded PUBLISH carries RETAIN 0
+ * unless the subscription set Retain As Published, in which case it carries
+ * the RETAIN flag it was received with. S subscribes to "r" with Retain As
+ * Published (options 0x08), T without it; P publishes RETAIN 1. S must get
+ * 0x31 ..., T 0x30 .... */
+TEST(broker_v5_retain_as_published_forwards_retain_flag)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    size_t s_mark;
+    size_t t_mark;
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte connect_t[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'T'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x08
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x00
+    };
+    static const byte publish_r[] = { 0x31, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+    static const byte fwd_retain[] = { 0x31, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+    static const byte fwd_plain[] = { 0x30, 0x05, 0x00, 0x01, 'r', 0x00, 'p' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_t, sizeof(connect_t));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    mock_client_input_append(2, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    s_mark = g_clients[0].out_len;
+    t_mark = g_clients[1].out_len;
+
+    mock_client_input_append(2, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(out_contains(g_clients[0].out_buf + s_mark,
+        g_clients[0].out_len - s_mark, fwd_retain, sizeof(fwd_retain)));
+    ASSERT_TRUE(out_contains(g_clients[1].out_buf + t_mark,
+        g_clients[1].out_len - t_mark, fwd_plain, sizeof(fwd_plain)));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* Count the PUBLISH packets in buf, and through *retained those with RETAIN. */
+static int count_publish_retain(const byte* buf, size_t len, int* retained)
+{
+    size_t pos = 0;
+    size_t remain;
+    size_t mult;
+    size_t hdr_len;
+    int vbi_complete;
+    int count = 0;
+
+    *retained = 0;
+    while (pos < len) {
+        remain = 0;
+        mult = 1;
+        hdr_len = 1;
+        vbi_complete = 0;
+        while (pos + hdr_len < len && hdr_len <= 5) {
+            byte b = buf[pos + hdr_len];
+            remain += (size_t)(b & 0x7F) * mult;
+            hdr_len++;
+            if ((b & 0x80) == 0) {
+                vbi_complete = 1;
+                break;
+            }
+            mult *= 128;
+        }
+        if (!vbi_complete || remain > len - pos - hdr_len) {
+            break;
+        }
+        if (((buf[pos] >> 4) & 0x0F) == MQTT_PACKET_TYPE_PUBLISH) {
+            count++;
+            if ((buf[pos] & 0x01) != 0) {
+                (*retained)++;
+            }
+        }
+        pos += hdr_len + remain;
+    }
+    return count;
+}
+
+/* MQTT 3.1.1 has no Retain As Published: a Server MUST send RETAIN 0 on a
+ * PUBLISH it forwards because of an established subscription
+ * [MQTT-3.3.1-9]. A v5 Session whose subscription set Retain As Published,
+ * resumed by a v3.1.1 CONNECT, must therefore forward without RETAIN, both
+ * the message queued while offline and a live one. Wire: v5 CONNECT "S",
+ * Clean Start 0, Session Expiry 300; SUBSCRIBE "r" options 0x09 (Retain As
+ * Published, QoS 1); v5 PUBLISH QoS 1 RETAIN "r" packet ids 1 and 2; v3.1.1
+ * CONNECT "S", Clean Session 0. */
+TEST(broker_v311_resume_of_v5_session_drops_retain_as_published)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int publishes;
+    int retained = -1;
+    static const byte connect_s5[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x09
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    byte publish_r[] = {
+        0x33, 0x07, 0x00, 0x01, 'r', 0x00, 0x01, 0x00, 'p'
+    };
+    static const byte connect_s311[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[0].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    /* Queued for the offline Session. */
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_s311, sizeof(connect_s311));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[2].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[2].out_buf[0]);
+    ASSERT_EQ(0x01, g_clients[2].out_buf[2]); /* Session Present */
+
+    /* Live, after the resume. */
+    publish_r[6] = 0x02;
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    publishes = count_publish_retain(g_clients[2].out_buf,
+        g_clients[2].out_len, &retained);
+    ASSERT_EQ(2, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 */
+
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
+/* Store a retained v5 PUBLISH on "r" with Message Expiry 2 at t=100, then
+ * subscribe at t=sub_at and return how many PUBLISH packets arrive. */
+static int retained_expiry_delivered_at(unsigned long sub_at)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int n;
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* v5 PUBLISH QoS 0 RETAIN "r", Properties: Message Expiry Interval 2,
+     * payload "p". Remaining Length 3 + 1 + 5 + 1 = 10. */
+    static const byte publish_r[] = {
+        0x31, 0x0A, 0x00, 0x01, 'r',
+        0x05, 0x02, 0x00, 0x00, 0x00, 0x02,
+        'p'
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    g_clients_active = 1;
+    mock_client_input_append(0, connect_p, sizeof(connect_p));
+    mock_client_input_append(0, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_broker_time_s = sub_at;
+    g_clients_active = 2;
+    mock_client_input_append(1, connect_s, sizeof(connect_s));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    n = count_packets_of_type(g_clients[1].out_buf, g_clients[1].out_len,
+        MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return n;
+}
+
+/* [MQTT-3.3.2-5] A retained message is served until its Message Expiry
+ * Interval has passed. Stored within t=100 with an interval of 2, it has
+ * expired for certain only at t=103 on the whole-second clock. */
+TEST(broker_v5_retained_not_expired_at_interval)
+{
+    ASSERT_EQ(1, retained_expiry_delivered_at(102));
+    ASSERT_EQ(0, retained_expiry_delivered_at(103));
 }
 #endif
 
@@ -2688,6 +3624,84 @@ TEST(broker_v5_retained_deferred_delete_frees_properties)
     ASSERT_EQ(1, broker.retained_count);
     ASSERT_EQ(1, broker_test_watched_frees());
     broker_test_watch_free(NULL);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif
+
+#if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
+    (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
+/* [MQTT-3.3.1-5] a new RETAIN=1 PUBLISH replaces the retained message for its
+ * topic. A replacement whose payload exceeds BROKER_MAX_PAYLOAD_LEN cannot be
+ * stored, but the old message must still not be served in its place. P
+ * retains "a" on "r", then retains a BROKER_MAX_PAYLOAD_LEN + 1 byte payload;
+ * S then subscribes and must not receive the old frame (v3.1.1, RETAIN set
+ * [MQTT-3.3.1-9]): 0x31 0x04 0x00 0x01 'r' 'a'. */
+TEST(broker_retained_oversize_replacement_never_serves_stale)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int vbi_len;
+    size_t pos;
+    size_t n;
+    int found = 0;
+    static byte publish_big[BROKER_MAX_PAYLOAD_LEN + 16];
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* v3.1.1 PUBLISH QoS 0 RETAIN, Topic "r", payload "a" */
+    static const byte publish_a[] = { 0x31, 0x04, 0x00, 0x01, 'r', 'a' };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+
+    /* v3.1.1 PUBLISH QoS 0 RETAIN "r", Remaining Length = 3 (topic) +
+     * BROKER_MAX_PAYLOAD_LEN + 1 (payload of 'b'). */
+    n = 0;
+    publish_big[n++] = 0x31;
+    vbi_len = MqttEncode_Vbi(&publish_big[n],
+        (word32)(3 + BROKER_MAX_PAYLOAD_LEN + 1));
+    ASSERT_TRUE(vbi_len > 0);
+    n += (size_t)vbi_len;
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01; publish_big[n++] = 'r';
+    XMEMSET(&publish_big[n], 'b', BROKER_MAX_PAYLOAD_LEN + 1);
+    n += BROKER_MAX_PAYLOAD_LEN + 1;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(0, publish_a, sizeof(publish_a));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(0, publish_big, n);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    for (pos = 0; pos + sizeof(publish_a) <= g_clients[1].out_len; pos++) {
+        if (XMEMCMP(&g_clients[1].out_buf[pos], publish_a,
+                sizeof(publish_a)) == 0) {
+            found = 1;
+        }
+    }
+    ASSERT_FALSE(found);
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -3040,6 +4054,81 @@ TEST(connect_v5_emptyid_assigned_id_emitted)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
+
+/* Return 1 if the first len bytes of buf are all zero. */
+static int buf_is_zero(const byte* buf, size_t len)
+{
+    size_t i;
+    for (i = 0; i < len; i++) {
+        if (buf[i] != 0) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+/* The CONNACK carrying an Assigned Client Identifier must not stay in the
+ * client's tx_buf once it has been written. */
+TEST(connect_v5_connack_scrubbed_from_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    byte connect[64];
+    size_t connect_len;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    connect_len = build_v5_connect_emptyid(connect, 0x02);
+    reset_mock_state(connect, connect_len);
+    run_broker_one_connect(&broker);
+
+    ASSERT_TRUE(g_out_len >= 8);
+    ASSERT_EQ(MQTT_PROP_ASSIGNED_CLIENT_ID, g_out_buf[5]);
+    ASSERT_NOT_NULL(broker.clients);
+    ASSERT_TRUE(buf_is_zero(broker.clients->tx_buf, g_out_len));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+#if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_NONBLOCK)
+/* Same for a CONNACK whose write was deferred and finished on a later step. */
+TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    byte connect[64];
+    size_t connect_len;
+    int pending_len;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    connect_len = build_v5_connect_emptyid(connect, 0x02);
+    reset_mock_state(connect, connect_len);
+    g_clients[0].write_limit_once = 1;
+    run_broker_one_connect(&broker);
+
+    ASSERT_NOT_NULL(broker.clients);
+    pending_len = broker.clients->connack_pending_len;
+    ASSERT_TRUE(pending_len >= 8);
+
+    (void)MqttBroker_Step(&broker);
+    ASSERT_NOT_NULL(broker.clients);
+    ASSERT_EQ(0, broker.clients->connack_pending_len);
+    ASSERT_EQ((size_t)pending_len, g_out_len);
+    ASSERT_EQ(MQTT_PROP_ASSIGNED_CLIENT_ID, g_out_buf[5]);
+    ASSERT_TRUE(buf_is_zero(broker.clients->tx_buf, (size_t)pending_len));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* !WOLFMQTT_STATIC_MEMORY && WOLFMQTT_NONBLOCK */
 
 /* Build a v5 CONNECT with an empty ClientId and n_props minimal User
  * Properties. Returns the packet length, or 0 if it would not fit in out_sz. */
@@ -4898,6 +5987,1043 @@ TEST(qos2_publish_with_offline_durable_subscriber)
     MqttBroker_Free(&broker);
 }
 
+#if WOLFMQTT_MAX_QOS >= 2
+/* [MQTT-4.3.3-10] / MQTT 3.1.1 section 4.3.3: until PUBREL arrives the
+ * receiver must not deliver a QoS 2 PUBLISH with the same Packet Identifier
+ * again. When a persistent client takes over its own live connection, that
+ * awaiting-PUBREL state moves to the new connection, so the DUP retransmit
+ * is answered with PUBREC but not routed a second time. */
+TEST(qos2_dedup_survives_live_takeover)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte connect_sub[] = {
+        0x10, 0x0F, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x03, 'S', 'u', 'b'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x02
+    };
+    /* "Pub", CleanSession=0 */
+    static const byte connect_pub[] = {
+        0x10, 0x0F, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x03, 'P', 'u', 'b'
+    };
+    /* PUBLISH QoS 2, "x", packet id 7, payload "first" */
+    static const byte publish_x[] = {
+        0x34, 0x0A, 0x00, 0x01, 'x', 0x00, 0x07, 'f', 'i', 'r', 's', 't'
+    };
+    /* Same PUBLISH with DUP set */
+    static const byte publish_x_dup[] = {
+        0x3C, 0x0A, 0x00, 0x01, 'x', 0x00, 0x07, 'f', 'i', 'r', 's', 't'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, publish_x, sizeof(publish_x));
+    for (i = 0; i < 16 &&
+            count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+                MQTT_PACKET_TYPE_PUBLISH) == 0; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(2, publish_x_dup, sizeof(publish_x_dup));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    ASSERT_TRUE(g_clients[1].closed);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_MAX_QOS >= 2 */
+
+/* [MQTT-3.2.2-2] / MQTT 3.1.1 section 4.1: Session state belongs to one
+ * ClientId. S subscribes to "x" with CleanSession=0 and disconnects, leaving
+ * its subscription orphaned. A different persistent client P must get Session
+ * Present 0 and must not pick up S's subscription: its own QoS 1 PUBLISH to
+ * "x" is acknowledged but not delivered back to it. */
+TEST(reconnect_different_client_does_not_inherit_orphaned_subs)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    /* PUBLISH QoS 1, "x", packet id 1, payload "hi" */
+    static const byte publish_x[] = {
+        0x32, 0x07, 0x00, 0x01, 'x', 0x00, 0x01, 'h', 'i'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    mock_client_input_append(1, publish_x, sizeof(publish_x));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+
+    /* CONNACK: 0x20 0x02, Session Present byte 0x00, return code 0x00 */
+    ASSERT_TRUE(g_clients[1].out_len >= 4);
+    ASSERT_EQ(0x20, g_clients[1].out_buf[0]);
+    ASSERT_EQ(0x00, g_clients[1].out_buf[2]);
+    ASSERT_EQ(0x00, g_clients[1].out_buf[3]);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+    ASSERT_EQ(0, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* Build a SUBSCRIBE (is_sub, options byte qos) or UNSUBSCRIBE with n
+ * one-letter Topic Filters 'a', 'b', ... and Packet Identifier 1 (MQTT 3.1.1
+ * sections 3.8 and 3.10; v5 adds a zero Property Length). With last set, the
+ * last filter is its first last_len bytes instead (-1 for its whole string).
+ * Returns the frame length. */
+static size_t build_many_filters_ex(byte* out, int is_sub, int v5, int n,
+    byte qos, const char* last, int last_len)
+{
+    size_t pos = 0;
+    int remain = 2 + (v5 ? 1 : 0);
+    int i;
+    int vbi;
+    word16 flen;
+
+    if (last != NULL && last_len < 0) {
+        last_len = (int)XSTRLEN(last);
+    }
+    for (i = 0; i < n; i++) {
+        flen = (word16)((i == n - 1 && last != NULL) ? last_len : 1);
+        remain += 2 + flen + (is_sub ? 1 : 0);
+    }
+    out[pos++] = is_sub ? 0x82 : 0xA2;
+    vbi = MqttEncode_Vbi(&out[pos], (word32)remain);
+    pos += (size_t)vbi;
+    out[pos++] = 0x00;
+    out[pos++] = 0x01;
+    if (v5) {
+        out[pos++] = 0x00;
+    }
+    for (i = 0; i < n; i++) {
+        if (i == n - 1 && last != NULL) {
+            flen = (word16)last_len;
+            out[pos++] = (byte)(flen >> 8);
+            out[pos++] = (byte)flen;
+            XMEMCPY(&out[pos], last, flen);
+            pos += flen;
+        }
+        else {
+            out[pos++] = 0x00;
+            out[pos++] = 0x01;
+            out[pos++] = (byte)('a' + i);
+        }
+        if (is_sub) {
+            out[pos++] = qos;
+        }
+    }
+    return pos;
+}
+
+static size_t build_many_filters(byte* out, int is_sub, int v5, int n,
+    byte qos, const char* last)
+{
+    return build_many_filters_ex(out, is_sub, v5, n, qos, last, -1);
+}
+
+/* [MQTT-3.8.4-4] / [MQTT-3.8.4-5] A SUBSCRIBE with several filters is
+ * handled as a sequence of single requests answered by one SUBACK with a
+ * code per filter, and the spec sets no filter-count limit. Filters past the
+ * MAX_MQTT_TOPICS this broker keeps are refused one by one (0x80, or 0x97
+ * Quota exceeded in v5) instead of the connection being dropped. */
+static int many_filters_subscribe_run(int v5, byte* last_code, int* closed)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[16 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    size_t mark;
+    int i;
+    int ok;
+    static const byte connect_v4[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return 0;
+    }
+    reset_mock_clients(1);
+    if (v5) {
+        mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+    }
+    else {
+        mock_client_input_append(0, connect_v4, sizeof(connect_v4));
+    }
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mark = g_clients[0].out_len;
+    len = build_many_filters(frame, 1, v5, MAX_MQTT_TOPICS + 1, 0x01, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    /* SUBACK: 0x90, Remaining Length, packet id, [v5 props 0], codes */
+    ok = (g_clients[0].out_len == mark + 2 + 2 + (v5 ? 1 : 0) +
+            MAX_MQTT_TOPICS + 1) &&
+        g_clients[0].out_buf[mark] == 0x90;
+    /* Filters within the per-client subscription cap are granted. */
+    for (i = 0; ok && i < MAX_MQTT_TOPICS && i < BROKER_MAX_SUBS_PER_CLIENT;
+            i++) {
+        ok = (g_clients[0].out_buf[mark + 4 + (v5 ? 1 : 0) + i] == 0x01);
+    }
+    *last_code = g_clients[0].out_buf[g_clients[0].out_len - 1];
+    *closed = g_clients[0].closed;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return ok;
+}
+
+TEST(subscribe_over_max_topics_refuses_extra_filters)
+{
+    byte last = 0;
+    int closed = 1;
+
+    ASSERT_TRUE(many_filters_subscribe_run(0, &last, &closed));
+    ASSERT_EQ(MQTT_SUBSCRIBE_ACK_CODE_FAILURE, last);
+    ASSERT_FALSE(closed);
+#ifdef WOLFMQTT_V5
+    closed = 1;
+    ASSERT_TRUE(many_filters_subscribe_run(1, &last, &closed));
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED, last);
+    ASSERT_FALSE(closed);
+#endif
+}
+
+#ifdef WOLFMQTT_V5
+/* The v5 Properties of a SUBSCRIBE past MAX_MQTT_TOPICS filters are still
+ * checked: a Subscription Identifier (0x0B), advertised as unavailable, is
+ * answered with DISCONNECT 0xA1 (MQTT 5.0 section 3.2.2.3.12). The frame is
+ * the 13-filter SUBSCRIBE with Property Length 2 and Subscription
+ * Identifier 1 in place of the empty Property block. */
+TEST(subscribe_over_max_topics_v5_subscription_id_disconnects)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[24 + (MAX_MQTT_TOPICS + 1) * 4];
+    static byte with_props[24 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    size_t body;
+    int i;
+    int remain;
+    int vbi;
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte disconnect_a1[] = { 0xE0, 0x01, 0xA1 };
+
+    /* 0x82, 1-byte Remaining Length, packet id, props_len 0, filters */
+    len = build_many_filters(frame, 1, 1, MAX_MQTT_TOPICS + 1, 0x00, NULL);
+    ASSERT_TRUE(frame[1] < 0x80);
+    body = len - 5; /* filters after the empty Property block */
+    remain = 2 + 3 + (int)body;
+    with_props[0] = 0x82;
+    vbi = MqttEncode_Vbi(&with_props[1], (word32)remain);
+    with_props[1 + vbi] = 0x00;
+    with_props[2 + vbi] = 0x01;
+    with_props[3 + vbi] = 0x02; /* Property Length */
+    with_props[4 + vbi] = 0x0B; /* Subscription Identifier */
+    with_props[5 + vbi] = 0x01;
+    XMEMCPY(&with_props[6 + vbi], &frame[5], body);
+    len = 6 + (size_t)vbi + body;
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+    mock_client_input_append(0, with_props, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].out_len >= sizeof(disconnect_a1));
+    ASSERT_MEM_EQ(disconnect_a1, &g_clients[0].out_buf[g_clients[0].out_len -
+        sizeof(disconnect_a1)], sizeof(disconnect_a1));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_V5 */
+
+/* The 13th filter of an UNSUBSCRIBE must still be removed: a v3.1.1
+ * UNSUBACK has no per-filter code to report a refusal. S subscribes to "m"
+ * alone, then unsubscribes 'a'..'m' (13 filters, "m" last); a later PUBLISH
+ * to "m" must not reach it. In v5 the UNSUBACK has 12 0x11 (No subscription
+ * existed) codes and 0x00 for "m". */
+static int many_filters_unsubscribe_run(int v5, int* closed, int* delivered)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[16 + (MAX_MQTT_TOPICS + 1) * 3];
+    size_t len;
+    size_t mark;
+    int i;
+    int ok = 1;
+    static const byte connect_v4[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_v5[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'S'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte sub_m_v4[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'm', 0x00
+    };
+    static const byte sub_m_v5[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'm', 0x00
+    };
+    static const byte publish_m[] = { 0x30, 0x04, 0x00, 0x01, 'm', 'z' };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return 0;
+    }
+    reset_mock_clients(2);
+    if (v5) {
+        mock_client_input_append(0, connect_v5, sizeof(connect_v5));
+        mock_client_input_append(0, sub_m_v5, sizeof(sub_m_v5));
+    }
+    else {
+        mock_client_input_append(0, connect_v4, sizeof(connect_v4));
+        mock_client_input_append(0, sub_m_v4, sizeof(sub_m_v4));
+    }
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mark = g_clients[0].out_len;
+    len = build_many_filters(frame, 0, v5, MAX_MQTT_TOPICS + 1, 0, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (g_clients[0].out_len <= mark ||
+            g_clients[0].out_buf[mark] != 0xB0) {
+        ok = 0;
+    }
+#ifdef WOLFMQTT_V5
+    if (ok && v5) {
+        ok = (g_clients[0].out_len == mark + 2 + 3 + MAX_MQTT_TOPICS + 1);
+        for (i = 0; ok && i < MAX_MQTT_TOPICS; i++) {
+            ok = (g_clients[0].out_buf[mark + 5 + i] ==
+                MQTT_REASON_NO_SUB_EXIST);
+        }
+        ok = ok && (g_clients[0].out_buf[g_clients[0].out_len - 1] ==
+            MQTT_REASON_SUCCESS);
+    }
+#endif
+    mark = g_clients[0].out_len;
+    mock_client_input_append(1, publish_m, sizeof(publish_m));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    *delivered = count_packets_of_type(g_clients[0].out_buf + mark,
+        g_clients[0].out_len - mark, MQTT_PACKET_TYPE_PUBLISH);
+    *closed = g_clients[0].closed;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return ok;
+}
+
+TEST(unsubscribe_over_max_topics_removes_extra_filters)
+{
+    int closed = 1;
+    int delivered = 1;
+
+    ASSERT_TRUE(many_filters_unsubscribe_run(0, &closed, &delivered));
+    ASSERT_FALSE(closed);
+    ASSERT_EQ(0, delivered);
+#ifdef WOLFMQTT_V5
+    closed = 1;
+    delivered = 1;
+    ASSERT_TRUE(many_filters_unsubscribe_run(1, &closed, &delivered));
+    ASSERT_FALSE(closed);
+    ASSERT_EQ(0, delivered);
+#endif
+}
+
+/* A malformed filter past MAX_MQTT_TOPICS still makes the whole SUBSCRIBE a
+ * Malformed Packet ([MQTT-4.7.1-2]: '#' must be the last character), so the
+ * connection is closed. */
+/* [MQTT-1.5.3-1] / [MQTT-1.5.3-2] A Topic Filter is an MQTT UTF-8 string:
+ * ill-formed UTF-8 or U+0000 makes the packet malformed even past the
+ * MAX_MQTT_TOPICS filters the broker keeps, for SUBSCRIBE and UNSUBSCRIBE. */
+static int over_max_topics_bad_string_closes(int is_sub, const char* last,
+    int last_len)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    int i;
+    int closed;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_many_filters_ex(frame, is_sub, 0, MAX_MQTT_TOPICS + 1, 0x00,
+        last, last_len);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    closed = g_clients[0].closed &&
+        count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+            is_sub ? MQTT_PACKET_TYPE_SUBSCRIBE_ACK :
+                MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK) == 0;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return closed;
+}
+
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
+/* An UNSUBSCRIBE or SUBSCRIBE whose acknowledgement cannot fit the client's
+ * transmit buffer is refused before any filter changes subscription state,
+ * so no filter is left half applied. A persistent v5 client S holds "a" (the
+ * first filter) and "t" (the 20th), shrinks its tx_buf, then sends 30
+ * filters. Returns 1 when both subscriptions are still held after the
+ * close. */
+static int over_max_topics_ack_too_large_keeps_subs(int is_sub)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + 30 * 4];
+    BrokerClient* bc;
+    BrokerSub* sub;
+    size_t len;
+    int i;
+    int have_a = 0;
+    int have_t = 0;
+    int others = 0;
+    /* v5 CONNECT, Clean Start 0, Session Expiry 300, ClientId "S" */
+    static const byte connect_s[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte sub_a[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'a', 0x00
+    };
+    static const byte sub_t[] = {
+        0x82, 0x07, 0x00, 0x02, 0x00, 0x00, 0x01, 't', 0x00
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, sub_a, sizeof(sub_a));
+    mock_client_input_append(0, sub_t, sizeof(sub_t));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    if (bc == NULL) {
+        return -1;
+    }
+    /* Room for the SUBACKs above but not for a 30-code acknowledgement. */
+    bc->tx_buf_len = 24;
+
+    len = build_many_filters(frame, is_sub, 1, 30, 0x00, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    for (sub = broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->client_id == NULL || XSTRCMP(sub->client_id, "S") != 0) {
+            continue;
+        }
+        if (XSTRCMP(sub->filter, "a") == 0) {
+            have_a = 1;
+        }
+        else if (XSTRCMP(sub->filter, "t") == 0) {
+            have_t = 1;
+        }
+        else {
+            others++;
+        }
+    }
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return g_clients[0].closed && have_a && have_t && others == 0;
+}
+
+TEST(over_max_topics_ack_too_large_changes_nothing)
+{
+    ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(0));
+    ASSERT_EQ(1, over_max_topics_ack_too_large_keeps_subs(1));
+}
+
+/* Connects v5 client "S", sizes its tx_buf to exactly the acknowledgement of
+ * 30 filters, and sends the SUBSCRIBE or UNSUBSCRIBE. The v5 SUBACK and
+ * UNSUBACK are 1 type byte, a 1-byte Remaining Length (33), Packet Identifier,
+ * Property Length 0 and 30 codes: 35 bytes. Returns 1 when that
+ * acknowledgement was sent and the connection kept. */
+static int over_max_topics_ack_exact_fit_sent(int is_sub)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + 30 * 4];
+    BrokerClient* bc;
+    size_t len;
+    int i;
+    int sent;
+    static const byte connect_s[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00,
+        0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    if (bc == NULL) {
+        return -1;
+    }
+    bc->tx_buf_len = 35;
+    g_clients[0].out_len = 0;
+
+    len = build_many_filters(frame, is_sub, 1, 30, 0x00, NULL);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    sent = !g_clients[0].closed && g_clients[0].out_len == 35 &&
+        g_clients[0].out_buf[0] == (is_sub ? 0x90 : 0xB0) &&
+        g_clients[0].out_buf[1] == 33;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return sent;
+}
+
+/* The fixed header takes as many Remaining Length bytes as the value needs
+ * (MQTT 5.0 section 2.1.4), so an acknowledgement that fits the transmit
+ * buffer exactly must be sent, not refused for the 4-byte maximum. */
+TEST(over_max_topics_ack_exact_fit_is_sent)
+{
+    ASSERT_EQ(1, over_max_topics_ack_exact_fit_sent(1));
+    ASSERT_EQ(1, over_max_topics_ack_exact_fit_sent(0));
+}
+#endif /* WOLFMQTT_V5 && !WOLFMQTT_STATIC_MEMORY */
+
+TEST(over_max_topics_bad_utf8_or_nul_extra_closes)
+{
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(1, "\xFF", 1));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(1, "a\0b", 3));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(0, "\xFF", 1));
+    ASSERT_EQ(1, over_max_topics_bad_string_closes(0, "a\0b", 3));
+}
+
+TEST(subscribe_over_max_topics_malformed_extra_closes)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[32 + (MAX_MQTT_TOPICS + 1) * 4];
+    size_t len;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_many_filters(frame, 1, 0, MAX_MQTT_TOPICS + 1, 0x00, "a#b");
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* [MQTT-3.10.4-1] UNSUBSCRIBE removes the sender's own subscriptions only. A
+ * client that never subscribed to "x" unsubscribes from it; A and B, which
+ * did, must each still receive the next PUBLISH to "x". */
+TEST(unsubscribe_does_not_remove_other_clients_subscription)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte connect_a[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'A'
+    };
+    static const byte connect_b[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'B'
+    };
+    static const byte connect_c[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'C'
+    };
+    /* SUBSCRIBE packet id 1, "x", QoS 0 */
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x00
+    };
+    /* UNSUBSCRIBE packet id 2, "x" */
+    static const byte unsubscribe_x[] = {
+        0xA2, 0x05, 0x00, 0x02, 0x00, 0x01, 'x'
+    };
+    /* PUBLISH QoS 0, "x", payload "hi" */
+    static const byte publish_x[] = {
+        0x30, 0x05, 0x00, 0x01, 'x', 'h', 'i'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+    mock_client_input_append(0, connect_a, sizeof(connect_a));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(1, connect_b, sizeof(connect_b));
+    mock_client_input_append(1, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(2, connect_c, sizeof(connect_c));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+
+    mock_client_input_append(2, unsubscribe_x, sizeof(unsubscribe_x));
+    mock_client_input_append(2, publish_x, sizeof(publish_x));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* MQTT 3.1.1 section 2.2.3: a PUBLISH whose Remaining Length exceeds the
+ * broker receive buffer arrives truncated. It must be refused (the connection
+ * closed, no PUBACK) and never stored as retained, since the retained copy
+ * would read past the bytes actually received. Wire: QoS 1 RETAIN PUBLISH,
+ * Remaining Length BROKER_RX_BUF_SZ + 16, Topic "r", Packet Identifier 1. */
+TEST(publish_larger_than_rx_buf_closes_without_ack)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int vbi_len;
+    size_t n;
+    static byte publish_big[BROKER_RX_BUF_SZ + 32];
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+#ifdef WOLFMQTT_BROKER_RETAINED
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'r', 0x00
+    };
+#endif
+
+    n = 0;
+    publish_big[n++] = 0x33;
+    vbi_len = MqttEncode_Vbi(&publish_big[n], (word32)(BROKER_RX_BUF_SZ + 16));
+    ASSERT_TRUE(vbi_len > 0);
+    n += (size_t)vbi_len;
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01; publish_big[n++] = 'r';
+    publish_big[n++] = 0x00; publish_big[n++] = 0x01;
+    XMEMSET(&publish_big[n], 'b', (size_t)(BROKER_RX_BUF_SZ + 16 - 5));
+    n += (size_t)(BROKER_RX_BUF_SZ + 16 - 5);
+    ASSERT_TRUE(n <= sizeof(publish_big));
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(0, publish_big, n);
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+
+#ifdef WOLFMQTT_BROKER_RETAINED
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_r, sizeof(subscribe_r));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_EQ(0, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH));
+#endif
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+#ifdef WOLFMQTT_STATIC_MEMORY
+/* Build a v3.1.1 frame carrying one n-byte topic of 't' (MQTT 3.1.1 sections
+ * 3.3 and 3.8): a QoS 0 PUBLISH with payload "p", or a SUBSCRIBE (packet id
+ * 1) for that filter at QoS 1. Returns the frame length. */
+static size_t build_static_topic_frame(byte* out, int is_subscribe, int n)
+{
+    size_t pos = 0;
+    int vbi;
+
+    out[pos++] = is_subscribe ? 0x82 : 0x30;
+    vbi = MqttEncode_Vbi(&out[pos],
+        (word32)(is_subscribe ? (2 + 2 + n + 1) : (2 + n + 1)));
+    pos += (size_t)vbi;
+    if (is_subscribe) {
+        out[pos++] = 0x00;
+        out[pos++] = 0x01;
+    }
+    out[pos++] = (byte)(n >> 8);
+    out[pos++] = (byte)(n & 0xFF);
+    XMEMSET(&out[pos], 't', (size_t)n);
+    pos += (size_t)n;
+    out[pos++] = is_subscribe ? 0x01 : 'p';
+    return pos;
+}
+
+/* The static broker copies a PUBLISH Topic Name into a BROKER_MAX_TOPIC_LEN
+ * stack buffer with its NUL. A Topic Name of exactly BROKER_MAX_TOPIC_LEN
+ * bytes must be refused (the publisher closed, nothing delivered); one byte
+ * shorter is delivered to a subscriber of that exact topic. */
+TEST(static_publish_topic_length_boundary)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[BROKER_MAX_TOPIC_LEN + 16];
+    size_t len;
+    int i;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_q[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'Q'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_TOPIC_LEN - 1);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    len = build_static_topic_frame(frame, 0, BROKER_MAX_TOPIC_LEN);
+    mock_client_input_append(1, frame, len);
+    for (i = 0; i < 8 && !g_clients[1].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[1].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    mock_client_input_append(2, connect_q, sizeof(connect_q));
+    len = build_static_topic_frame(frame, 0, BROKER_MAX_TOPIC_LEN - 1);
+    mock_client_input_append(2, frame, len);
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_FALSE(g_clients[2].closed);
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
+/* The static broker stores a filter with its NUL in the fixed
+ * BROKER_MAX_FILTER_LEN BrokerSub.filter array. A filter of exactly that
+ * length must be refused (SUBACK 0x80, no slot added); one byte shorter is
+ * granted QoS 1 and stored intact, owned by the subscriber. */
+TEST(static_subscribe_filter_length_boundary)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte frame[BROKER_MAX_FILTER_LEN + 16];
+    size_t len;
+    int i;
+    int used_before;
+    int used_after;
+    BrokerClient* bc = NULL;
+    BrokerSub* sub = NULL;
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    for (i = 0; i < BROKER_MAX_CLIENTS; i++) {
+        if (broker.clients[i].in_use &&
+                XSTRCMP(broker.clients[i].client_id, "S") == 0) {
+            bc = &broker.clients[i];
+        }
+    }
+    ASSERT_NOT_NULL(bc);
+    used_before = 0;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        used_before += broker.subs[i].in_use ? 1 : 0;
+    }
+
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_FILTER_LEN);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    /* SUBACK: 0x90 0x03, packet id 0x0001, return code */
+    ASSERT_TRUE(g_clients[0].out_len >= 5);
+    ASSERT_EQ(0x90, g_clients[0].out_buf[g_clients[0].out_len - 5]);
+    ASSERT_EQ(MQTT_SUBSCRIBE_ACK_CODE_FAILURE,
+        g_clients[0].out_buf[g_clients[0].out_len - 1]);
+    used_after = 0;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        used_after += broker.subs[i].in_use ? 1 : 0;
+    }
+    ASSERT_EQ(used_before, used_after);
+
+    len = build_static_topic_frame(frame, 1, BROKER_MAX_FILTER_LEN - 1);
+    mock_client_input_append(0, frame, len);
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0x90, g_clients[0].out_buf[g_clients[0].out_len - 5]);
+    ASSERT_EQ(MQTT_QOS_1, g_clients[0].out_buf[g_clients[0].out_len - 1]);
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (broker.subs[i].in_use && broker.subs[i].client == bc) {
+            sub = &broker.subs[i];
+        }
+    }
+    ASSERT_NOT_NULL(sub);
+    ASSERT_EQ(BROKER_MAX_FILTER_LEN - 1, (int)XSTRLEN(sub->filter));
+    ASSERT_EQ(0, XSTRCMP(sub->client_id, "S"));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_STATIC_MEMORY */
+
+#ifdef WOLFMQTT_STATIC_MEMORY
+/* A queued PUBLISH drained to a reconnecting persistent subscriber must not
+ * stay in its tx_buf when the write fails, as on the other static send paths.
+ * S subscribes to "x" at QoS 1 and disconnects; P publishes "ZQXJ" at QoS 1
+ * so it is queued for S; S reconnects and the drained PUBLISH write fails. */
+TEST(static_orphan_drain_write_failure_scrubs_tx_buf)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    BrokerClient* bc = NULL;
+    int i;
+    int j;
+    int found = 0;
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    /* PUBLISH QoS 1, packet_id 7, topic "x", payload "ZQXJ". */
+    static const byte publish[] = {
+        0x32, 0x09, 0x00, 0x01, 'x', 0x00, 0x07, 'Z', 'Q', 'X', 'J'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(3);
+
+    mock_client_input_append(0, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 16 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    mock_client_input_append(1, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, publish, sizeof(publish));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf,
+        g_clients[1].out_len, MQTT_PACKET_TYPE_PUBLISH_ACK));
+
+    g_clients[2].write_err_on_publish = 1;
+    mock_client_input_append(2, connect_sub, sizeof(connect_sub));
+    for (i = 0; i < 16 && g_clients[2].publish_writes == 0; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, g_clients[2].publish_writes);
+    for (j = 0; j < BROKER_MAX_CLIENTS; j++) {
+        if (broker.clients[j].in_use &&
+                XSTRCMP(broker.clients[j].client_id, "S") == 0) {
+            bc = &broker.clients[j];
+        }
+    }
+    ASSERT_NOT_NULL(bc);
+    for (j = 0; j + 4 <= (int)sizeof(bc->tx_buf); j++) {
+        if (XMEMCMP(&bc->tx_buf[j], "ZQXJ", 4) == 0) {
+            found = 1;
+        }
+    }
+    ASSERT_FALSE(found);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_STATIC_MEMORY */
+
 /* Same crash scenario as above but the publisher's TCP goes away abruptly
  * (read returns network error) instead of sending a clean DISCONNECT.
  * Exercises the BrokerClient_AbnormalClose branch. */
@@ -5823,9 +7949,10 @@ TEST(accepted_connack_pending_survives_keepalive_deadline)
     ASSERT_NOT_NULL(bc);
     ASSERT_EQ(0, bc->connack_pending_len);
 
-    /* Keep alive monitoring is running now: 1.5x past the new baseline
-     * closes the client as usual. */
-    g_broker_time_s = 6;
+    /* Keep alive monitoring is running now: once 1.5x past the new baseline
+     * has passed for certain on the whole-second clock (one tick after the
+     * 3 s deadline), the client is closed as usual. */
+    g_broker_time_s = 7;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -5863,8 +7990,9 @@ TEST(pending_write_does_not_bypass_keepalive)
     ASSERT_EQ((int)sizeof(ping_req), bc->direct_pending_len);
     ASSERT_FALSE(g_client_closed);
 
-    /* [MQTT-3.1.2-24] Keep Alive 2 expires at the exact 1.5x deadline. */
-    g_broker_time_s = 3;
+    /* [MQTT-3.1.2-24] Keep Alive 2 expires once its 1.5x deadline (3 s) has
+     * passed for certain on the whole-second clock, at tick 4. */
+    g_broker_time_s = 4;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -6208,7 +8336,12 @@ TEST(broker_step_reports_listener_accept_failure)
     MqttBroker_Free(&broker);
 }
 
-TEST(broker_keepalive_expires_at_exact_deadline)
+/* [MQTT-3.1.2-24] The Server disconnects a client that sends nothing for
+ * 1.5 times its Keep Alive. The broker clock counts whole seconds and the
+ * last packet arrived somewhere within tick 0, so for Keep Alive 2 (3 s) a
+ * full 3 s has passed for certain only at tick 4; at tick 3 as little as
+ * 2 s may have passed, so the client must still be connected. */
+TEST(broker_keepalive_never_expires_early)
 {
     MqttBroker broker;
     MqttBrokerNet net;
@@ -6233,8 +8366,11 @@ TEST(broker_keepalive_expires_at_exact_deadline)
     (void)MqttBroker_Step(&broker);
     ASSERT_FALSE(g_client_closed);
 
-    /* Keep Alive 2 has an exact 1.5x deadline at tick 3. */
     g_broker_time_s = 3;
+    (void)MqttBroker_Step(&broker);
+    ASSERT_FALSE(g_client_closed);
+
+    g_broker_time_s = 4;
     (void)MqttBroker_Step(&broker);
     ASSERT_TRUE(g_client_closed);
 
@@ -6838,9 +8974,12 @@ static int first_publish_resp_reason(const byte* buf, size_t len)
 #endif /* WOLFMQTT_V5 && WOLFMQTT_MAX_QOS >= 1 */
 
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
-/* Best-effort retain: a v5 QoS 2 PUBLISH whose retained store is full is still
- * delivered live to subscribers and answered with a success PUBREC. Only the
- * retained copy is skipped; the store stays at capacity. */
+/* A v5 QoS 2 PUBLISH whose retained copy cannot be stored (store full) is
+ * still delivered live to subscribers, but its PUBREC carries Reason Code
+ * 0x97 (Quota exceeded) so the publisher knows the message was not retained
+ * [MQTT-3.3.1-5]. A PUBREC of 0x80 or more ends the QoS 2 exchange (MQTT 5.0
+ * section 4.3.3), so Packet Identifier 7 is free again: reusing it publishes
+ * a new message. */
 TEST(qos2_retained_store_full_delivers_live)
 {
     MqttBroker broker;
@@ -6900,8 +9039,8 @@ TEST(qos2_retained_store_full_delivers_live)
     }
     ASSERT_EQ(BROKER_MAX_RETAINED, broker.retained_count);
 
-    /* Table is full, so the retained copy is skipped, but the message is still
-     * delivered live and answered with a success PUBREC. */
+    /* Table is full, so the retained copy is skipped; the message is still
+     * delivered live, and the PUBREC reports Quota exceeded. */
     mock_client_input_append(1, publish_retain, sizeof(publish_retain));
     for (i = 0; i < 16; i++) {
         MqttBroker_Step(&broker);
@@ -6915,9 +9054,17 @@ TEST(qos2_retained_store_full_delivers_live)
 
     ASSERT_EQ(1, sub_pubs);     /* delivered live despite full table */
     ASSERT_EQ(1, pub_pubrecs);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
             g_clients[1].out_len));
+
+    /* The exchange is over, so packet id 7 starts a new message. */
+    mock_client_input_append(1, publish_retain, sizeof(publish_retain));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(2, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -7016,9 +9163,10 @@ TEST(qos2_retained_store_full_v311_delivers_live)
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 1
-/* Best-effort retain on the QoS 1 path most applications hit: a v5 QoS 1
- * PUBLISH whose retained store is full is still delivered live and answered
- * with a success PUBACK. Only the retained copy is skipped. */
+/* The QoS 1 path most applications hit: a v5 QoS 1 PUBLISH whose retained
+ * store is full is still delivered live, and its PUBACK reports Reason Code
+ * 0x97 (Quota exceeded) since the retained copy was not kept
+ * [MQTT-3.3.1-5]. */
 TEST(qos1_retained_store_full_delivers_live)
 {
     MqttBroker broker;
@@ -7091,7 +9239,7 @@ TEST(qos1_retained_store_full_delivers_live)
 
     ASSERT_EQ(1, sub_pubs);     /* delivered live despite full table */
     ASSERT_EQ(1, pub_pubacks);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
             g_clients[1].out_len));
     MqttBroker_Stop(&broker);
@@ -7099,9 +9247,9 @@ TEST(qos1_retained_store_full_delivers_live)
 }
 
 #ifndef WOLFMQTT_STATIC_MEMORY
-/* Best-effort retain also covers a transient store failure: an allocation
- * failure in the retained store still delivers the message live and
- * acknowledges success, and stores nothing. */
+/* A transient store failure is handled the same way: an allocation failure
+ * in the retained store still delivers the message live, stores nothing, and
+ * reports Quota exceeded on the PUBACK. */
 TEST(qos1_retained_store_alloc_failure_delivers_live)
 {
     MqttBroker broker;
@@ -7162,9 +9310,9 @@ TEST(qos1_retained_store_alloc_failure_delivers_live)
     ASSERT_EQ(0, broker.retained_count);   /* nothing was stored */
     ASSERT_EQ(1, sub_pubs);                /* but still delivered live */
     ASSERT_EQ(1, pub_pubacks);
-    ASSERT_EQ(MQTT_REASON_SUCCESS,
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED,
         first_publish_resp_reason(g_clients[1].out_buf,
-            g_clients[1].out_len));        /* acked success, not Quota */
+            g_clients[1].out_len));        /* not retained: Quota */
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -7577,6 +9725,315 @@ TEST(disconnect_v5_reason_error_publishes_will)
     ASSERT_TRUE(closed);
 }
 
+/* [MQTT-3.1.2-8] A delayed Will is published only after the Will Delay
+ * Interval has passed. The broker clock counts whole seconds, so a
+ * connection lost at t=100 (anywhere within that second) has a Will Delay of
+ * 2 elapsed for certain only at t=103; at t=102 as little as 1 s may have
+ * passed. Wire: v5 CONNECT, Will Flag and Clean Start, Session Expiry 300,
+ * ClientId "P", Will Delay 2, Will Topic "lwt", Will Payload "bye". */
+TEST(will_delay_never_published_early)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    static const byte pub_connect[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(2);
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[1].read_err = 1;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_TRUE(g_clients[1].closed);
+
+    g_broker_time_s = 102;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    g_broker_time_s = 103;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+}
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* S subscribes to "lwt"; v5 client P connects with Will Delay 2 and Session
+ * Expiry 300. With fail_at_connect, allocating a pending-Will record fails
+ * during P's CONNECT; otherwise it fails when P's connection drops. Reports
+ * P's CONNACK Reason Code and the Will PUBLISH packets S got at t=101 (before
+ * the delay) and at t=103 (after it). */
+static int delayed_will_alloc_fail(int fail_at_connect, int* connack_rc,
+    int* early, int* late)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT, Will Flag and Clean Start, Session Expiry 300, ClientId
+     * "P", Will Delay 2, Will Topic "lwt", Will Payload "bye". */
+    static const byte pub_connect[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (fail_at_connect) {
+        g_alloc_fail_size = sizeof(BrokerPendingWill);
+    }
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_alloc_fail_size = 0;
+    /* CONNACK: 0x20, Remaining Length, Acknowledge Flags, Reason Code */
+    *connack_rc = (g_clients[1].out_len >= 4 &&
+        g_clients[1].out_buf[0] == 0x20) ? g_clients[1].out_buf[3] : -1;
+
+    if (!fail_at_connect) {
+        g_alloc_fail_size = sizeof(BrokerPendingWill);
+    }
+    g_clients[1].read_err = 1;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_alloc_fail_size = 0;
+    g_broker_time_s = 101;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    *early = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+    g_broker_time_s = 103;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    *late = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return 0;
+}
+
+/* [MQTT-3.1.2-8] A delayed Will must not be published before its Will Delay
+ * Interval, even when memory runs short as the connection ends. Its storage
+ * is reserved at CONNECT, which is refused (Quota exceeded, MQTT 5.0 section
+ * 3.2.2.2) when that reservation fails. */
+TEST(delayed_will_storage_reserved_at_connect)
+{
+    int connack_rc = -1;
+    int early = -1;
+    int late = -1;
+
+    ASSERT_EQ(0, delayed_will_alloc_fail(0, &connack_rc, &early, &late));
+    ASSERT_EQ(MQTT_REASON_SUCCESS, connack_rc);
+    ASSERT_EQ(0, early);
+    ASSERT_EQ(1, late);
+
+    ASSERT_EQ(0, delayed_will_alloc_fail(1, &connack_rc, &early, &late));
+    ASSERT_EQ(MQTT_REASON_QUOTA_EXCEEDED, connack_rc);
+    ASSERT_EQ(0, early);
+    ASSERT_EQ(0, late);
+}
+#endif /* !WOLFMQTT_STATIC_MEMORY */
+
+/* S subscribes to "lwt"; v5 client P with Will Delay 60 and Session Expiry
+ * 300 drops its connection, leaving a pending Will; P then reconnects with
+ * Clean Start clean_start. Returns how many PUBLISH (Will) packets S got. */
+static int pending_will_reconnect_publishes(int clean_start)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int n;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT, Will Flag, Clean Start 0, Session Expiry 300, ClientId
+     * "P", Will Delay 60, Will Topic "lwt", Will Payload "bye". */
+    static const byte pub_connect[] = {
+        0x10, 0x23, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x04, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'P',
+        0x05, 0x18, 0x00, 0x00, 0x00, 0x3C,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+    /* v5 CONNECT, no Will, ClientId "P"; flags byte set below. */
+    byte reconnect[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+
+    reconnect[9] = clean_start ? 0x02 : 0x00;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 12; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients[1].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[1].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients_active = 3;
+    mock_client_input_append(2, reconnect, sizeof(reconnect));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    n = count_packets_of_type(g_clients[0].out_buf, g_clients[0].out_len,
+        MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return n;
+}
+
+/* MQTT 5.0 section 3.1.3.2.2: a reconnect with Clean Start 1 ends the old
+ * Session, so a Will still waiting on its Will Delay is sent then (as the
+ * takeover path already does); a reconnect with Clean Start 0 resumes the
+ * Session and cancels it [MQTT-3.1.3-9]. */
+TEST(pending_will_published_on_clean_start_reconnect)
+{
+    ASSERT_EQ(1, pending_will_reconnect_publishes(1));
+    ASSERT_EQ(0, pending_will_reconnect_publishes(0));
+}
+
+/* Connect v5 client "E" with Session Expiry 2 and a subscription, close it
+ * normally at t=100, reconnect with Clean Start 0 at t=reconnect_at and
+ * return the CONNACK Session Present flag (-1 on error). */
+static int session_expiry_present_at(unsigned long reconnect_at)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    int i;
+    int present;
+    /* v5 CONNECT, Clean Start 0, Session Expiry Interval 2, ClientId "E" */
+    static const byte connect_e[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x00, 0x02,
+        0x00, 0x01, 'E'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte disconnect[] = { 0xE0, 0x00 };
+
+    g_broker_time_s = 100;
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    g_clients_active = 1;
+    mock_client_input_append(0, connect_e, sizeof(connect_e));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    mock_client_input_append(0, disconnect, sizeof(disconnect));
+    for (i = 0; i < 8 && !g_clients[0].closed; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_broker_time_s = reconnect_at;
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    g_clients_active = 2;
+    mock_client_input_append(1, connect_e, sizeof(connect_e));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    present = (g_clients[1].out_len >= 4 && g_clients[1].out_buf[0] == 0x20) ?
+        (g_clients[1].out_buf[2] & 0x01) : -1;
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    g_broker_time_s = 0;
+    return present;
+}
+
+/* [MQTT-3.1.2-23] The Session is kept until its Session Expiry Interval has
+ * passed. The broker clock counts whole seconds and the connection closed
+ * somewhere within t=100, so an interval of 2 has passed for certain only at
+ * t=103; at t=102 the Session must still be there. */
+TEST(session_expiry_never_discarded_early)
+{
+    ASSERT_EQ(1, session_expiry_present_at(102));
+    ASSERT_EQ(0, session_expiry_present_at(103));
+}
+
 /* Connect a v3.1.1 subscriber to "lwt" and a v5 client "P" with a Will on
  * "lwt", then take over "P" from a second v5 connection. Returns the number
  * of PUBLISH packets the subscriber received by the time the Will Delay of
@@ -7893,6 +10350,326 @@ TEST(takeover_v5_zero_session_expiry_publishes_will)
     ASSERT_TRUE(closed);
 }
 
+#ifdef WOLFMQTT_BROKER_WILL
+/* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
+ * topic, then send a DISCONNECT with Reason Code 0x00 and n_props User
+ * Properties (identifier 0x26, "k" / "v"). With bad_last 1, the last one
+ * is instead a Server Reference (0x1C) "s", which a Client must not send;
+ * with bad_last 2 it is a User Property whose name length (65535) runs past
+ * the end of the packet.
+ * Returns the number of PUBLISH packets (the Will) the subscriber received. */
+static int disconnect_v5_many_props_wills(int n_props, int bad_last)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte disconnect[16 + 7 * (MQTT_MAX_PROPS + 1)];
+    static const byte one_prop[] = { 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v' };
+    static const byte bad_prop[] = { 0x1C, 0x00, 0x01, 's' };
+    static const byte short_prop[] = { 0x26, 0xFF, 0xFF, 'k' };
+    byte props_vbi[4];
+    byte remain_vbi[4];
+    int props_len;
+    int props_vbi_len;
+    int remain_vbi_len;
+    int pos = 0;
+    int i;
+    int publishes;
+    static const byte sub_connect[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte sub_subscribe[] = {
+        0x82, 0x08, 0x00, 0x01, 0x00, 0x03, 'l', 'w', 't', 0x00
+    };
+    /* v5 CONNECT, Will Flag and Clean Start, ClientId "P", Will Topic
+     * "lwt", Will Payload "bye". */
+    static const byte pub_connect[] = {
+        0x10, 0x19, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x06, 0x00, 0x3C,
+        0x00,
+        0x00, 0x01, 'P',
+        0x00,
+        0x00, 0x03, 'l', 'w', 't',
+        0x00, 0x03, 'b', 'y', 'e'
+    };
+
+    props_len = (n_props - (bad_last ? 1 : 0)) * (int)sizeof(one_prop) +
+        (bad_last ? (int)sizeof(bad_prop) : 0);
+    props_vbi_len = MqttEncode_Vbi(props_vbi, (word32)props_len);
+    remain_vbi_len = MqttEncode_Vbi(remain_vbi,
+        (word32)(1 + props_vbi_len + props_len));
+    disconnect[pos++] = 0xE0;
+    XMEMCPY(&disconnect[pos], remain_vbi, (size_t)remain_vbi_len);
+    pos += remain_vbi_len;
+    disconnect[pos++] = 0x00; /* Reason Code: Normal disconnection */
+    XMEMCPY(&disconnect[pos], props_vbi, (size_t)props_vbi_len);
+    pos += props_vbi_len;
+    for (i = 0; i < n_props - (bad_last ? 1 : 0); i++) {
+        XMEMCPY(&disconnect[pos], one_prop, sizeof(one_prop));
+        pos += (int)sizeof(one_prop);
+    }
+    if (bad_last == 1) {
+        XMEMCPY(&disconnect[pos], bad_prop, sizeof(bad_prop));
+        pos += (int)sizeof(bad_prop);
+    }
+    else if (bad_last == 2) {
+        XMEMCPY(&disconnect[pos], short_prop, sizeof(short_prop));
+        pos += (int)sizeof(short_prop);
+    }
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(2);
+    mock_client_input_append(0, sub_connect, sizeof(sub_connect));
+    mock_client_input_append(0, sub_subscribe, sizeof(sub_subscribe));
+    mock_client_input_append(1, pub_connect, sizeof(pub_connect));
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    mock_client_input_append(1, disconnect, (size_t)pos);
+    for (i = 0; i < 16; i++) {
+        MqttBroker_Step(&broker);
+    }
+    publishes = count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return publishes;
+}
+
+/* [MQTT-3.14.4-3] A DISCONNECT with Reason Code 0x00 discards the Will, and
+ * MQTT 5.0 sets no limit on its Property count. One more well-formed User
+ * Property than MQTT_MAX_PROPS must not turn it into an abnormal close that
+ * publishes the Will; a DISCONNECT whose extra Property is not allowed from a
+ * Client still does. */
+TEST(disconnect_v5_props_over_count_discards_will)
+{
+    ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS, 0));
+    ASSERT_EQ(0, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 0));
+    ASSERT_EQ(1, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 1));
+    ASSERT_EQ(1, disconnect_v5_many_props_wills(MQTT_MAX_PROPS + 1, 2));
+}
+#endif /* WOLFMQTT_BROKER_WILL */
+
+/* Subscriptions held for ClientId client_id, live or orphaned. */
+static int count_subs_for(MqttBroker* broker, const char* client_id)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (broker->subs[i].in_use &&
+                XSTRCMP(broker->subs[i].client_id, client_id) == 0) {
+            n++;
+        }
+    }
+#else
+    BrokerSub* sub;
+    for (sub = broker->subs; sub != NULL; sub = sub->next) {
+        if (sub->client_id != NULL &&
+                XSTRCMP(sub->client_id, client_id) == 0) {
+            n++;
+        }
+    }
+#endif
+    return n;
+}
+
+/* Connect v5 ClientId "P" with Session Expiry conn_expiry (0 sends no
+ * Property), subscribe to "x", then send DISCONNECT Reason 0x00 carrying a
+ * Session Expiry Interval of disc_expiry followed by MQTT_MAX_PROPS User
+ * Properties, one more Property than the decoder keeps. With oom set, the
+ * DISCONNECT instead carries a Reason String "r" then the Session Expiry
+ * Interval, and the property pool has room for only the first of them, so
+ * its decode runs out of memory. Reports the subscriptions "P" still holds
+ * and whether the broker sent a DISCONNECT (and its Reason Code). */
+static int disconnect_v5_over_count_expiry_ex(word32 conn_expiry,
+    word32 disc_expiry, int oom, int* subs_left, int* disc_reason)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    static byte disconnect[24 + 7 * MQTT_MAX_PROPS];
+    static const byte one_prop[] = { 0x26, 0x00, 0x01, 'k', 0x00, 0x01, 'v' };
+    byte connect[24];
+    byte props_vbi[4];
+    byte remain_vbi[4];
+    int props_len;
+    int props_vbi_len;
+    int remain_vbi_len;
+    int pos = 0;
+    int cpos = 0;
+    int i;
+    MqttProp* hold = NULL;
+#ifndef WOLFMQTT_DYN_PROP
+    int free_props = 0;
+#endif
+    static const byte subscribe[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x00
+    };
+
+    /* v5 CONNECT, Clean Start 1, Keep Alive 60, ClientId "P" */
+    connect[cpos++] = 0x10;
+    connect[cpos++] = (byte)(conn_expiry != 0 ? 0x13 : 0x0E);
+    connect[cpos++] = 0x00; connect[cpos++] = 0x04;
+    connect[cpos++] = 'M'; connect[cpos++] = 'Q';
+    connect[cpos++] = 'T'; connect[cpos++] = 'T';
+    connect[cpos++] = 0x05;
+    connect[cpos++] = 0x02;
+    connect[cpos++] = 0x00; connect[cpos++] = 0x3C;
+    if (conn_expiry != 0) {
+        connect[cpos++] = 0x05;
+        connect[cpos++] = 0x11;
+        connect[cpos++] = (byte)(conn_expiry >> 24);
+        connect[cpos++] = (byte)(conn_expiry >> 16);
+        connect[cpos++] = (byte)(conn_expiry >> 8);
+        connect[cpos++] = (byte)conn_expiry;
+    }
+    else {
+        connect[cpos++] = 0x00;
+    }
+    connect[cpos++] = 0x00; connect[cpos++] = 0x01; connect[cpos++] = 'P';
+
+    /* MQTT 5.0 section 3.14: Reason Code, Property Length, Properties. */
+    props_len = oom ? 4 : MQTT_MAX_PROPS * (int)sizeof(one_prop);
+    props_len += 5;
+    props_vbi_len = MqttEncode_Vbi(props_vbi, (word32)props_len);
+    remain_vbi_len = MqttEncode_Vbi(remain_vbi,
+        (word32)(1 + props_vbi_len + props_len));
+    disconnect[pos++] = 0xE0;
+    XMEMCPY(&disconnect[pos], remain_vbi, (size_t)remain_vbi_len);
+    pos += remain_vbi_len;
+    disconnect[pos++] = 0x00;
+    XMEMCPY(&disconnect[pos], props_vbi, (size_t)props_vbi_len);
+    pos += props_vbi_len;
+    if (oom) {
+        disconnect[pos++] = 0x1F; /* Reason String "r" */
+        disconnect[pos++] = 0x00;
+        disconnect[pos++] = 0x01;
+        disconnect[pos++] = 'r';
+    }
+    disconnect[pos++] = 0x11; /* Session Expiry Interval, Four Byte Integer */
+    disconnect[pos++] = (byte)(disc_expiry >> 24);
+    disconnect[pos++] = (byte)(disc_expiry >> 16);
+    disconnect[pos++] = (byte)(disc_expiry >> 8);
+    disconnect[pos++] = (byte)disc_expiry;
+    for (i = 0; !oom && i < MQTT_MAX_PROPS; i++) {
+        XMEMCPY(&disconnect[pos], one_prop, sizeof(one_prop));
+        pos += (int)sizeof(one_prop);
+    }
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    if (MqttBroker_Init(&broker, &net) != MQTT_CODE_SUCCESS ||
+            MqttBroker_Start(&broker) != MQTT_CODE_SUCCESS) {
+        return -1;
+    }
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect, (size_t)cpos);
+    mock_client_input_append(0, subscribe, sizeof(subscribe));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (count_subs_for(&broker, "P") != 1) {
+        MqttBroker_Stop(&broker);
+        MqttBroker_Free(&broker);
+        return -1;
+    }
+    g_clients[0].out_len = 0;
+    mock_client_input_append(0, disconnect, (size_t)pos);
+#ifndef WOLFMQTT_DYN_PROP
+    if (oom) {
+        /* Leave one free entry in the shared Property pool. */
+        while (MqttProps_Add(&hold) != NULL) {
+            free_props++;
+        }
+        (void)MqttProps_Free(hold);
+        hold = NULL;
+        for (i = 0; i < free_props - 1; i++) {
+            (void)MqttProps_Add(&hold);
+        }
+    }
+#endif
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    if (hold != NULL) {
+        (void)MqttProps_Free(hold);
+    }
+    *subs_left = count_subs_for(&broker, "P");
+    *disc_reason = -1;
+    if (g_clients[0].out_len >= 3 && g_clients[0].out_buf[0] == 0xE0) {
+        *disc_reason = g_clients[0].out_buf[2];
+    }
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+    return 0;
+}
+
+static int disconnect_v5_over_count_expiry(word32 conn_expiry,
+    word32 disc_expiry, int* subs_left, int* disc_reason)
+{
+    return disconnect_v5_over_count_expiry_ex(conn_expiry, disc_expiry, 0,
+        subs_left, disc_reason);
+}
+
+/* MQTT 5.0 section 3.14.2.2.2: the DISCONNECT Session Expiry Interval
+ * replaces the CONNECT value. It must still be applied when the DISCONNECT
+ * carries more Properties than MQTT_MAX_PROPS: 0 ends the Session, and a
+ * change from 0 to non-zero is a Protocol Error [MQTT-3.14.2-1]. */
+TEST(disconnect_v5_props_over_count_applies_session_expiry)
+{
+    int subs_left = -1;
+    int reason = -1;
+
+    /* 60 -> 0: the Session and its subscription end. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(60, 0, &subs_left,
+        &reason));
+    ASSERT_EQ(0, subs_left);
+    ASSERT_EQ(-1, reason);
+
+    /* 60 -> 120: the Session is kept. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(60, 120, &subs_left,
+        &reason));
+    ASSERT_EQ(1, subs_left);
+    ASSERT_EQ(-1, reason);
+
+    /* 0 -> 30: Protocol Error, and the Session still ends. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry(0, 30, &subs_left,
+        &reason));
+    ASSERT_EQ(MQTT_REASON_PROTOCOL_ERR, reason);
+    ASSERT_EQ(0, subs_left);
+}
+
+#ifndef WOLFMQTT_DYN_PROP
+/* MQTT 5.0 section 3.14.2.2.2: when the property pool runs out partway
+ * through the DISCONNECT Properties, its Session Expiry Interval must still
+ * replace the CONNECT value, with the 0-to-nonzero Protocol Error check
+ * [MQTT-3.14.2-1], as when the Properties exceed MQTT_MAX_PROPS. */
+TEST(disconnect_v5_props_pool_exhausted_applies_session_expiry)
+{
+    int subs_left = -1;
+    int reason = -1;
+
+    /* 60 -> 0: the Session and its subscription end. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry_ex(60, 0, 1, &subs_left,
+        &reason));
+    ASSERT_EQ(0, subs_left);
+    ASSERT_EQ(-1, reason);
+
+    /* 0 -> 30: Protocol Error. */
+    ASSERT_EQ(0, disconnect_v5_over_count_expiry_ex(0, 30, 1, &subs_left,
+        &reason));
+    ASSERT_EQ(MQTT_REASON_PROTOCOL_ERR, reason);
+    ASSERT_EQ(0, subs_left);
+}
+#endif
+
 #ifndef WOLFMQTT_DYN_PROP
 /* Connect a v5 publisher with a Will and a v3.1.1 subscriber to its Will
  * topic, leave the shared property pool one slot short of the publisher's
@@ -8084,6 +10861,73 @@ TEST(v5_invalid_fixed_header_flags_sends_malformed_disconnect)
 
     ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
         v5_bad_packet_disconnect_reason(puback, sizeof(puback), &closed));
+    ASSERT_TRUE(closed);
+}
+
+/* MQTT 5.0 section 1.5.4: a length prefix that runs past the end of the
+ * packet is a Malformed Packet. PUBLISH QoS 0, Remaining Length 4, Topic Name
+ * length 16 with only 'a' and the Property Length byte left. */
+TEST(v5_publish_topic_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte publish[] = { 0x30, 0x04, 0x00, 0x10, 'a', 0x00 };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(publish, sizeof(publish), &closed));
+    ASSERT_TRUE(closed);
+}
+
+/* SUBSCRIBE packet id 1, Property Length 0, Topic Filter length 16 with only
+ * "ab" left in the packet. */
+TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte subscribe[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x10, 'a', 'b'
+    };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(subscribe, sizeof(subscribe),
+            &closed));
+    ASSERT_TRUE(closed);
+}
+
+/* PUBACK, PUBREC, PUBREL and PUBCOMP, each with packet id 1, Reason Code 0x00
+ * and a Property Length of 16 with nothing left in the packet (Remaining
+ * Length 4): a length past the packet is a Malformed Packet (MQTT 5.0 section
+ * 1.5.4), answered with DISCONNECT 0x81 like any other packet. */
+TEST(v5_pub_ack_property_length_past_packet_sends_malformed_disconnect)
+{
+#if WOLFMQTT_MAX_QOS >= 2
+    static const byte first[] = { 0x40, 0x50, 0x62, 0x70 };
+#else
+    static const byte first[] = { 0x40 };
+#endif
+    byte ack[] = { 0x40, 0x04, 0x00, 0x01, 0x00, 0x10 };
+    int closed;
+    int k;
+
+    for (k = 0; k < (int)sizeof(first); k++) {
+        ack[0] = first[k];
+        closed = 0;
+        ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+            v5_bad_packet_disconnect_reason(ack, sizeof(ack), &closed));
+        ASSERT_TRUE(closed);
+    }
+}
+
+/* UNSUBSCRIBE packet id 1, Property Length 0, Topic Filter length 16 with only
+ * "ab" left in the packet. */
+TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect)
+{
+    static const byte unsubscribe[] = {
+        0xA2, 0x07, 0x00, 0x01, 0x00, 0x00, 0x10, 'a', 'b'
+    };
+    int closed = 0;
+
+    ASSERT_EQ(ERROR_DISCONNECT_REASON(MQTT_REASON_MALFORMED_PACKET),
+        v5_bad_packet_disconnect_reason(unsubscribe, sizeof(unsubscribe),
+            &closed));
     ASSERT_TRUE(closed);
 }
 
@@ -9333,6 +12177,18 @@ TEST(queued_publish_expired_before_delivery_dropped)
     long wire_expiry;
 
     ASSERT_EQ(0, queued_publish_after_wait(11, 10, &wire_expiry));
+}
+
+/* [MQTT-3.3.2-5] The copy may only be deleted once its Message Expiry
+ * Interval has passed. The broker clock counts whole seconds, so a wait of
+ * exactly the interval (10 s by the clock) may be less than 10 s in real
+ * time: the copy is still delivered, with 0 s left. */
+TEST(queued_publish_not_expired_at_interval)
+{
+    long wire_expiry = -1;
+
+    ASSERT_EQ(1, queued_publish_after_wait(10, 10, &wire_expiry));
+    ASSERT_EQ(0, wire_expiry);
 }
 
 /* [MQTT-3.3.2-6] A queued copy is delivered with the received Message Expiry
@@ -10797,6 +13653,63 @@ TEST(publish_fanout_alloc_failure_v311_not_acked)
     MqttBroker_Free(&broker);
 }
 
+/* A client whose Session was established and that the broker then marked
+ * disconnected (connected cleared, as a queue-full DISCONNECT does to a
+ * WebSocket client whose transport cannot be closed at once) is not a
+ * pre-CONNECT client. Its next packet must end the connection as an abnormal
+ * close, keeping its persistent Session, rather than deleting the Session
+ * through the [MQTT-3.1.0-1] first-packet check. */
+TEST(disconnected_established_client_keeps_session)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    BrokerClient* bc;
+    BrokerSub* sub;
+    int kept = 0;
+    int i;
+    /* v3.1.1 CONNECT, CleanSession=0, ClientId "S" */
+    static const byte connect_s[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x01
+    };
+    static const byte ping_req[] = { 0xC0, 0x00 };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 8; i++) {
+        MqttBroker_Step(&broker);
+    }
+    bc = find_broker_client(&broker, "S");
+    ASSERT_NOT_NULL(bc);
+    bc->connected = 0;
+
+    mock_client_input_append(0, ping_req, sizeof(ping_req));
+    for (i = 0; i < 4; i++) {
+        MqttBroker_Step(&broker);
+    }
+    ASSERT_NULL(find_broker_client(&broker, "S"));
+    ASSERT_NOT_NULL(find_orphan_session(&broker, "S"));
+    for (sub = broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->client == NULL && sub->client_id != NULL &&
+                XSTRCMP(sub->client_id, "S") == 0 &&
+                XSTRCMP(sub->filter, "x") == 0) {
+            kept = 1;
+        }
+    }
+    ASSERT_TRUE(kept);
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+
 /* The same holds when the subscriber is offline: its QoS 1/2 copy is queued
  * on the orphaned Session, and failing to allocate that copy must not be
  * acknowledged as a successful publish either. */
@@ -10876,6 +13789,88 @@ TEST(publish_offline_fanout_alloc_failure_v311_not_acked)
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
 }
+
+#if WOLFMQTT_MAX_QOS >= 2
+/* MQTT 3.1.1 section 4.3.3: the receiver sends PUBREC only after accepting
+ * ownership. A v3.1.1 QoS 2 PUBLISH whose fan-out fails is not acknowledged
+ * and the connection is closed, so its Packet Identifier must not stay marked
+ * as awaiting PUBREL: the DUP retransmission after reconnect [MQTT-4.4.0-1]
+ * must then be routed, not dropped as a duplicate. */
+TEST(publish_fanout_alloc_failure_v311_qos2_retransmit_routed)
+{
+    MqttBroker broker;
+    MqttBrokerNet net;
+    size_t sub_mark;
+    int i;
+    /* v3.1.1 CONNECT, CleanSession=0, ClientId "P". */
+    static const byte connect_pub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'P'
+    };
+    static const byte connect_sub[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x02, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+    /* SUBSCRIBE packet_id 1, filter "x", QoS 2. */
+    static const byte subscribe_x[] = {
+        0x82, 0x06, 0x00, 0x01, 0x00, 0x01, 'x', 0x02
+    };
+    /* PUBLISH QoS 2, topic "x", packet_id 7, payload "p". */
+    static const byte publish_x[] = {
+        0x34, 0x06, 0x00, 0x01, 'x', 0x00, 0x07, 'p'
+    };
+    /* Same PUBLISH with DUP set. */
+    static const byte publish_x_dup[] = {
+        0x3C, 0x06, 0x00, 0x01, 'x', 0x00, 0x07, 'p'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&broker, 0, sizeof(broker));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&broker, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&broker));
+
+    reset_mock_clients(3);
+    g_clients_active = 2;
+    mock_client_input_append(0, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(1, connect_sub, sizeof(connect_sub));
+    mock_client_input_append(1, subscribe_x, sizeof(subscribe_x));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+    sub_mark = g_clients[1].out_len;
+
+    /* Let the inbound QoS 2 record and the topic copy succeed, then fail
+     * the subscriber's queued copy. */
+    mock_client_input_append(0, publish_x, sizeof(publish_x));
+    broker_test_fail_alloc_after(2);
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+    broker_test_disable_alloc_failure();
+
+    ASSERT_EQ(1, g_alloc_failure_count);
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
+        g_clients[0].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ((int)sub_mark, (int)g_clients[1].out_len);
+
+    /* P resumes its Session and resends the unacknowledged PUBLISH. */
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_pub, sizeof(connect_pub));
+    mock_client_input_append(2, publish_x_dup, sizeof(publish_x_dup));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&broker);
+    }
+
+    ASSERT_EQ(1, count_packets_of_type(g_clients[2].out_buf,
+        g_clients[2].out_len, MQTT_PACKET_TYPE_PUBLISH_REC));
+    ASSERT_EQ(1, count_packets_of_type(g_clients[1].out_buf + sub_mark,
+        g_clients[1].out_len - sub_mark, MQTT_PACKET_TYPE_PUBLISH));
+
+    MqttBroker_Stop(&broker);
+    MqttBroker_Free(&broker);
+}
+#endif /* WOLFMQTT_MAX_QOS >= 2 */
 
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
 /* A v5 publisher is told with a failure Reason Code instead (MQTT 5.0
@@ -12713,9 +15708,9 @@ TEST(connack_session_present_v5_set_on_resumed_session)
 /* The broker has no Shared Subscription routing, so it must not let a v5
  * client believe otherwise. MQTT 5.0 section 3.2.2.3.15: an absent Shared
  * Subscription Available property means "supported", so CONNACK must carry
- * it with value 0. A '$share/' filter (section 4.8.2) is then refused with
- * SUBACK Reason Code 0x9E (section 3.9.3) instead of being stored and matched
- * literally. */
+ * it with value 0. A '$share/' filter (section 4.8.2) is then a Protocol
+ * Error answered with DISCONNECT 0x9E and a close (sections 3.2.2.3.13 and
+ * 4.13.1), instead of being stored and matched literally. */
 TEST(broker_shared_subscription_not_supported_v5)
 {
     MqttBroker broker;
@@ -12774,8 +15769,13 @@ TEST(broker_shared_subscription_not_supported_v5)
     }
     ASSERT_EQ(0, shared_avail);
 
-    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+    /* DISCONNECT, Remaining Length 1, Reason Code 0x9E */
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
         g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_TRUE(g_clients[0].out_len >= 3);
+    ASSERT_EQ(0xE0, g_clients[0].out_buf[g_clients[0].out_len - 3]);
+    ASSERT_EQ(0x01, g_clients[0].out_buf[g_clients[0].out_len - 2]);
     last_byte = g_clients[0].out_buf[g_clients[0].out_len - 1];
     ASSERT_EQ(MQTT_REASON_SS_NOT_SUPPORTED, last_byte);
 
@@ -13108,10 +16108,10 @@ TEST(broker_no_wildcards_suback_grants_plain_filter)
 }
 
 #ifdef WOLFMQTT_V5
-/* v5 section 3.9.3: Wildcard Subscriptions not supported uses Reason Code
- * 0xA2 rather than the generic 0x80 Failure that v3.1.1 returns. The
- * broker must surface that distinction so v5 clients receive an
- * actionable diagnostic. */
+/* MQTT 5.0 section 3.2.2.3.11: a v5 SUBSCRIBE with a wildcard filter when the
+ * Server advertised Wildcard Subscription Available = 0 is a Protocol Error
+ * answered with DISCONNECT 0xA2 and a close (section 4.13.1), not the generic
+ * SUBACK 0x80 Failure that v3.1.1 returns. */
 TEST(broker_no_wildcards_suback_v5_reason_code)
 {
     MqttBroker broker;
@@ -13151,8 +16151,13 @@ TEST(broker_no_wildcards_suback_v5_reason_code)
         MqttBroker_Step(&broker);
     }
 
-    ASSERT_EQ(1, count_packets_of_type(g_clients[0].out_buf,
+    /* DISCONNECT, Remaining Length 1, Reason Code 0xA2 */
+    ASSERT_EQ(0, count_packets_of_type(g_clients[0].out_buf,
         g_clients[0].out_len, MQTT_PACKET_TYPE_SUBSCRIBE_ACK));
+    ASSERT_TRUE(g_clients[0].closed);
+    ASSERT_TRUE(g_clients[0].out_len >= 3);
+    ASSERT_EQ(0xE0, g_clients[0].out_buf[g_clients[0].out_len - 3]);
+    ASSERT_EQ(0x01, g_clients[0].out_buf[g_clients[0].out_len - 2]);
     last_byte = g_clients[0].out_buf[g_clients[0].out_len - 1];
     ASSERT_EQ(MQTT_REASON_WILDCARD_SUB_NOT_SUP, last_byte);
 
@@ -14408,8 +17413,9 @@ TEST(pending_will_publish_time_uses_min_of_delay_and_session_expiry)
     ASSERT_TRUE(pw != NULL);
     /* Pre-fix, BrokerPendingWill_Add computed publish_time from
      * will_delay_sec alone (now + 3600); Session Expiry was never
-     * consulted. */
-    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)30, pw->publish_time);
+     * consulted. The deadline is the 30 s Session Expiry plus the one-tick
+     * round-up that keeps a whole-second clock from firing early. */
+    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)(30 + 1), pw->publish_time);
 
     MqttBroker_Stop(&broker);
     MqttBroker_Free(&broker);
@@ -14556,8 +17562,9 @@ TEST(will_delay_interval_capped)
     }
     ASSERT_TRUE(pw != NULL);
     /* 4600 exceeds the 3600 cap; with mock time pinned at 0 and an infinite
-     * Session Expiry the publish time is the clamped delay. */
-    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)BROKER_MAX_WILL_DELAY_SEC,
+     * Session Expiry the publish time is the clamped delay plus the one-tick
+     * round-up that keeps a whole-second clock from firing early. */
+    ASSERT_EQ((WOLFMQTT_BROKER_TIME_T)BROKER_MAX_WILL_DELAY_SEC + 1,
         pw->publish_time);
 
     MqttBroker_Stop(&broker);
@@ -15622,6 +18629,119 @@ TEST(persist_handoff_sent_qos1_restart_keeps_dup)
     MqttBroker_Stop(&restored);
     MqttBroker_Free(&restored);
 }
+
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.3.1-12] A v3.1.1 resume drops Retain As Published from the Session
+ * (see broker_v311_resume_of_v5_session_drops_retain_as_published), and the
+ * stored copy of a delivery still awaiting its acknowledgement must drop it
+ * too: after a restart, a v5 resume of that Session re-sends the delivery
+ * from the store through a subscription whose Retain As Published is now 0.
+ * Wire: v5 CONNECT "S", Clean Start 0, Session Expiry 300; SUBSCRIBE "r"
+ * options 0x09 (Retain As Published, QoS 1); v5 PUBLISH QoS 1 RETAIN "r" id
+ * 1 payload "p"; v3.1.1 CONNECT "S", Clean Session 0 (never acknowledges). */
+TEST(persist_v311_resume_drops_rap_from_stored_delivery)
+{
+    MqttBroker source;
+    MqttBroker restored;
+    MqttBrokerNet net;
+    MqttBrokerPersistHooks hooks;
+    PersistOrderStore store;
+    int i;
+    int publishes;
+    int retained = -1;
+    static const byte connect_s5[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x01, 0x2C,
+        0x00, 0x01, 'S'
+    };
+    static const byte subscribe_r_rap[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'r', 0x09
+    };
+    static const byte connect_p[] = {
+        0x10, 0x0E, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x02, 0x00, 0x3C, 0x00, 0x00, 0x01, 'P'
+    };
+    static const byte publish_r[] = {
+        0x33, 0x07, 0x00, 0x01, 'r', 0x00, 0x01, 0x00, 'p'
+    };
+    static const byte connect_s311[] = {
+        0x10, 0x0D, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x04, 0x00, 0x00, 0x3C, 0x00, 0x01, 'S'
+    };
+
+    install_mock_net(&net);
+    XMEMSET(&source, 0, sizeof(source));
+    XMEMSET(&restored, 0, sizeof(restored));
+    XMEMSET(&hooks, 0, sizeof(hooks));
+    XMEMSET(&store, 0, sizeof(store));
+    hooks.kv_put = persist_keyed_put;
+    hooks.kv_get = persist_order_get;
+    hooks.kv_iter = persist_order_iter;
+    hooks.ctx = &store;
+#ifdef WOLFMQTT_BROKER_PERSIST_ENCRYPT
+    hooks.derive_key = persist_order_derive_key;
+#endif
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&source, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_SetPersistHooks(&source, &hooks));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, BrokerPersist_Restore(&source));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&source));
+    reset_mock_clients(2);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    mock_client_input_append(0, subscribe_r_rap, sizeof(subscribe_r_rap));
+    mock_client_input_append(1, connect_p, sizeof(connect_p));
+    for (i = 0; i < 12; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    g_clients[0].read_err = 1;
+    for (i = 0; i < 4 && !g_clients[0].closed; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    ASSERT_TRUE(g_clients[0].closed);
+
+    /* Queued, and stored, for the offline Session */
+    mock_client_input_append(1, publish_r, sizeof(publish_r));
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    ASSERT_EQ(1, store.outq_count);
+
+    /* The v3.1.1 resume gets it without RETAIN and does not acknowledge */
+    g_clients_active = 3;
+    mock_client_input_append(2, connect_s311, sizeof(connect_s311));
+    for (i = 0; i < 8; i++) {
+        (void)MqttBroker_Step(&source);
+    }
+    publishes = count_publish_retain(g_clients[2].out_buf,
+        g_clients[2].out_len, &retained);
+    ASSERT_EQ(1, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&source);
+    MqttBroker_Free(&source);
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Init(&restored, &net));
+    ASSERT_EQ(MQTT_CODE_SUCCESS,
+        MqttBroker_SetPersistHooks(&restored, &hooks));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, BrokerPersist_Restore(&restored));
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttBroker_Start(&restored));
+    reset_mock_clients(1);
+    mock_client_input_append(0, connect_s5, sizeof(connect_s5));
+    for (i = 0; i < 16; i++) {
+        (void)MqttBroker_Step(&restored);
+    }
+
+    retained = -1;
+    publishes = count_publish_retain(g_clients[0].out_buf,
+        g_clients[0].out_len, &retained);
+    ASSERT_EQ(1, publishes);
+    ASSERT_EQ(0, retained);
+
+    MqttBroker_Stop(&restored);
+    MqttBroker_Free(&restored);
+}
+#endif /* WOLFMQTT_V5 */
 #endif /* WOLFMQTT_MAX_QOS >= 1 */
 
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL) && \
@@ -19090,6 +22210,63 @@ TEST(broker_persist_retained_clock_rollback_keeps_records)
     persist_down(&f);
 }
 
+/* Return the options of the subscription to filter "x", or -1 if none. */
+static int persist_sub_x_options(PersistFixture* f)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        if (f->broker.subs[i].in_use &&
+                XSTRCMP(f->broker.subs[i].filter, "x") == 0) {
+            return f->broker.subs[i].options;
+        }
+    }
+#else
+    BrokerSub* sub;
+    for (sub = f->broker.subs; sub != NULL; sub = sub->next) {
+        if (sub->filter != NULL && XSTRCMP(sub->filter, "x") == 0) {
+            return sub->options;
+        }
+    }
+#endif
+    return -1;
+}
+
+/* No Local and Retain As Published belong to the subscription and so to the
+ * Session State (MQTT 5.0 section 4.1), so a restart must restore them with
+ * the subscription. S connects with Session Expiry 3600 and subscribes to
+ * "x" with options 0x0D (Retain As Published, No Local, QoS 1). */
+TEST(broker_persist_subscription_options_restored)
+{
+    PersistFixture f;
+    /* v5 CONNECT, Clean Start 0, props: Session Expiry Interval 3600,
+     * ClientId "S". Remaining Length 10 + 1 + 5 + 3 = 19. */
+    static const byte connect_s[] = {
+        0x10, 0x13, 0x00, 0x04, 'M', 'Q', 'T', 'T',
+        0x05, 0x00, 0x00, 0x3C,
+        0x05, 0x11, 0x00, 0x00, 0x0E, 0x10,
+        0x00, 0x01, 'S'
+    };
+    /* v5 SUBSCRIBE packet id 1, no properties, "x", options 0x0D */
+    static const byte subscribe_x[] = {
+        0x82, 0x07, 0x00, 0x01, 0x00, 0x00, 0x01, 'x', 0x0D
+    };
+
+    kv_reset();
+    ASSERT_TRUE(persist_up(&f));
+    mock_client_input_append(0, connect_s, sizeof(connect_s));
+    mock_client_input_append(0, subscribe_x, sizeof(subscribe_x));
+    persist_pump(&f, 8);
+    ASSERT_EQ(MQTT_SUBSCRIBE_NO_LOCAL | MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED,
+        persist_sub_x_options(&f));
+    persist_down(&f);
+
+    ASSERT_TRUE(persist_up(&f));
+    ASSERT_EQ(MQTT_SUBSCRIBE_NO_LOCAL | MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED,
+        persist_sub_x_options(&f));
+    persist_down(&f);
+}
+
 #endif /* WOLFMQTT_BROKER_PERSIST && WOLFMQTT_BROKER_RETAINED && WOLFMQTT_V5 */
 
 int main(int argc, char** argv)
@@ -19175,6 +22352,10 @@ int main(int argc, char** argv)
     RUN_TEST(connect_unauth_client_id_does_not_take_over_victim);
     RUN_TEST(connect_auth_user_only_start_rejected);
     RUN_TEST(connect_auth_pass_only_start_rejected);
+#ifdef ENABLE_MQTT_WEBSOCKET
+    RUN_TEST(broker_start_ws_ca_without_cert_rejected);
+    RUN_TEST(broker_start_ws_cert_without_key_rejected);
+#endif
     RUN_TEST(connect_auth_partial_config_fails_closed);
     RUN_TEST(connect_auth_partial_pass_only_fails_closed);
     RUN_TEST(broker_set_auth_pass_valid);
@@ -19199,8 +22380,28 @@ int main(int argc, char** argv)
     RUN_TEST(broker_dyn_client_admission_cap);
 #endif
     RUN_TEST(connect_takeover_of_empty_persistent_session_reports_present);
+#if defined(WOLFMQTT_BROKER_RETAINED) && defined(WOLFMQTT_STATIC_MEMORY) && \
+    (BROKER_MAX_PAYLOAD_LEN + 16 < BROKER_RX_BUF_SZ)
+    RUN_TEST(broker_retained_oversize_replacement_never_serves_stale);
+#endif
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+    RUN_TEST(connect_v5_delayed_will_refused_when_pending_pool_full);
+    RUN_TEST(connect_v5_delayed_will_zero_expiry_needs_no_pending_slot);
+#endif
+#ifdef WOLFMQTT_V5
+    RUN_TEST(broker_v5_no_local_not_forwarded_to_publisher);
+#ifdef WOLFMQTT_BROKER_WILL
+    RUN_TEST(broker_v5_no_local_skips_own_immediate_will);
+    RUN_TEST(broker_v5_no_local_skips_own_delayed_will);
+    RUN_TEST(broker_v5_no_local_skips_own_will_on_takeover);
+    RUN_TEST(broker_v5_no_local_will_still_queued_by_other_sub);
+#endif
+    RUN_TEST(broker_v5_retain_as_published_forwards_retain_flag);
+    RUN_TEST(broker_v311_resume_of_v5_session_drops_retain_as_published);
+#endif
 #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_RETAINED)
     RUN_TEST(broker_v5_retained_delivery_keeps_properties);
+    RUN_TEST(broker_v5_retained_not_expired_at_interval);
     RUN_TEST(broker_v5_retained_replacement_never_serves_stale);
 #ifndef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(broker_v5_retained_deferred_delete_frees_properties);
@@ -19217,6 +22418,7 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_BROKER_WILDCARDS
     RUN_TEST(broker_dollar_topic_not_matched_by_leading_wildcard);
+    RUN_TEST(broker_topic_match_plus_then_hash_matches_empty_level);
 #endif
 #if defined(WOLFMQTT_BROKER_WILL) && !defined(BROKER_ALLOW_CLIENT_DOLLAR_TOPICS)
     RUN_TEST(broker_v311_dollar_will_topic_refused);
@@ -19226,6 +22428,8 @@ int main(int argc, char** argv)
 #endif
 #if defined(WOLFMQTT_BROKER_PERSIST) && !defined(WOLFMQTT_STATIC_MEMORY)
     RUN_TEST(broker_publish_scrubs_topic_copy);
+    RUN_TEST(broker_unsubscribe_scrubs_sub_client_id);
+    RUN_TEST(broker_clean_session_close_scrubs_sub_client_id);
 #endif
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(broker_v5_unmatched_pubrec_pubrel_not_found);
@@ -19241,6 +22445,10 @@ int main(int argc, char** argv)
 #endif
 #ifdef WOLFMQTT_V5
     RUN_TEST(connect_v5_emptyid_assigned_id_emitted);
+    RUN_TEST(connect_v5_connack_scrubbed_from_tx_buf);
+#if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_NONBLOCK)
+    RUN_TEST(connect_v5_deferred_connack_scrubbed_from_tx_buf);
+#endif
     RUN_TEST(connect_v5_emptyid_assigned_id_survives_prop_pool_pressure);
     RUN_TEST(connect_v5_emptyid_clean0_accepted);
     RUN_TEST(unsubscribe_v5_reason_codes);
@@ -19263,7 +22471,31 @@ int main(int argc, char** argv)
     RUN_TEST(qos2_inbound_cap_v5_disconnect_receive_max_exceeded);
 #endif
     RUN_TEST(qos2_pubrel_unknown_id_still_pubcomps);
+    RUN_TEST(publish_larger_than_rx_buf_closes_without_ack);
+    RUN_TEST(unsubscribe_does_not_remove_other_clients_subscription);
+    RUN_TEST(subscribe_over_max_topics_refuses_extra_filters);
+    RUN_TEST(unsubscribe_over_max_topics_removes_extra_filters);
+    RUN_TEST(subscribe_over_max_topics_malformed_extra_closes);
+    RUN_TEST(over_max_topics_bad_utf8_or_nul_extra_closes);
+#if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_STATIC_MEMORY)
+    RUN_TEST(over_max_topics_ack_too_large_changes_nothing);
+    RUN_TEST(over_max_topics_ack_exact_fit_is_sent);
+#endif
+#ifdef WOLFMQTT_V5
+    RUN_TEST(subscribe_over_max_topics_v5_subscription_id_disconnects);
+#endif
+    RUN_TEST(reconnect_different_client_does_not_inherit_orphaned_subs);
+#if WOLFMQTT_MAX_QOS >= 2
+    RUN_TEST(qos2_dedup_survives_live_takeover);
+#endif
     RUN_TEST(qos2_publish_with_offline_durable_subscriber);
+#ifdef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(static_orphan_drain_write_failure_scrubs_tx_buf);
+#endif
+#ifdef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(static_publish_topic_length_boundary);
+    RUN_TEST(static_subscribe_filter_length_boundary);
+#endif
     RUN_TEST(qos2_publish_then_abrupt_close_offline_subscriber);
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 #ifndef WOLFMQTT_STATIC_MEMORY
@@ -19288,6 +22520,10 @@ int main(int argc, char** argv)
 #endif
     RUN_TEST(publish_fanout_alloc_failure_v311_not_acked);
     RUN_TEST(publish_offline_fanout_alloc_failure_v311_not_acked);
+    RUN_TEST(disconnected_established_client_keeps_session);
+#if WOLFMQTT_MAX_QOS >= 2
+    RUN_TEST(publish_fanout_alloc_failure_v311_qos2_retransmit_routed);
+#endif
 #if defined(WOLFMQTT_V5) && WOLFMQTT_MAX_QOS >= 2
     RUN_TEST(publish_fanout_alloc_failure_v5_qos2_pubrec_failure);
 #endif
@@ -19332,7 +22568,7 @@ int main(int argc, char** argv)
     RUN_TEST(puback_write_failure_fires_will);
 #endif
 #endif
-    RUN_TEST(broker_keepalive_expires_at_exact_deadline);
+    RUN_TEST(broker_keepalive_never_expires_early);
     RUN_TEST(broker_step_reports_listener_accept_failure);
 #if !defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
     RUN_TEST(disconnect_v311_nonzero_remain_len_fires_will);
@@ -19345,6 +22581,12 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_reason_0_discards_will);
     RUN_TEST(disconnect_v5_reason_4_publishes_will);
     RUN_TEST(disconnect_v5_reason_error_publishes_will);
+    RUN_TEST(will_delay_never_published_early);
+#ifndef WOLFMQTT_STATIC_MEMORY
+    RUN_TEST(delayed_will_storage_reserved_at_connect);
+#endif
+    RUN_TEST(session_expiry_never_discarded_early);
+    RUN_TEST(pending_will_published_on_clean_start_reconnect);
     RUN_TEST(takeover_v5_zero_will_delay_publishes_will);
     RUN_TEST(takeover_v5_own_will_not_sent_after_disconnect);
 #if !defined(WOLFMQTT_STATIC_MEMORY) && WOLFMQTT_MAX_QOS >= 1
@@ -19357,6 +22599,11 @@ int main(int argc, char** argv)
     RUN_TEST(takeover_v5_will_delay_resumed_session_discards_will);
     RUN_TEST(takeover_v5_clean_start_publishes_will);
     RUN_TEST(takeover_v5_zero_session_expiry_publishes_will);
+    RUN_TEST(disconnect_v5_props_over_count_discards_will);
+    RUN_TEST(disconnect_v5_props_over_count_applies_session_expiry);
+#ifndef WOLFMQTT_DYN_PROP
+    RUN_TEST(disconnect_v5_props_pool_exhausted_applies_session_expiry);
+#endif
 #ifndef WOLFMQTT_DYN_PROP
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_0_discards_will);
     RUN_TEST(disconnect_v5_props_pool_exhausted_reason_4_publishes_will);
@@ -19403,6 +22650,7 @@ int main(int argc, char** argv)
 #endif
 #if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_V5)
     RUN_TEST(queued_publish_expired_before_delivery_dropped);
+    RUN_TEST(queued_publish_not_expired_at_interval);
     RUN_TEST(queued_publish_expiry_reduced_by_wait);
     RUN_TEST(queued_publish_zero_expiry_dropped);
     RUN_TEST(queued_publish_expired_behind_inflight_cap_dropped);
@@ -19447,6 +22695,7 @@ int main(int argc, char** argv)
     RUN_TEST(broker_persist_retained_without_expiry_survives_sweep);
     RUN_TEST(broker_persist_retained_explicit_delete_drops_one_record);
     RUN_TEST(broker_persist_retained_clock_rollback_keeps_records);
+    RUN_TEST(broker_persist_subscription_options_restored);
 #endif
 #ifndef WOLFMQTT_STATIC_MEMORY
     RUN_TEST(broker_subscription_client_id_alloc_failure_atomic);
@@ -19522,6 +22771,10 @@ int main(int argc, char** argv)
     RUN_TEST(disconnect_v5_session_expiry_raise_sends_protocol_error);
 #endif
     RUN_TEST(v5_invalid_fixed_header_flags_sends_malformed_disconnect);
+    RUN_TEST(v5_publish_topic_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_subscribe_filter_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_pub_ack_property_length_past_packet_sends_malformed_disconnect);
+    RUN_TEST(v5_unsubscribe_filter_length_past_packet_sends_malformed_disconnect);
     RUN_TEST(v5_second_connect_sends_protocol_error_disconnect);
     RUN_TEST(v5_pingreq_with_body_sends_malformed_disconnect);
     RUN_TEST(v5_unexpected_auth_sends_protocol_error_disconnect);
@@ -19655,6 +22908,9 @@ int main(int argc, char** argv)
     #endif
 #if WOLFMQTT_MAX_QOS >= 1
     RUN_TEST(persist_handoff_sent_qos1_restart_keeps_dup);
+#ifdef WOLFMQTT_V5
+    RUN_TEST(persist_v311_resume_drops_rap_from_stored_delivery);
+#endif
 #endif
     RUN_TEST(persist_mixed_qos_queue_preserves_fifo);
     #if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL) && \

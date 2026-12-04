@@ -347,6 +347,9 @@ WOLFMQTT_LOCAL int MqttWriteStart(MqttClient* client, MqttMsgStat* stat)
 }
 WOLFMQTT_LOCAL void MqttWriteStop(MqttClient* client, MqttMsgStat* stat)
 {
+    if (client == NULL || stat == NULL) {
+        return;
+    }
 #ifdef WOLFMQTT_DEBUG_CLIENT
     if (!stat->isWriteActive) {
         MQTT_TRACE_MSG("Warning, send not locked!");
@@ -470,6 +473,15 @@ WOLFMQTT_LOCAL void MqttReadStop(MqttClient* client, MqttMsgStat* stat)
         wm_SemUnlock(&client->lockRecv);
     #endif
     }
+}
+
+/* The receive stream can no longer be trusted to start on a packet
+ * boundary: report the connection as down and refuse further reads and
+ * sends until a new transport is opened. */
+static void MqttClient_StreamLost(MqttClient* client)
+{
+    (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED,
+        MQTT_CLIENT_FLAG_STREAM_LOST);
 }
 
 #ifdef WOLFMQTT_V5
@@ -1590,6 +1602,39 @@ static int MqttClient_OwnsIoLock(MqttClient *client, int check_write)
     return owns;
 }
 
+/* May stat's object hold lockSend or lockRecv for a thread other than this
+ * one? Such an object belongs to that thread: a MqttClient_CancelMessage from
+ * here would reset its state and release a lock it is still using. Without
+ * thread identities the owner cannot be told apart, so any held lock counts.
+ * Caller must hold lockClient. */
+static int MqttClient_IoHeldForOther(const MqttClient *client,
+    const MqttMsgStat* stat)
+{
+    int other = 0;
+
+#ifdef WOLFMQTT_THREAD_ID_T
+    if (stat->isWriteActive && client->write.isActive &&
+            client->write_owner_valid &&
+            !WOLFMQTT_THREAD_EQUAL(client->write_owner,
+                WOLFMQTT_THREAD_SELF())) {
+        other = 1;
+    }
+    if (stat->isReadActive && client->read.isActive &&
+            client->read_owner_valid &&
+            !WOLFMQTT_THREAD_EQUAL(client->read_owner,
+                WOLFMQTT_THREAD_SELF())) {
+        other = 1;
+    }
+#else
+    (void)client;
+    if (stat->isWriteActive || stat->isReadActive) {
+        other = 1;
+    }
+#endif
+
+    return other;
+}
+
 /* Mark a reader done with resp and wake any thread waiting to unlink it.
  * Caller must hold lockClient. */
 void MqttClient_RespList_EndProcessing(MqttClient *client, MqttPendResp *resp)
@@ -1759,6 +1804,49 @@ int MqttClient_RespList_Find(MqttClient *client,
     return rc;
 }
 #endif /* WOLFMQTT_MULTITHREAD */
+
+/* Cancel the MqttClient_Ping request object on connect or disconnect, unless
+ * a thread is inside MqttClient_Ping or the ping may hold an I/O lock for
+ * another thread: the request then belongs to that thread, which finishes it
+ * (failing once the connection is gone). The decision and the cancel are one
+ * step for MqttClient_Ping, which refuses to start or resume while
+ * ping_cancelling is set. */
+static int MqttClient_CancelAppPing(MqttClient *client)
+{
+    int rc;
+#ifdef WOLFMQTT_MULTITHREAD
+    int skip = 0;
+
+    rc = wm_SemLock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    if (client->ping_calls > 0 ||
+            MqttClient_IoHeldForOther(client, &client->ping.stat)) {
+        skip = 1;
+    }
+    else {
+        client->ping_cancelling = 1;
+    }
+    wm_SemUnlock(&client->lockClient);
+    if (skip) {
+        return MQTT_CODE_SUCCESS;
+    }
+#endif
+
+    rc = MqttClient_CancelMessage(client, (MqttObject*)&client->ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    if (wm_SemLock(&client->lockClient) == MQTT_CODE_SUCCESS) {
+        client->ping_cancelling = 0;
+        wm_SemUnlock(&client->lockClient);
+    }
+    else if (rc == MQTT_CODE_SUCCESS) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_SYSTEM);
+    }
+#endif
+    return rc;
+}
 
 #ifdef WOLFMQTT_V5
 /* Populate client fields from CONNACK server properties so that the
@@ -2555,6 +2643,18 @@ static int MqttClient_HandlePacket(MqttClient* client,
     return rc;
 }
 
+/* A read phase can only resume while this object still holds lockRecv; once
+ * released, restart at MQTT_MSG_BEGIN so MqttReadStart reacquires it. */
+static void MqttClient_ResetStaleRead(MqttMsgStat* stat)
+{
+    if (!stat->isReadActive &&
+            (stat->read == MQTT_MSG_HEADER ||
+             stat->read == MQTT_MSG_PAYLOAD ||
+             stat->read == MQTT_MSG_PAYLOAD2)) {
+        stat->read = MQTT_MSG_BEGIN;
+    }
+}
+
 /* [MQTT-4.13.1] Malformed/protocol-invalid data requires disconnect. */
 static int MqttClient_IsFatalProtoError(int rc)
 {
@@ -2727,6 +2827,7 @@ static int MqttClient_WaitType(MqttClient *client, void *packet_obj,
 
     /* all packet type structures must have MqttMsgStat at top */
     mms_stat = (wait_stat != NULL) ? wait_stat : (MqttMsgStat*)packet_obj;
+    MqttClient_ResetStaleRead(mms_stat);
 
 wait_again:
 
@@ -2761,8 +2862,22 @@ wait_again:
             }
         #endif
 
+            /* Unread bytes of a lost stream may sit mid-packet; never parse
+             * them as a new fixed header (MQTT 3.1.1 section 2.2.3). */
+            if ((MqttClient_Flags(client, 0, 0) &
+                    MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+            }
+
             if ((rc = MqttReadStart(client, mms_stat)) != 0) {
                 return rc;
+            }
+            /* The previous lockRecv holder can have lost the stream after the
+             * check above; recheck now that no reader can change it. */
+            if ((MqttClient_Flags(client, 0, 0) &
+                    MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+                MqttReadStop(client, mms_stat);
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
             }
 
         #ifdef WOLFMQTT_MULTITHREAD
@@ -2790,7 +2905,11 @@ wait_again:
             /* handle failure */
             if (rc <= 0) {
             #ifdef WOLFMQTT_NONBLOCK
-                if (rc == MQTT_CODE_CONTINUE &&
+                /* A timeout or wake-up can end the same call that consumed
+                 * part of the packet, so advance on any resumable result. */
+                if ((rc == MQTT_CODE_CONTINUE ||
+                     rc == MQTT_CODE_ERROR_TIMEOUT ||
+                     rc == MQTT_CODE_STDIN_WAKE) &&
                     (client->packet.stat > MQTT_PK_BEGIN ||
                      client->read.total > 0)
                 ) {
@@ -2801,15 +2920,18 @@ wait_again:
                 /* A blocking read cannot resume a packet: the partial state
                  * is discarded below, but its bytes have already left the
                  * transport, so the next read would parse the rest of this
-                 * packet as a new one. A timeout after part of a packet
-                 * arrived therefore ends the connection rather than reading
-                 * as an idle wait. */
-                if (rc == MQTT_CODE_ERROR_TIMEOUT &&
+                 * packet as a new one. Any failure after part of a packet
+                 * arrived (a timeout, a wake-up, a zero-byte body read)
+                 * therefore ends the connection rather than reading as an
+                 * idle wait (MQTT 3.1.1 section 2.2.3). */
+                if (rc < 0 &&
                     (client->packet.stat > MQTT_PK_BEGIN ||
                      client->read.pos > 0)) {
-                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
-                    (void)MqttClient_Flags(client,
-                        MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+                    if (rc == MQTT_CODE_ERROR_TIMEOUT ||
+                            rc == MQTT_CODE_STDIN_WAKE) {
+                        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                    }
+                    MqttClient_StreamLost(client);
                 }
             #endif
                 break;
@@ -3164,6 +3286,10 @@ wait_again:
      * a local ack-encode failure below must not tear down a healthy link. */
     recvFatal = (rc < 0);
     if (recvFatal && (frameLost || MqttClient_IsFatalProtoError(rc))) {
+        /* Mark the stream lost while still holding lockRecv, so a reader that
+         * takes it next sees the flag instead of parsing the unread rest of
+         * this packet (MQTT 3.1.1 section 2.2.3). */
+        MqttClient_StreamLost(client);
         if (mms_stat->isWriteActive) {
             CLIENT_FORCE_ZERO(client->tx_buf, client->tx_buf_len);
             MqttWriteStop(client, mms_stat);
@@ -3291,6 +3417,20 @@ wait_again:
     if (rc == MQTT_CODE_CONTINUE && mms_stat->read > MQTT_MSG_WAIT) {
         return rc;
     }
+    /* A timeout or wake-up partway through a packet header. MqttClient_
+     * WaitMessage (wait type ANY) resumes it on the same object with its next
+     * call, so keep lockRecv rather than resuming without it. A request API
+     * ends its wait on this result and resets the object, so the partial
+     * header can never be resumed: release the reader and treat the stream
+     * as lost (MQTT 3.1.1 section 2.2.3), as a blocking read does. */
+    if ((rc == MQTT_CODE_ERROR_TIMEOUT || rc == MQTT_CODE_STDIN_WAKE) &&
+            mms_stat->read == MQTT_MSG_HEADER && mms_stat->isReadActive) {
+        if (wait_type == MQTT_PACKET_TYPE_ANY) {
+            return rc;
+        }
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+        MqttClient_StreamLost(client);
+    }
 #endif
 
 read_cleanup:
@@ -3304,6 +3444,7 @@ read_cleanup:
         CLIENT_FORCE_ZERO(client->rx_buf, client->rx_buf_len);
     }
     MqttReadStop(client, mms_stat);
+    MqttClient_ResetStaleRead(mms_stat);
 
 #ifdef WOLFMQTT_NONBLOCK
     #ifdef WOLFMQTT_DEBUG_CLIENT
@@ -3329,16 +3470,13 @@ read_cleanup:
                 MqttClient_ReturnCodeToString(rc), rc);
         }
     #endif
-        /* Keep IS_CONNECTED honest after a fatal error so the caller sees a
-         * dead connection. Only clear the flag; the application tears the
-         * transport down via MqttClient_NetDisconnect. Freeing it here would
-         * disconnect twice (with curl, double curl_global_cleanup) and could
-         * race a concurrent publisher inside wolfSSL_write in MT builds. Gated
-         * on recvFatal so a local ack-encode failure (e.g. an out-of-table
-         * Reason Code) does not disconnect an otherwise healthy peer. */
-        if (recvFatal && (frameLost || MqttClient_IsFatalProtoError(rc))) {
-            (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
-        }
+        /* A fatal receive error already cleared IS_CONNECTED above, before
+         * lockRecv was released. Only the flag is cleared; the application
+         * tears the transport down via MqttClient_NetDisconnect. Freeing it
+         * here would disconnect twice (with curl, double curl_global_cleanup)
+         * and could race a concurrent publisher inside wolfSSL_write in MT
+         * builds. A local ack-encode failure (e.g. an out-of-table Reason
+         * Code) is not a receive error and leaves a healthy peer connected. */
         return rc;
     }
 
@@ -3882,13 +4020,6 @@ static int MqttClient_ReplaySession(MqttClient* client, MqttMsgStat* stat)
 #ifdef WOLFMQTT_V5
 static int MqttClient_CheckConnectSent(MqttClient *client);
 
-/* Re-send resumed-Session messages a v5 replay left pending because the
- * server's Receive Maximum had no unit free [MQTT-4.9.0-2]. Called before a
- * new PUBLISH, so the original order is kept [MQTT-4.6.0-1], and from
- * MqttClient_WaitMessage_ex, so they go out as acknowledgements return units
- * even when the application publishes nothing new. One caller at a time;
- * returns MQTT_CODE_SUCCESS when nothing is pending or another caller is
- * already doing it. */
 /* May this caller resume the deferred replay's unfinished write? Only a
  * nonblocking write is left unfinished (a blocking replay always stops its
  * write before returning, so an active one belongs to a thread inside it),
@@ -3950,6 +4081,13 @@ static void MqttClient_Replay_ReapCancelled(MqttClient* client)
 }
 #endif
 
+/* Re-send resumed-Session messages a v5 replay left pending because the
+ * server's Receive Maximum had no unit free [MQTT-4.9.0-2]. Called before a
+ * new PUBLISH, so the original order is kept [MQTT-4.6.0-1], and from
+ * MqttClient_WaitMessage_ex, so they go out as acknowledgements return units
+ * even when the application publishes nothing new. One caller at a time;
+ * returns MQTT_CODE_SUCCESS when nothing is pending or another caller is
+ * already doing it. */
 static int MqttClient_Replay_Flush(MqttClient* client)
 {
     int rc = MQTT_CODE_SUCCESS;
@@ -4047,6 +4185,9 @@ static int MqttClient_CheckConnectSent(MqttClient *client)
         return rc;
     }
 
+    if ((flags & MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+    }
     if ((flags & MQTT_CLIENT_FLAG_CONNECT_SENT) == 0) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_STAT);
     }
@@ -4070,6 +4211,9 @@ static int MqttClient_CheckSendAllowed(MqttClient *client)
     rc = MqttClient_ReadFlags(client, &flags);
     if (rc != MQTT_CODE_SUCCESS) {
         return rc;
+    }
+    if ((flags & MQTT_CLIENT_FLAG_STREAM_LOST) != 0) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
     }
     if ((flags & MQTT_CLIENT_FLAG_CONNECT_SENT) == 0 ||
             (flags & MQTT_CLIENT_FLAG_DISCONNECT_SENT) != 0 ||
@@ -4289,6 +4433,12 @@ int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
             return rc;
         }
     #endif
+        /* Likewise a MqttClient_Ping left waiting by the previous connection:
+         * its PINGRESP will never arrive on this one. */
+        rc = MqttClient_CancelAppPing(client);
+        if (rc != MQTT_CODE_SUCCESS) {
+            return rc;
+        }
 
         /* Flag write active / lock mutex */
         if ((rc = MqttWriteStart(client, &mc_connect->stat)) != 0) {
@@ -4757,7 +4907,7 @@ static void MqttClient_Publish_AbandonPayload(MqttClient* client,
     byte msg_done)
 {
     if (!msg_done) {
-        (void)MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+        MqttClient_StreamLost(client);
     }
 }
 
@@ -4839,6 +4989,17 @@ static int MqttClient_Publish_ReadPayload(MqttClient* client,
                 if (rc == 0) {
                     rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
                 }
+            #ifndef WOLFMQTT_NONBLOCK
+                /* A blocking read cannot resume the payload: its unread rest
+                 * would be parsed as packets (MQTT 3.1.1 section 2.2.3), so
+                 * any failure, a timeout included, loses the stream. */
+                if (rc < 0) {
+                    if (rc == MQTT_CODE_ERROR_TIMEOUT) {
+                        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                    }
+                    MqttClient_Publish_AbandonPayload(client, 0);
+                }
+            #endif
                 if (rc < 0) {
                     break;
                 }
@@ -4997,11 +5158,12 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
              * Otherwise, MqttPacket_Write() will resume where it left off. */
             publish->buffer_pos += client->write.len;
 
-            /* Check if we are done sending publish message */
-            if (publish->buffer_pos < publish->buffer_len) {
+            /* Check if we are done sending publish message. The payload
+             * ends at total_len, which the Remaining Length counts. */
+            if (publish->buffer_pos < publish->total_len) {
             #ifdef WOLFMQTT_DEBUG_CLIENT
                 PRINTF("Publish Write: not done (%d remain)",
-                    publish->buffer_len - publish->buffer_pos);
+                    publish->total_len - publish->buffer_pos);
             #endif
                 return MQTT_CODE_PUB_CONTINUE;
             }
@@ -5020,21 +5182,23 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
             publish->intBuf_pos += publish->intBuf_len;
             publish->intBuf_len = 0;
 
-            /* Check if we are done sending publish message */
-            if (publish->intBuf_pos >= publish->buffer_len) {
+            /* Check if we are done sending publish message. The payload
+             * ends at total_len, which the Remaining Length counts; buffer_len
+             * may be the larger buffer capacity (MQTT 3.1.1 section 2.2.3). */
+            if (publish->intBuf_pos >= publish->total_len) {
                 rc = MQTT_CODE_SUCCESS;
                 break;
             }
 
             /* Build packet payload to send */
-            client->write.len = (publish->buffer_len - publish->intBuf_pos);
+            client->write.len = (publish->total_len - publish->intBuf_pos);
             if (client->write.len > client->tx_buf_len) {
                 client->write.len = client->tx_buf_len;
             }
             publish->intBuf_len = client->write.len;
             XMEMCPY(client->tx_buf, &publish->buffer[publish->intBuf_pos],
                 client->write.len);
-        } while (publish->intBuf_pos < publish->buffer_len);
+        } while (publish->intBuf_pos < publish->total_len);
     #endif
 
         if (rc >= 0) {
@@ -5129,6 +5293,19 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
                     (prop->data_short > client->topic_alias_max)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_SERVER_PROP);
                 }
+            #ifndef WOLFMQTT_NO_SESSION_REPLAY
+                /* [MQTT-4.4.0-1] A persistent Session re-sends unacknowledged
+                 * QoS > 0 messages, but a Topic Alias ends with the Network
+                 * Connection (MQTT 5.0 section 3.3.2.3.4), so a PUBLISH
+                 * carrying only the alias could not be re-sent. */
+                if (publish->qos > MQTT_QOS_0 &&
+                        (publish->topic_name == NULL ||
+                         publish->topic_name[0] == '\0') &&
+                        (MqttClient_Flags(client, 0, 0) &
+                         MQTT_CLIENT_FLAG_PERSISTENT_SESSION) != 0) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+                }
+            #endif
             }
             /* The Subscription Identifier is only valid on a Server-to-Client
              * PUBLISH the broker generates; reject a caller-supplied one. */
@@ -5558,6 +5735,11 @@ int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
     if (client == NULL || subscribe == NULL) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
+    /* [MQTT-3.9.3-1] SUBACK returns one code per Topic Filter, and the ack
+     * keeps and checks at most MAX_MQTT_TOPICS of them. */
+    if (subscribe->topic_count > MAX_MQTT_TOPICS) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+    }
 
     /* [MQTT-3.1.0-1] CONNECT must be the first packet on the connection. */
     rc = MqttClient_CheckSendAllowed(client);
@@ -5688,8 +5870,7 @@ int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
          * requested topic; too few would be read as granted QoS 0 (fail-open). */
         if (subscribe->ack.return_code_count != subscribe->topic_count) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
-            (void)MqttClient_Flags(client,
-                MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+            MqttClient_StreamLost(client);
         }
         else {
             for (i = 0; i < subscribe->topic_count && i < MAX_MQTT_TOPICS; i++) {
@@ -5851,8 +6032,7 @@ int MqttClient_Unsubscribe(MqttClient *client, MqttUnsubscribe *unsubscribe)
                 (unsubscribe->ack.reason_code_count > 0 &&
                  unsubscribe->ack.reason_codes == NULL)) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
-            (void)MqttClient_Flags(client,
-                MQTT_CLIENT_FLAG_IS_CONNECTED, 0);
+            MqttClient_StreamLost(client);
         }
         else {
             for (i = 0; i < unsubscribe->ack.reason_code_count; i++) {
@@ -6022,8 +6202,12 @@ int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping)
      * only a terminal timeout reaches this teardown. Preserve the timeout for
      * direct Ping callers while the automatic keep-alive path maps it to a
      * network error. */
-    if (rc == MQTT_CODE_ERROR_TIMEOUT) {
-        (void)MqttClient_NetDisconnect_Wait(client);
+    if (rc == MQTT_CODE_ERROR_TIMEOUT &&
+            MqttClient_NetDisconnect_Wait(client) != MQTT_CODE_SUCCESS) {
+        /* The transport could not be closed here (e.g. this thread owns a
+         * paused write): report the connection down and refuse further I/O
+         * until the application closes it. */
+        MqttClient_StreamLost(client);
     }
 
     return rc;
@@ -6031,10 +6215,40 @@ int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping)
 
 int MqttClient_Ping(MqttClient *client)
 {
+    int rc;
+
     if (client == NULL) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
-    return MqttClient_Ping_ex(client, &client->msg.ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    /* Register this call so MqttClient_CancelAppPing leaves the ping object
+     * to it, and refuse it while a connect or disconnect is cancelling it. */
+    rc = wm_SemLock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    if (client->ping_cancelling) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_STAT);
+    }
+    else {
+        client->ping_calls++;
+    }
+    wm_SemUnlock(&client->lockClient);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+#endif
+
+    rc = MqttClient_Ping_ex(client, &client->ping);
+
+#ifdef WOLFMQTT_MULTITHREAD
+    if (wm_SemLock(&client->lockClient) == MQTT_CODE_SUCCESS) {
+        client->ping_calls--;
+        wm_SemUnlock(&client->lockClient);
+    }
+#endif
+    return rc;
 }
 
 int MqttClient_Disconnect(MqttClient *client)
@@ -6091,6 +6305,12 @@ int MqttClient_Disconnect_ex(MqttClient *client, MqttDisconnect *p_disconnect)
             return rc;
         }
     #endif
+        /* Likewise a MqttClient_Ping left mid-exchange, which would otherwise
+         * keep its locks and pending response past the disconnect. */
+        rc = MqttClient_CancelAppPing(client);
+        if (rc != MQTT_CODE_SUCCESS) {
+            return rc;
+        }
     #ifdef WOLFMQTT_V5
         /* Use specified protocol version if set */
         disconnect->protocol_level = client->protocol_level;
@@ -6391,6 +6611,7 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
 {
     int rc = MQTT_CODE_SUCCESS;
     int mid_transfer;
+    int on_wire;
     word32 now, elapsed, threshold;
     word32 flags = 0;
 
@@ -6425,8 +6646,43 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
      * Drive it to completion here so a later ping is not entered with stale
      * state, which would skip the PINGREQ and stretch the real ping interval. */
     if (client->keep_alive_ping.stat.write != MQTT_MSG_BEGIN) {
+        /* Resume first, so a PINGRESP already received (by this call's read
+         * or by another thread's reader) completes the ping and is never
+         * discarded by the deadline below (MQTT 3.1.1 and 5.0 section 3.13). */
+        on_wire = (client->keep_alive_ping.stat.write == MQTT_MSG_WAIT);
         rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
         if (rc == MQTT_CODE_ERROR_TIMEOUT) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+        }
+        if (rc != MQTT_CODE_CONTINUE) {
+            return rc;
+        }
+        if (!on_wire &&
+                client->keep_alive_ping.stat.write == MQTT_MSG_WAIT) {
+            /* The deferred PINGREQ write finished in this call: the wait for
+             * its PINGRESP starts now. */
+            client->keep_alive_ping_sent = WOLFMQTT_GET_TIME_S();
+        }
+        /* Still pending. A nonblocking wait never times out on its own.
+         * MQTT 3.1.1 and 5.0 section 3.1.2.10: with no PINGRESP a full Keep
+         * Alive period after the PINGREQ, close the Network Connection. The
+         * clock counts whole seconds, so the PINGREQ may have gone out late
+         * in its second: expire only once more than keep_alive_sec ticks
+         * have passed, never before the full period. */
+        now = WOLFMQTT_GET_TIME_S();
+        if (now < client->keep_alive_ping_sent) {
+            /* Clock stepped backward: re-baseline instead of expiring. */
+            client->keep_alive_ping_sent = now;
+        }
+        else if (now - client->keep_alive_ping_sent >
+                (word32)client->keep_alive_sec) {
+            (void)MqttClient_CancelMessage(client,
+                (MqttObject*)&client->keep_alive_ping);
+            if (MqttClient_NetDisconnect_Wait(client) != MQTT_CODE_SUCCESS) {
+                /* Not closed here (e.g. this thread owns a paused write):
+                 * report the connection down and refuse further I/O. */
+                MqttClient_StreamLost(client);
+            }
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
         }
         return rc;
@@ -6486,6 +6742,7 @@ static int MqttClient_KeepAlive(MqttClient *client, MqttObject* msg)
     elapsed = now - client->last_tx_time;
     if (elapsed >= threshold) {
         /* MqttPacket_Write refreshes last_tx_time as the PINGREQ is sent. */
+        client->keep_alive_ping_sent = now;
         rc = MqttClient_Ping_ex(client, &client->keep_alive_ping);
         if (rc == MQTT_CODE_ERROR_TIMEOUT) {
             /* No PINGRESP within cmd_timeout_ms: the link is unresponsive, not
@@ -6776,7 +7033,9 @@ int MqttClient_NetDisconnect(MqttClient *client)
     }
 
 #ifdef WOLFMQTT_MULTITHREAD
-    /* Get client lock on to ensure no other threads are active */
+    /* Hold lockClient only to protect the pending-response list and client
+     * state. This does not wait for threads inside a read or write; see
+     * MqttClient_NetDisconnect_Wait. */
     rc = wm_SemLock(&client->lockClient);
     if (rc == 0) {
     #ifdef WOLFMQTT_DEBUG_CLIENT
@@ -6830,14 +7089,27 @@ int MqttClient_NetDisconnect(MqttClient *client)
      * nonblocking CONNECT, can leave credentials in tx_buf or peer data in
      * rx_buf. Nothing on this connection can resume, so wipe both. With
      * multiple threads a buffer whose read or write is still active belongs
-     * to that operation's owner (lockRecv/lockSend, not lockClient), so it is
-     * left for MqttClient_CancelMessage, which scrubs it on release. */
+     * to that operation's owner (lockRecv/lockSend, not lockClient). It is
+     * wiped here when that owner is this thread, and otherwise left for
+     * MqttClient_CancelMessage, which scrubs it on release. */
 #ifdef WOLFMQTT_MULTITHREAD
     if (wm_SemLock(&client->lockClient) == 0) {
-        if (!client->write.isActive) {
+        if (!client->write.isActive
+        #ifdef WOLFMQTT_THREAD_ID_T
+            || (client->write_owner_valid &&
+                WOLFMQTT_THREAD_EQUAL(client->write_owner,
+                    WOLFMQTT_THREAD_SELF()))
+        #endif
+            ) {
             CLIENT_FORCE_ZERO(client->tx_buf, client->tx_buf_len);
         }
-        if (!client->read.isActive) {
+        if (!client->read.isActive
+        #ifdef WOLFMQTT_THREAD_ID_T
+            || (client->read_owner_valid &&
+                WOLFMQTT_THREAD_EQUAL(client->read_owner,
+                    WOLFMQTT_THREAD_SELF()))
+        #endif
+            ) {
             CLIENT_FORCE_ZERO(client->rx_buf, client->rx_buf_len);
         }
         wm_SemUnlock(&client->lockClient);
@@ -7016,7 +7288,7 @@ word32 MqttClient_Flags(MqttClient *client,  word32 mask, word32 flags)
     word32 ret = 0;
     if (client != NULL) {
 #ifdef WOLFMQTT_MULTITHREAD
-        /* Get client lock on to ensure no other threads are active */
+        /* lockClient guards client->flags */
         if (wm_SemLock(&client->lockClient) == 0)
 #endif
         {

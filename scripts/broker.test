@@ -1691,6 +1691,67 @@ if [ "$has_websocket" = "yes" ] && [ -x ./$ws_client_bin ]; then
         FAIL=1
     fi
 
+    # --- Test 33: WSS mutual TLS requires a client certificate ---
+    # With -wA set the WSS listener must refuse a client that presents no
+    # certificate or one that does not chain to the configured CA, and must
+    # accept one that does. A successful admission is observed as the HTTP
+    # 101 response to a WebSocket upgrade request sent over the TLS session.
+    echo ""
+    echo "--- Test 33: WSS mutual TLS ---"
+    if command -v openssl >/dev/null 2>&1 && \
+            [ -f certs/client-cert.pem ] && [ -f certs/client-key.pem ] && \
+            [ -f certs/client-ecc-cert.pem ] && \
+            [ -f certs/ecc-client-key.pem ]; then
+        generate_port
+        ws_port=$port
+        generate_port
+        tcp_port=$port
+        if [ $broker_pid != $no_pid ]; then
+            kill $broker_pid 2>/dev/null
+            wait $broker_pid 2>/dev/null || true
+            broker_pid=$no_pid
+        fi
+        ./$broker_bin -p $tcp_port -w $ws_port \
+            -wc scripts/broker_test/server-cert.pem \
+            -wK scripts/broker_test/server-key.pem \
+            -wA certs/client-cert.pem \
+            >"${TMP_DIR}/t33_broker.log" 2>&1 &
+        broker_pid=$!
+        check_broker $tcp_port
+        check_broker $ws_port
+
+        wss_upgrade() {
+            printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Protocol: mqtt\r\n\r\n' | \
+                timeout 5 openssl s_client -connect 127.0.0.1:$ws_port \
+                -quiet "$@" 2>&1
+        }
+        T33_NOCERT=no
+        T33_WRONGCA=no
+        T33_GOODCERT=no
+        wss_upgrade >"${TMP_DIR}/t33_nocert.log"
+        grep -q "101 Switching Protocols" "${TMP_DIR}/t33_nocert.log" && \
+            T33_NOCERT=yes
+        wss_upgrade -cert certs/client-ecc-cert.pem \
+            -key certs/ecc-client-key.pem >"${TMP_DIR}/t33_wrongca.log"
+        grep -q "101 Switching Protocols" "${TMP_DIR}/t33_wrongca.log" && \
+            T33_WRONGCA=yes
+        wss_upgrade -cert certs/client-cert.pem \
+            -key certs/client-key.pem >"${TMP_DIR}/t33_goodcert.log"
+        grep -q "101 Switching Protocols" "${TMP_DIR}/t33_goodcert.log" && \
+            T33_GOODCERT=yes
+
+        if [ "$T33_NOCERT" = "no" ] && [ "$T33_WRONGCA" = "no" ] && \
+                [ "$T33_GOODCERT" = "yes" ]; then
+            echo "PASS: WSS mutual TLS"
+        else
+            echo "FAIL: WSS mutual TLS (nocert=$T33_NOCERT" \
+                "wrongca=$T33_WRONGCA goodcert=$T33_GOODCERT)"
+            FAIL=1
+        fi
+    else
+        echo "SKIP: WSS mutual TLS (openssl or client certs not found)"
+    fi
+
 else
     echo ""
     echo "SKIP: WebSocket tests (broker or websocket_client not built with --enable-websocket)"

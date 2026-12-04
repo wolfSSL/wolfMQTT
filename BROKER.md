@@ -50,7 +50,7 @@ Run `./src/mqtt_broker -h` to see the options compiled into your build.
 ```
 usage: mqtt_broker [-p port] [-v level] [-u user] [-P pass]
                    [-t] [-s port] [-V ver] [-c cert] [-K key] [-A ca]
-                   [-w port] [-D dir] [-E source]
+                   [-w port] [-wc cert] [-wK key] [-wA ca] [-D dir] [-E source]
 ```
 
 | Option | Available when | Description |
@@ -66,6 +66,9 @@ usage: mqtt_broker [-p port] [-v level] [-u user] [-P pass]
 | `-K <file>` | TLS build | Server private key file (PEM) |
 | `-A <file>` | TLS build | CA certificate for mutual TLS (PEM) |
 | `-w <port>` | WebSocket build | WebSocket listen port (enables WebSocket) |
+| `-wc <file>` | WebSocket build | WSS server certificate file (PEM, enables WSS; requires `-wK`) |
+| `-wK <file>` | WebSocket build | WSS server private key file (PEM; requires `-wc`) |
+| `-wA <file>` | WebSocket build | CA certificate for WSS mutual TLS (PEM); clients without a certificate chaining to it are refused |
 | `-D <dir>` | persist build | Persistent storage directory (enables persistence; default `/var/lib/wolfmqtt` on Linux or `/private/var/lib/wolfmqtt` on macOS) |
 | `-E <source>` | encrypt + dev-key build | Encryption key source. Only `dev` is recognized, selecting the development hard-coded key. NOT FOR PRODUCTION. |
 
@@ -107,7 +110,7 @@ When built with `WOLFMQTT_STATIC_MEMORY`, the broker uses fixed-size arrays inst
 | `BROKER_MAX_TOPIC_LEN` | 128 | Maximum topic name length |
 | `BROKER_MAX_PAYLOAD_LEN` | 4096 | Maximum retained message payload |
 | `BROKER_MAX_WILL_PAYLOAD_LEN` | 256 | Maximum LWT payload |
-| `BROKER_MAX_PENDING_WILLS` | 4 | Maximum queued pending wills |
+| `BROKER_MAX_PENDING_WILLS` | 4 | Maximum delayed (v5 Will Delay Interval) Wills, pending or held by connected clients; a further CONNECT with a delayed Will is refused with CONNACK 0x97. Without `WOLFMQTT_STATIC_MEMORY` the pending record is allocated at CONNECT, which is also refused with 0x97 if that allocation fails |
 | `BROKER_MAX_INBOUND_QOS2` | 16 | Concurrent inbound QoS 2 packet IDs per client |
 | `BROKER_MAX_STATIC_ORPHAN_SESSIONS` | `BROKER_MAX_CLIENTS` | Persistent sessions with a bounded offline queue |
 | `BROKER_MAX_STATIC_OFFLINE_MSGS_PER_SUB` | 8 | Queued QoS 1/2 messages per static persistent session |
@@ -121,8 +124,10 @@ When built with `WOLFMQTT_STATIC_MEMORY`, the broker uses fixed-size arrays inst
 Retaining a message is best-effort. A `RETAIN=1` PUBLISH whose retained copy
 cannot be stored (the retained table is full at `BROKER_MAX_RETAINED`, the
 payload exceeds `BROKER_MAX_PAYLOAD_LEN`, or an allocation fails) is still
-delivered to every current subscriber and acknowledged with success at any QoS
-or protocol level. Only the retained copy is skipped, so a later subscriber will
+delivered to every current subscriber. An MQTT v5 QoS 1 or QoS 2 publisher
+receives its PUBACK or PUBREC with Reason Code 0x97 (Quota exceeded) so it knows
+the message was not retained; MQTT v3.1.1 has no failure acknowledgement, so a
+v3.1.1 publisher is acknowledged as usual. Only the retained copy is skipped, so a later subscriber will
 not receive that message until the topic is published again with room to store
 it. The skipped retained copy is logged broker-side. This matches how servers
 such as Mosquitto treat a full retained store: live delivery is never sacrificed
@@ -247,8 +252,10 @@ The CONNECT-handler unit test (`tests/test_broker_connect`) is part of `make che
 
 The wolfMQTT broker targets embedded and edge use cases. It is intentionally smaller in scope than full-featured server brokers such as Mosquitto or EMQX: there is no clustering, no bridging, no plugin/ACL framework, and no dynamic configuration reload. For large-scale or feature-rich deployments use a dedicated server broker; for a small, auditable, optionally-TLS broker that runs without threads or a heap, wolfMQTT is a good fit.
 
-Fan-out of a PUBLISH to its subscribers is not atomic. If the broker runs out of memory part-way through queueing copies of a QoS 1 or QoS 2 message, subscribers already served keep their copy and the publisher is not told the message was accepted: an MQTT v5 publisher receives a PUBACK or PUBREC with Reason Code 0x80, and an MQTT v3.1.1 publisher is disconnected. For a v3.1.1 QoS 2 publisher with a persistent session, the retransmitted PUBLISH is then treated as a duplicate, so subscribers that missed the original fan-out do not receive it.
+Fan-out of a PUBLISH to its subscribers is not atomic. If the broker runs out of memory part-way through queueing copies of a QoS 1 or QoS 2 message, subscribers already served keep their copy and the publisher is not told the message was accepted: an MQTT v5 publisher receives a PUBACK or PUBREC with Reason Code 0x80, and an MQTT v3.1.1 publisher is disconnected. The publisher's retransmission is then delivered as a new message, so subscribers that missed the original fan-out receive it and subscribers already served may receive it twice, even at QoS 2.
 
-MQTT v5 Shared Subscriptions and Subscription Identifiers are not supported. The CONNACK advertises both as unavailable; a SUBSCRIBE carrying a Subscription Identifier is a Protocol Error and the client is disconnected with Reason Code 0xA1.
+MQTT v5 Shared Subscriptions and Subscription Identifiers are not supported. The CONNACK advertises both as unavailable; a SUBSCRIBE carrying a Subscription Identifier or a `$share/` Topic Filter is a Protocol Error and the client is disconnected with Reason Code 0xA1 or 0x9E. In a build without wildcard support (`--disable-broker-wildcards`), a v5 SUBSCRIBE with a wildcard filter is likewise disconnected with 0xA2.
 
-A single MQTT v5 packet may carry at most `MQTT_MAX_PROPS` (default 30) properties. The MQTT specification sets no such limit, but the broker rejects a packet with more properties as it would a malformed one. For a DISCONNECT this means the connection is treated as closed abnormally, so the client's Will Message is published even when the Reason Code is 0x00 (Normal disconnection). A DISCONNECT within the limit whose properties cannot be allocated because the broker is out of memory is still handled according to its Reason Code.
+A single MQTT v5 packet may carry at most `MQTT_MAX_PROPS` (default 30) properties. The MQTT specification sets no such limit, but the broker rejects a packet with more properties as it would a malformed one. The exception is DISCONNECT: one that is well formed apart from its property count, or whose properties cannot be allocated because the broker is out of memory, is still handled according to its Reason Code.
+
+A SUBSCRIBE registers at most `MAX_MQTT_TOPICS` (default 12) Topic Filters. Further filters in the same packet are refused one by one in the SUBACK (0x80, or 0x97 Quota exceeded in MQTT v5) and the connection stays open. An UNSUBSCRIBE is processed for all of its filters.
