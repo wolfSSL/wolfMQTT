@@ -1,0 +1,62 @@
+# Packet-codec fuzzer dictionary for libFuzzer
+# MQTT fixed-header type nibbles, remaining-length varint patterns, v5
+# property ids and common field shapes — traceable to
+# wolfmqtt/mqtt_packet.h (MQTT_PACKET_TYPE_*, MqttPropertyType_*).
+
+# --- fixed header first bytes (type<<4 | flags) ---
+connect="\x10"
+connack="\x20"
+publish_qos0="\x30"
+publish_qos1="\x32"
+puback="\x40"
+pubrec="\x50"
+pubrel="\x62"
+pubcomp="\x70"
+subscribe="\x82"
+suback="\x90"
+unsubscribe="\xa2"
+unsuback="\xb0"
+pingreq="\xc0"
+disconnect="\xe0"
+auth="\xf0"
+
+# --- remaining-length varint patterns ---
+vbi_0="\x00"
+vbi_127="\x7f"
+vbi_128="\x80\x02"
+vbi_max="\xff\xff\xff\x7f"
+vbi_bad="\xff\xff\xff\xff\x7f"
+
+# --- v5 property ids (MqttPropertyType) ---
+prop_payload_format="\x01"
+prop_message_expiry="\x02"
+prop_content_type="\x03"
+prop_response_topic="\x08"
+prop_correlation="\x09"
+prop_topic_alias="\x23"
+prop_will_delay="\x18"
+prop_session_expiry="\x11"
+prop_user="\x26\x00"
+prop_max_qos="\x24"
+prop_assigned_id="\x01"
+prop_reason_string="\x1f"
+prop_auth_method="\x15"
+prop_auth_data="\x16"
+
+# --- harness grammar selectors ---
+rec_connect="\x00"
+rec_connack="\x01"
+rec_publish="\x02"
+rec_publishresp="\x03"
+rec_subscribe="\x04"
+rec_suback="\x05"
+rec_unsubscribe="\x06"
+rec_unsuback="\x07"
+rec_ping="\x08"
+rec_disconnect="\x09"
+rec_auth="\x0a"
+rec_props="\x0b"
+
+# --- protocol levels ---
+level_v3="\x04"
+level_v5="\x05"
