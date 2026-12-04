@@ -280,6 +280,18 @@ else:
             i += 2
         else:
             i += 1
+    # CONFIG_WOLFMQTT_TLS and a nested settings header are not -D flags.
+    # A Zephyr settings header is not preprocessed here, so record the
+    # macros that scan already proved.
+    written = "\n".join(lines)
+    if tls and "#define ENABLE_MQTT_TLS" not in written:
+        lines.append("#undef ENABLE_MQTT_TLS")
+        lines.append("#define ENABLE_MQTT_TLS 1")
+        lines.append("")
+    if curl and "#define ENABLE_MQTT_CURL" not in written:
+        lines.append("#undef ENABLE_MQTT_CURL")
+        lines.append("#define ENABLE_MQTT_CURL 1")
+        lines.append("")
     optfile = state + ".h"
     with open(optfile, "w", encoding="utf-8") as out:
         out.write("\n".join(lines) + "\n")

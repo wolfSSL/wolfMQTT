@@ -199,7 +199,9 @@ jobs:
           python3 - <<'PY'
           import json
           cdx = json.load(open("zephyr-autoconf.cdx.json"))
+          names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
           comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert any(n.endswith("ENABLE_MQTT_TLS") for n in names), names
           assert "wolfssl" in comps, comps
           print("zephyr autoconf tls ok")
           PY
