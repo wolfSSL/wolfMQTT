@@ -224,7 +224,18 @@ tests_fuzz_broker_fuzz_LDFLAGS  = -fsanitize=fuzzer $(AM_LDFLAGS)
 tests_fuzz_broker_fuzz_LDADD    = src/libwolfmqtt.la $(LIB_STATIC_ADD)
 tests_fuzz_broker_fuzz_DEPENDENCIES = src/libwolfmqtt.la
 endif
+if BUILD_SN
+noinst_PROGRAMS += tests/fuzz/sn_client_fuzz
+tests_fuzz_sn_client_fuzz_SOURCES = tests/fuzz/sn_client_fuzz.c
+tests_fuzz_sn_client_fuzz_CFLAGS   = $(AM_CFLAGS)
+tests_fuzz_sn_client_fuzz_CPPFLAGS = $(AM_CPPFLAGS)
+tests_fuzz_sn_client_fuzz_LDFLAGS  = -fsanitize=fuzzer $(AM_LDFLAGS)
+tests_fuzz_sn_client_fuzz_LDADD    = src/libwolfmqtt.la $(LIB_STATIC_ADD)
+tests_fuzz_sn_client_fuzz_DEPENDENCIES = src/libwolfmqtt.la
+endif
 endif
 
 EXTRA_DIST += tests/fuzz/gen_corpus.py
 EXTRA_DIST += tests/fuzz/mqtt.dict
+EXTRA_DIST += tests/fuzz/gen_sn_corpus.py
+EXTRA_DIST += tests/fuzz/sn.dict
