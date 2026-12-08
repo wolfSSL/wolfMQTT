@@ -1602,6 +1602,23 @@ static int MqttClient_OwnsIoLock(MqttClient *client, int check_write)
     return owns;
 }
 
+/* Returns 1 when the calling thread holds lockRecv, as a message, property
+ * or publish payload callback does. Such a caller is the reader its own
+ * pending wait depends on, so the wait can never resolve from this thread.
+ * Without thread identities this cannot be told and returns 0, the same
+ * limitation MqttClient_OwnsIoLock documents. Caller must not hold
+ * lockClient. */
+static int MqttClient_OwnsRecvLock(MqttClient *client)
+{
+    int owns = 0;
+
+    if (wm_SemLock(&client->lockClient) == 0) {
+        owns = MqttClient_OwnsIoLock(client, 0);
+        wm_SemUnlock(&client->lockClient);
+    }
+    return owns;
+}
+
 /* May stat's object hold lockSend or lockRecv for a thread other than this
  * one? Such an object belongs to that thread: a MqttClient_CancelMessage from
  * here would reset its state and release a lock it is still using. Without
@@ -4689,7 +4706,22 @@ int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
             &client->packetAck.pendResp,
         #endif
             &client->msg);
-    #if defined(WOLFMQTT_NONBLOCK) || defined(WOLFMQTT_MULTITHREAD)
+    #ifdef WOLFMQTT_NONBLOCK
+        if (rc == MQTT_CODE_CONTINUE) {
+            return rc;
+        }
+    #elif defined(WOLFMQTT_MULTITHREAD)
+        /* Resolve the nested AUTH exchange before returning: the CONNACK
+         * pending entry registered above must not outlive a return the
+         * caller may treat as final. AuthEx resumes from auth_stat, so
+         * re-calling it continues the same exchange. A caller holding the
+         * read lock (a callback) is the reader this exchange waits on, so
+         * keep the resumable return for it. */
+        while (rc == MQTT_CODE_CONTINUE &&
+                !MqttClient_OwnsRecvLock(client)) {
+            rc = MqttClient_AuthEx(client, &auth, auth_stat,
+                &client->packetAck.pendResp, &client->msg);
+        }
         if (rc == MQTT_CODE_CONTINUE) {
             return rc;
         }
@@ -4716,6 +4748,19 @@ int MqttClient_Connect(MqttClient *client, MqttConnect *mc_connect)
     rc = MqttClient_WaitType(client, &mc_connect->ack,
         MQTT_PACKET_TYPE_CONNECT_ACK, 0, client->cmd_timeout_ms, NULL);
 #ifdef WOLFMQTT_NONBLOCK
+    if (rc == MQTT_CODE_CONTINUE)
+        return rc;
+#elif defined(WOLFMQTT_MULTITHREAD)
+    /* In a multithread-only build MQTT_CODE_CONTINUE only means another
+     * thread is mid-read: a blocking caller has no re-entry contract for
+     * it, so wait again until the exchange resolves and the pending entry
+     * can be unlinked below with its result preserved. A caller holding
+     * the read lock (a message callback) is the reader the wait depends
+     * on and keeps the resumable return instead. */
+    while (rc == MQTT_CODE_CONTINUE && !MqttClient_OwnsRecvLock(client)) {
+        rc = MqttClient_WaitType(client, &mc_connect->ack,
+            MQTT_PACKET_TYPE_CONNECT_ACK, 0, client->cmd_timeout_ms, NULL);
+    }
     if (rc == MQTT_CODE_CONTINUE)
         return rc;
 #endif
@@ -5618,6 +5663,20 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
                     /* Wait for publish response packet */
                     rc = MqttClient_WaitType(client, &publish->resp, resp_type,
                         publish->packet_id, client->cmd_timeout_ms, NULL);
+                #if !defined(WOLFMQTT_NONBLOCK) && \
+                    defined(WOLFMQTT_MULTITHREAD)
+                    /* Resolve MQTT_CODE_CONTINUE here (see the wait in
+                     * MqttClient_Subscribe): it only means another thread
+                     * is mid-read, and a blocking caller has no re-entry
+                     * contract for it. A caller holding the read lock (a
+                     * message callback) keeps the resumable break below. */
+                    while (rc == MQTT_CODE_CONTINUE &&
+                            !MqttClient_OwnsRecvLock(client)) {
+                        rc = MqttClient_WaitType(client, &publish->resp,
+                            resp_type, publish->packet_id,
+                            client->cmd_timeout_ms, NULL);
+                    }
+                #endif
 
                 #ifdef WOLFMQTT_V5
                     /* Replenish the reserved quota unit on any real end to the
@@ -5658,6 +5717,9 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
             #ifdef WOLFMQTT_NONBLOCK
                 if (rc == MQTT_CODE_CONTINUE)
                     break;
+            #elif defined(WOLFMQTT_MULTITHREAD)
+                if (rc == MQTT_CODE_CONTINUE)
+                    break; /* caller holds the read lock: stay resumable */
             #endif
             #ifdef WOLFMQTT_MULTITHREAD
                 /* Remove the pending response before returning: a caller told
@@ -5853,6 +5915,22 @@ int MqttClient_Subscribe(MqttClient *client, MqttSubscribe *subscribe)
 #ifdef WOLFMQTT_NONBLOCK
     if (rc == MQTT_CODE_CONTINUE)
         return rc;
+#elif defined(WOLFMQTT_MULTITHREAD)
+    /* In a multithread-only build MQTT_CODE_CONTINUE only means another
+     * thread is mid-read: a blocking caller has no re-entry contract for
+     * it, so wait again until the exchange resolves and the pending entry
+     * can be unlinked below with its result preserved. Resuming later
+     * instead would start a new exchange whose identifier reservation is
+     * still outstanding [MQTT-2.3.1-2]. A caller holding the read lock
+     * (a message callback) is the reader the wait depends on and keeps
+     * the resumable return instead. */
+    while (rc == MQTT_CODE_CONTINUE && !MqttClient_OwnsRecvLock(client)) {
+        rc = MqttClient_WaitType(client, &subscribe->ack,
+            MQTT_PACKET_TYPE_SUBSCRIBE_ACK, subscribe->packet_id,
+            client->cmd_timeout_ms, NULL);
+    }
+    if (rc == MQTT_CODE_CONTINUE)
+        return rc;
 #endif
 
 #ifdef WOLFMQTT_MULTITHREAD
@@ -6014,6 +6092,18 @@ int MqttClient_Unsubscribe(MqttClient *client, MqttUnsubscribe *unsubscribe)
         MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK, unsubscribe->packet_id,
         client->cmd_timeout_ms, NULL);
 #ifdef WOLFMQTT_NONBLOCK
+    if (rc == MQTT_CODE_CONTINUE)
+        return rc;
+#elif defined(WOLFMQTT_MULTITHREAD)
+    /* Resolve MQTT_CODE_CONTINUE here (see MqttClient_Subscribe): it only
+     * means another thread is mid-read, and a blocking caller has no
+     * re-entry contract for it. A caller holding the read lock (a message
+     * callback) keeps the resumable return instead. */
+    while (rc == MQTT_CODE_CONTINUE && !MqttClient_OwnsRecvLock(client)) {
+        rc = MqttClient_WaitType(client, &unsubscribe->ack,
+            MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK, unsubscribe->packet_id,
+            client->cmd_timeout_ms, NULL);
+    }
     if (rc == MQTT_CODE_CONTINUE)
         return rc;
 #endif
@@ -6185,6 +6275,17 @@ int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping)
     rc = MqttClient_WaitType(client, ping, MQTT_PACKET_TYPE_PING_RESP, 0,
         client->cmd_timeout_ms, NULL);
 #ifdef WOLFMQTT_NONBLOCK
+    if (rc == MQTT_CODE_CONTINUE)
+        return rc;
+#elif defined(WOLFMQTT_MULTITHREAD)
+    /* Resolve MQTT_CODE_CONTINUE here (see MqttClient_Subscribe): it only
+     * means another thread is mid-read, and a blocking caller has no
+     * re-entry contract for it. A caller holding the read lock (a message
+     * callback) keeps the resumable return instead. */
+    while (rc == MQTT_CODE_CONTINUE && !MqttClient_OwnsRecvLock(client)) {
+        rc = MqttClient_WaitType(client, ping, MQTT_PACKET_TYPE_PING_RESP, 0,
+            client->cmd_timeout_ms, NULL);
+    }
     if (rc == MQTT_CODE_CONTINUE)
         return rc;
 #endif
@@ -6501,6 +6602,19 @@ static int MqttClient_AuthEx(MqttClient *client, MqttAuth* auth,
     rc = MqttClient_WaitType(client, packet_obj, MQTT_PACKET_TYPE_AUTH, 0,
         client->cmd_timeout_ms, stat);
 #ifdef WOLFMQTT_NONBLOCK
+    if (rc == MQTT_CODE_CONTINUE)
+        return rc;
+#elif defined(WOLFMQTT_MULTITHREAD)
+    /* Resolve MQTT_CODE_CONTINUE here (see MqttClient_Subscribe): it only
+     * means another thread is mid-read, and a blocking caller has no
+     * re-entry contract for it. The early return must also stay for a
+     * caller holding the read lock (a message callback): the receive
+     * buffer scrub below takes that lock, so falling through from a
+     * callback would self-deadlock on it. */
+    while (rc == MQTT_CODE_CONTINUE && !MqttClient_OwnsRecvLock(client)) {
+        rc = MqttClient_WaitType(client, packet_obj, MQTT_PACKET_TYPE_AUTH,
+            0, client->cmd_timeout_ms, stat);
+    }
     if (rc == MQTT_CODE_CONTINUE)
         return rc;
 #endif
