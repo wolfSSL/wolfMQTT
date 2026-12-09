@@ -69,6 +69,11 @@ build/
 !tools/sbom/build/
 !tools/sbom/build/**
 
+/wolfmqtt-*.cdx.json
+/wolfmqtt-*.spdx.json
+/wolfmqtt-*.spdx
+/_sbom_staging/
+
 # examples
 examples/aws/awsiot
 examples/azure/azureiothub

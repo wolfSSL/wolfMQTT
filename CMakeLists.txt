@@ -439,7 +439,13 @@ message("-----------------------------------------------")
 # and reads the generated wolfmqtt/options.h.
 #   cmake -B build -DWOLFMQTT_TLS=no
 #   cmake --build build --target sbom
-if(WOLFMQTT_TLS)
+# A parent project keeps its own sbom target. A build with install rules
+# disabled cannot stage the library, so it has no sbom target either.
+# The curl backend defines ENABLE_MQTT_TLS and links libcurl. It does not
+# reference a wolfSSL symbol.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
+        AND NOT CMAKE_SKIP_INSTALL_RULES)
+if(WOLFMQTT_TLS AND NOT WOLFMQTT_CURL)
     set(_WOLFMQTT_SBOM_DEP_WOLFSSL yes)
 else()
     set(_WOLFMQTT_SBOM_DEP_WOLFSSL no)
@@ -480,8 +486,12 @@ if(_WOLFMQTT_SBOM_DEP_WOLFSSL STREQUAL "yes")
         if(_WOLFMQTT_WOLFSSL_VERSION_LINE MATCHES "\"([^\"]+)\"")
             list(APPEND _wolfmqtt_sbom_args DEP_VERSION "wolfssl=${CMAKE_MATCH_1}")
         endif()
+    elseif(wolfssl_VERSION)
+        # vcpkg find_package(wolfssl CONFIG) sets wolfssl_VERSION.
+        list(APPEND _wolfmqtt_sbom_args DEP_VERSION "wolfssl=${wolfssl_VERSION}")
     elseif(WOLFSSL_VERSION)
         list(APPEND _wolfmqtt_sbom_args DEP_VERSION "wolfssl=${WOLFSSL_VERSION}")
     endif()
 endif()
 wolfssl_compliance_tooling_add_sbom(${_wolfmqtt_sbom_args})
+endif()

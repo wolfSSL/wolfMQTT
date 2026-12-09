@@ -96,6 +96,9 @@ AC_ARG_WITH(libwolfssl-prefix,
 
 LDFLAGS="$LDFLAGS -L${wcpath}/lib"
 CPPFLAGS="$CPPFLAGS -I${wcpath}/include"
+# The SBOM reads LIBWOLFSSL_VERSION_STRING from this prefix when
+# WOLFSSL_DIR is not set. pkg-config can name a different install.
+AC_SUBST([WOLFSSL_PREFIX], [$wcpath])
 
 
 # DEBUG

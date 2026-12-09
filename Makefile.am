@@ -160,6 +160,11 @@ else
 SBOM_DEP_WOLFSSL = no
 endif
 endif
+# --with-libwolfssl-prefix selects this install. Read its version.h when
+# the command line does not set WOLFSSL_DIR. An empty result leaves the
+# generator's pkg-config lookup in place.
+WOLFSSL_PREFIX = @WOLFSSL_PREFIX@
+SBOM_WOLFSSL_VERSION = $(if $(WOLFSSL_DIR),,$(shell sed -n 's/.*LIBWOLFSSL_VERSION_STRING[[:space:]]*"\([^"]*\)".*/\1/p' '$(WOLFSSL_PREFIX)/include/wolfssl/version.h' 2>/dev/null))
 
 EXTRA_DIST += tools/sbom/sbom-driver
 EXTRA_DIST += tools/sbom/sbom-driver.py

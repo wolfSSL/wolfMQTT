@@ -52,18 +52,19 @@ header_enables_tls() {
 }
 
 # The caller can pass --hostcc, or set HOSTCC. The stock default is cc.
+# The last --hostcc wins, which is what the driver's argparse does.
 resolve_hostcc() {
     hostcc=${HOSTCC:-cc}
     prev=""
     for arg in "$@"; do
         if [ "$prev" = "--hostcc" ]; then
             hostcc=$arg
-            break
+            prev=""
+            continue
         fi
         case "$arg" in
             --hostcc=*)
                 hostcc=${arg#--hostcc=}
-                break
                 ;;
         esac
         prev=$arg
@@ -85,6 +86,7 @@ zephyr)
     # -D macros into a flat header.
     state=$(mktemp)
     optfile=""
+    trap 'rm -f "$state"; if [ -n "$optfile" ]; then rm -f "$optfile"; fi' EXIT INT TERM HUP
     set +e
     python3 - "$ZEPHYR" "$ROOT" "$state" "$@" <<'PY'
 import importlib.util
@@ -119,9 +121,13 @@ if not compdb:
 spec = importlib.util.spec_from_file_location("zephyr_sbom", zephyr_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
-entries, _outside = mod.compdb_entries(
-    compdb, root, mod.module_name(root), "app")
-flags = mod._defines(entries)
+try:
+    entries, _outside = mod.compdb_entries(
+        compdb, root, mod.module_name(root), "app")
+    flags = mod._defines(entries)
+except mod.ParseError as exc:
+    sys.stderr.write("ERROR: %s\n" % exc)
+    sys.exit(1)
 
 def flag_on(tokens, name):
     on = False
@@ -196,37 +202,60 @@ def mqtt_settings(path):
 settings = ""
 header_tls = False
 header_curl = False
+includes = []
 
 def note_header(path, accept):
-    global settings, header_tls, header_curl
+    global settings
     if not os.path.isfile(path):
         return
-    text = read_text(path)
-    if macro_on(text, "ENABLE_MQTT_TLS"):
-        header_tls = True
-    if macro_on(text, "ENABLE_MQTT_CURL"):
-        header_curl = True
     # A Zephyr sample settings header includes zephyr/net/socket_select.h.
     # The host compiler cannot preprocess that file, so it stays out of
     # --user-settings. CONFIG_WOLFMQTT_TLS from autoconf.h still selects
-    # the wolfSSL dependency.
+    # the wolfSSL dependency. A text search of #define is not used: a
+    # define under an inactive #if would claim wolfSSL.
     if pulls_zephyr(path) or settings or not accept:
         return
     settings = os.path.abspath(path)
 
+def hostcc_from(argv):
+    hostcc = os.environ.get("HOSTCC", "cc")
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--hostcc" and i + 1 < len(argv):
+            hostcc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--hostcc="):
+            hostcc = arg.split("=", 1)[1]
+        i += 1
+    return hostcc
+
+def dump_on(macros, name):
+    line = macros.get(name, "")
+    parts = line.split()
+    if len(parts) < 2 or parts[0] != "#define" or parts[1] != name:
+        return False
+    val = parts[2] if len(parts) >= 3 else ""
+    return val.strip().strip('"') not in ("0", "n")
+
 if not caller_cfg:
     includes = []
     forced = []
-    for _src, entry in entries:
-        directory = entry.get("directory") or root
-        for opt, arg in mod._options(entry):
-            if not arg:
-                continue
-            path = resolve(directory, arg)
-            if opt == "-I":
-                includes.append(path)
-            elif opt in ("-include", "-imacros") and os.path.isfile(path):
-                forced.append(path)
+    try:
+        for _src, entry in entries:
+            directory = entry.get("directory") or root
+            for opt, arg in mod._options(entry):
+                if not arg:
+                    continue
+                path = resolve(directory, arg)
+                if opt == "-I":
+                    includes.append(path)
+                elif opt in ("-include", "-imacros") and os.path.isfile(path):
+                    forced.append(path)
+    except mod.ParseError as exc:
+        sys.stderr.write("ERROR: %s\n" % exc)
+        sys.exit(1)
     for path in forced:
         text = read_text(path)
         if macro_on(text, "CONFIG_WOLFMQTT_TLS"):
@@ -256,6 +285,31 @@ if not caller_cfg:
 
 if caller_header:
     note_header(caller_header, True)
+
+# A header this host can preprocess. The dependency follows that dump,
+# together with the -D flags, so an inactive #if does not count and a
+# -DENABLE_MQTT_TLS on the compile line still counts.
+if settings:
+    cc_flags = []
+    for inc in includes:
+        if inc.startswith(("/usr", "/Library", "/Applications")):
+            continue
+        cc_flags += ["-I", inc]
+    header_dir = os.path.dirname(settings)
+    if header_dir and not header_dir.startswith(
+            ("/usr", "/Library", "/Applications")):
+        cc_flags += ["-I", header_dir]
+    cc_flags += flags
+    cc_flags += ["-include", settings]
+    try:
+        macros = mod._dump_macros(hostcc_from(args), cc_flags, root)
+    except mod.ParseError as exc:
+        sys.stderr.write("ERROR: %s\n" % exc)
+        sys.exit(1)
+    if dump_on(macros, "ENABLE_MQTT_TLS"):
+        header_tls = True
+    if dump_on(macros, "ENABLE_MQTT_CURL"):
+        header_curl = True
 
 tls = flag_on(flags, "ENABLE_MQTT_TLS") or header_tls
 curl = flag_on(flags, "ENABLE_MQTT_CURL") or header_curl
@@ -299,24 +353,20 @@ else:
 PY
     rc=$?
     set -e
-    if [ "$rc" -eq 2 ]; then
-        rm -f "$state" "$state.h"
-    elif [ "$rc" -ne 0 ]; then
-        rm -f "$state" "$state.h"
+    if [ "$rc" -ne 0 ]; then
         exit "$rc"
-    else
-        mode=$(sed -n '1p' "$state")
-        path=$(sed -n '2p' "$state")
-        dep=$(sed -n '3p' "$state")
-        rm -f "$state"
-        if [ "$mode" = options ]; then
-            optfile=$path
-            set -- --options-h "$optfile" "$@"
-        elif [ "$mode" = user ]; then
-            set -- --user-settings "$path" --hostcc "$(resolve_hostcc "$@")" "$@"
-        fi
-        set -- --dep-wolfssl "$dep" "$@"
     fi
+    mode=$(sed -n '1p' "$state")
+    path=$(sed -n '2p' "$state")
+    dep=$(sed -n '3p' "$state")
+    rm -f "$state"
+    if [ "$mode" = options ]; then
+        optfile=$path
+        set -- --options-h "$optfile" "$@"
+    elif [ "$mode" = user ]; then
+        set -- --user-settings "$path" --hostcc "$(resolve_hostcc "$@")" "$@"
+    fi
+    set -- --dep-wolfssl "$dep" "$@"
     python3 "$ZEPHYR" \
         --root "$ROOT" \
         --target app \
@@ -338,16 +388,19 @@ compdb)
     # Keep the wolfMQTT library sources. Drop examples and the application.
     # When the compile command names a wolfMQTT settings header, pass
     # --settings-h so the host compiler expands the macros that header
-    # derives. -I and -isystem from those commands are forwarded, so a
-    # header such as sdkconfig.h resolves. --dep-wolfssl follows
-    # ENABLE_MQTT_TLS on the selected sources, or on a header the caller
-    # already passed.
+    # derives. -I and -isystem from those commands are forwarded in the
+    # order the compile command lists them, so a header such as
+    # sdkconfig.h resolves. The wolfSSL dependency comes from that same
+    # preprocessor output. A flat --options-h is added to the -D flags.
     state=$(mktemp)
+    incs=""
+    trap 'rm -f "$state"; if [ -n "$incs" ]; then rm -f "$incs"; fi' EXIT INT TERM HUP
     python3 - "$state" "$ROOT" "$@" <<'PY'
 import json
 import os
 import re
 import shlex
+import subprocess
 import sys
 
 state, root, *args = sys.argv[1:]
@@ -396,8 +449,19 @@ if not compdb or not os.path.isfile(compdb):
         "ERROR: compdb mode requires the path of a compile_commands.json file.\n")
     sys.exit(1)
 
-caller_headers = flag_values("--options-h") + flag_values("--settings-h")
-caller_header = caller_headers[-1] if caller_headers else ""
+caller_kind = ""
+caller_header = ""
+ci = 0
+while ci < len(args):
+    arg = args[ci]
+    if arg in ("--options-h", "--settings-h") and ci + 1 < len(args):
+        caller_kind = arg
+        caller_header = args[ci + 1]
+        ci += 2
+        continue
+    if arg.startswith("--options-h=") or arg.startswith("--settings-h="):
+        caller_kind, caller_header = arg.split("=", 1)
+    ci += 1
 if caller_header and not os.path.isfile(caller_header):
     sys.stderr.write("ERROR: configuration header %s is missing.\n" % caller_header)
     sys.exit(1)
@@ -430,6 +494,51 @@ def macro_on(text, name):
             val = parts[2] if len(parts) >= 3 else ""
             return val.strip().strip('"') not in ("0", "n")
     return False
+
+def hostcc_from(argv):
+    hostcc = os.environ.get("HOSTCC", "cc")
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--hostcc" and i + 1 < len(argv):
+            hostcc = argv[i + 1]
+            i += 2
+            continue
+        if arg.startswith("--hostcc="):
+            hostcc = arg.split("=", 1)[1]
+        i += 1
+    return hostcc
+
+def preprocess(hostcc, includes, defines, header):
+    # Same shape as sbom-driver.py capture_macros: -I paths, then -D
+    # flags, then -include of the settings header.
+    cmd = [hostcc, "-dM", "-E", "-DWOLFSSL_USER_SETTINGS"]
+    for inc in includes:
+        cmd += ["-I", inc]
+    cmd.extend(defines)
+    if header:
+        cmd += ["-include", header]
+    cmd += ["-x", "c", os.devnull]
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    except OSError:
+        sys.stderr.write(
+            "ERROR: '%s -dM -E' failed. Pass --hostcc or set HOSTCC.\n" % hostcc)
+        sys.exit(1)
+    except subprocess.CalledProcessError as exc:
+        detail = (exc.stderr or "").strip()
+        sys.stderr.write(
+            "ERROR: '%s -dM -E' failed while reading the wolfMQTT "
+            "configuration.\n%s\n" % (hostcc, detail))
+        sys.exit(1)
+    return res.stdout
+
+def add_inc(path, dest):
+    if not path or path in dest:
+        return
+    if path.startswith(("/usr", "/Library", "/Applications")):
+        return
+    dest.append(path)
 
 # The frontend keeps a source when any --include matches and no --exclude
 # matches, inside --root. This mode always passes one include for the
@@ -468,6 +577,7 @@ db = json.load(open(compdb, encoding="utf-8"))
 tls = False
 curl = False
 include_dirs = []
+cc_defs = []
 seen_inc = set()
 for entry in db:
     if not selected(entry):
@@ -495,21 +605,23 @@ for entry in db:
             elif tok.startswith("-D"):
                 arg = tok[2:]
                 tok = "-D"
-            elif tok == "-UENABLE_MQTT_TLS":
-                tls = False
-            elif tok == "-UENABLE_MQTT_CURL":
-                curl = False
+            elif tok.startswith("-U") and tok != "-U":
+                arg = tok[2:]
+                tok = "-U"
             i += 1
         if tok == "-D" and arg is not None:
+            cc_defs.append("-D" + arg)
             name = arg.split("=", 1)[0]
             if name == "ENABLE_MQTT_TLS":
                 tls = True
             elif name == "ENABLE_MQTT_CURL":
                 curl = True
-        elif tok == "-U" and arg == "ENABLE_MQTT_TLS":
-            tls = False
-        elif tok == "-U" and arg == "ENABLE_MQTT_CURL":
-            curl = False
+        elif tok == "-U" and arg is not None:
+            cc_defs.append("-U" + arg)
+            if arg == "ENABLE_MQTT_TLS":
+                tls = False
+            elif arg == "ENABLE_MQTT_CURL":
+                curl = False
         elif tok in ("-I", "-isystem") and arg:
             inc = arg if os.path.isabs(arg) else os.path.join(directory, arg)
             inc = os.path.abspath(inc)
@@ -537,17 +649,26 @@ for entry in db:
             break
 
 if dep != "keep":
-    text = ""
-    if caller_header:
+    header = ""
+    if caller_kind == "--options-h":
+        # A flat header is already expanded. Add its defines to the -D
+        # flags. Do not let the header replace a -DENABLE_MQTT_TLS.
         text = read_text(caller_header)
-        tls = macro_on(text, "ENABLE_MQTT_TLS")
-        curl = macro_on(text, "ENABLE_MQTT_CURL")
-    elif settings:
-        text = read_text(settings)
         if macro_on(text, "ENABLE_MQTT_TLS"):
             tls = True
         if macro_on(text, "ENABLE_MQTT_CURL"):
             curl = True
+    elif caller_kind == "--settings-h" or settings:
+        header = caller_header if caller_kind == "--settings-h" else settings
+        final_incs = []
+        for inc in include_dirs:
+            add_inc(inc, final_incs)
+        add_inc(os.path.dirname(os.path.abspath(header)), final_incs)
+        add_inc(os.path.abspath(root), final_incs)
+        dumped = preprocess(hostcc_from(args), final_incs, cc_defs, header)
+        tls = macro_on(dumped, "ENABLE_MQTT_TLS")
+        curl = macro_on(dumped, "ENABLE_MQTT_CURL")
+        include_dirs = final_incs
     # ENABLE_MQTT_CURL keeps ENABLE_MQTT_TLS and links libcurl. That
     # configuration references no wolfSSL symbol.
     dep = "yes" if tls and not curl else "no"
@@ -571,15 +692,12 @@ PY
         esac
     done
     if [ -n "$settings" ]; then
-        set -- --settings-h "$settings" \
-            --include-dir "$(dirname "$settings")" \
-            --include-dir "$ROOT" \
-            "$@"
+        set -- "$@" --settings-h "$settings"
     fi
     if [ "$forward_inc" = yes ]; then
         while IFS= read -r inc; do
             if [ -n "$inc" ]; then
-                set -- --include-dir "$inc" "$@"
+                set -- "$@" --include-dir "$inc"
             fi
         done < "$incs"
     fi
@@ -601,7 +719,8 @@ PY
 visual-studio)
     need_file "$DRIVER"
     srcs=$(mktemp)
-    trap 'rm -f "$srcs"' EXIT INT TERM HUP
+    probe=$(mktemp)
+    trap 'rm -f "$srcs" "$probe"' EXIT INT TERM HUP
     cat > "$srcs" <<EOF
 $ROOT/src/mqtt_client.c
 $ROOT/src/mqtt_packet.c
@@ -613,10 +732,9 @@ EOF
     # uses. -D_WIN32 selects the template. HAVE_CONFIG_H stays unset, so
     # the template body is visible. WOLFMQTT_PROPERTY_CB sits inside
     # #ifdef WOLFMQTT_V5 and is recorded only after the preprocessor runs.
-    # The stock template defines ENABLE_MQTT_TLS. A missing compiler must
-    # not record that dependency as absent.
+    # A text scan of the template cannot record that macro, so a missing
+    # compiler stops here.
     hostcc=$(resolve_hostcc "$@")
-    probe=$(mktemp)
     dep=no
     curl=no
     if "$hostcc" -D_WIN32 -dM -E -I"$ROOT" -include "$ROOT/wolfmqtt/vs_settings.h" \
@@ -628,12 +746,9 @@ EOF
             curl=yes
         fi
     else
-        if header_enables_tls "$ROOT/wolfmqtt/vs_settings.h"; then
-            dep=yes
-        fi
-        if header_defines "$ROOT/wolfmqtt/vs_settings.h" ENABLE_MQTT_CURL; then
-            curl=yes
-        fi
+        echo "ERROR: visual-studio mode needs a host compiler that accepts 'cc -dM -E'." >&2
+        echo "Pass --hostcc or set HOSTCC." >&2
+        exit 1
     fi
     rm -f "$probe"
     if [ "$curl" = yes ]; then

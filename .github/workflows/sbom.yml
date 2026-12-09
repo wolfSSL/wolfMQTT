@@ -238,6 +238,37 @@ jobs:
           print("zephyr plain ok")
           PY
 
+          mkdir -p "$stub/zephyr-gated"
+          cat > "$stub/zephyr-gated/user_settings.h" <<'EOF'
+          #if 0
+          #define ENABLE_MQTT_TLS
+          #endif
+          #define WOLFMQTT_ZEPHYR_GATED 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "zephyr-gated.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "output": "CMakeFiles/app.dir/src/mqtt_client.c.obj",
+              "command": "cc -c -DWOLFMQTT_ZEPHYR -I%s/zephyr-gated -o obj src/mqtt_client.c" % stub,
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh zephyr --compdb "$stub/zephyr-gated.json" \
+            --cdx-out zephyr-gated.cdx.json --spdx-out zephyr-gated.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("zephyr-gated.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" not in comps, comps
+          print("zephyr inactive define ok")
+          PY
+
           python3 - <<PY
           import json, os
           root = os.getcwd()
@@ -395,6 +426,95 @@ jobs:
           print("sdkconfig include ok")
           PY
 
+          mkdir -p "$stub/gated" "$stub/primary" "$stub/fallback" "$stub/orderinc"
+          cat > "$stub/gated/user_settings.h" <<'EOF'
+          #if 0
+          #define ENABLE_MQTT_TLS
+          #endif
+          #define WOLFMQTT_GATED 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "gated.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c -I%s/gated src/mqtt_client.c" % stub,
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/gated.json" \
+            --cdx-out gated.cdx.json --spdx-out gated.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("gated.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" not in comps, comps
+          print("inactive define ok")
+          PY
+
+          cat > "$stub/plain-settings.h" <<'EOF'
+          #define WOLFMQTT_FROM_HEADER 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "flag-and-header.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c -DENABLE_MQTT_TLS src/mqtt_client.c",
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/flag-and-header.json" \
+            --settings-h "$stub/plain-settings.h" \
+            --cdx-out flag-header.cdx.json --spdx-out flag-header.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("flag-header.cdx.json"))
+          names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert any(n.endswith("ENABLE_MQTT_TLS") for n in names), names
+          assert any(n.endswith("WOLFMQTT_FROM_HEADER") for n in names), names
+          assert "wolfssl" in comps, comps
+          print("settings header keeps -D ok")
+          PY
+
+          echo '#define ENABLE_MQTT_TLS' > "$stub/primary/pick.h"
+          echo '/* no tls */' > "$stub/fallback/pick.h"
+          cat > "$stub/orderinc/user_settings.h" <<'EOF'
+          #include "pick.h"
+          #define WOLFMQTT_ORDER 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "order.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c -I%s/primary -I%s/fallback -I%s/orderinc src/mqtt_client.c" % (stub, stub, stub),
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/order.json" \
+            --cdx-out order.cdx.json --spdx-out order.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("order.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("include order ok")
+          PY
+
           scripts/sbom-port.sh visual-studio \
             --cdx-out vs.cdx.json --spdx-out vs.spdx.json
           python3 tools/sbom/validate_sbom.py --name-prefix wolfmqtt \
@@ -426,6 +546,25 @@ jobs:
           comps = [c.get("name", "") for c in cdx.get("components", [])]
           assert "wolfssl" in comps, comps
           print("visual studio hostcc ok")
+          PY
+
+          if scripts/sbom-port.sh visual-studio --hostcc /bin/false \
+              --cdx-out vs-nocc.cdx.json --spdx-out vs-nocc.spdx.json
+          then
+            echo "ERROR: visual-studio mode accepted a missing compiler." >&2
+            exit 1
+          fi
+          test ! -f vs-nocc.cdx.json
+          HOSTCC_LOG="$stub/hostcc-last.log" scripts/sbom-port.sh visual-studio \
+            --hostcc /bin/false --hostcc "$stub/hostcc" \
+            --cdx-out vs-last.cdx.json --spdx-out vs-last.spdx.json
+          grep -q 'vs_settings.h' "$stub/hostcc-last.log"
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("vs-last.cdx.json"))
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert "wolfssl" in comps, comps
+          print("visual studio last hostcc ok")
           PY
 
           cat > "$stub/arduino-options.h" <<'EOF'

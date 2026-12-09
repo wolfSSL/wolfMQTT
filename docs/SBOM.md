@@ -17,13 +17,15 @@ Autotools, including a MinGW cross build. The macro capture uses the host compil
     ./configure
     make sbom
 
-Pass `WOLFSSL_DIR=/path/to/wolfssl` when pkg-config cannot see the wolfSSL that this build linked.
+Pass `WOLFSSL_DIR=/path/to/wolfssl` when the version should come from a wolfSSL source tree. With no `WOLFSSL_DIR`, the version is read from the prefix that `./configure` used (`--with-libwolfssl-prefix`, or the default prefix).
 
 CMake, including the Visual Studio and Ninja generators:
 
     cmake -B build
     cmake --build build --target sbom
     DESTDIR="$PWD/stage" cmake --build build --target install-sbom
+
+The `sbom` target is created only for a top-level build that installs the library. A parent project that adds wolfMQTT with `add_subdirectory()` keeps its own `sbom` target. `-DWOLFMQTT_CURL=yes` records no wolfSSL component. The vcpkg `find_package(wolfssl CONFIG)` path records `wolfssl_VERSION`.
 
 Outputs:
 
@@ -45,11 +47,11 @@ These builds do not install `libwolfmqtt` through Autotools or the top-level CMa
 | Visual Studio `.sln` | MSVC | `scripts/sbom-port.sh visual-studio` |
 | Arduino | the board compiler | `scripts/sbom-port.sh arduino --options-h <build>/wolfmqtt/options.h` |
 
-Zephyr adds the wolfMQTT sources to the application (`target_sources(app ...)`). The script passes `--target app`. Enable `CMAKE_EXPORT_COMPILE_COMMANDS` in the west build. `CONFIG_WOLFMQTT_TLS` is read from the `-imacros` `autoconf.h` on the compile line. `CONFIG_WOLFMQTT_SETTINGS_FILE` is resolved under each `-I` directory, including a nested path such as `samples/client_tls/user_settings.h`. A settings header that includes a Zephyr header is not passed to the host compiler. When the compile command names a wolfMQTT settings header the host compiler can preprocess (`-include`, `-imacros`, or `user_settings.h` on a `-I` path), the script passes `--user-settings` and the `--hostcc` you pass (or `HOSTCC`, otherwise `cc`). When the command has no such header, the script copies the `-D` macros into a header and passes `--options-h`. `--dep-wolfssl` is `yes` when `CONFIG_WOLFMQTT_TLS` or `ENABLE_MQTT_TLS` is set and `ENABLE_MQTT_CURL` is not. The curl backend defines `ENABLE_MQTT_TLS` and links libcurl, so that configuration does not record a wolfSSL component.
+Zephyr adds the wolfMQTT sources to the application (`target_sources(app ...)`). The script passes `--target app`. Enable `CMAKE_EXPORT_COMPILE_COMMANDS` in the west build. `CONFIG_WOLFMQTT_TLS` is read from the `-imacros` `autoconf.h` on the compile line. `CONFIG_WOLFMQTT_SETTINGS_FILE` is resolved under each `-I` directory, including a nested path such as `samples/client_tls/user_settings.h`. A settings header that includes a Zephyr header is not passed to the host compiler. When the compile command names a wolfMQTT settings header the host compiler can preprocess (`-include`, `-imacros`, or `user_settings.h` on a `-I` path), the script passes `--user-settings` and the `--hostcc` you pass (or `HOSTCC`, otherwise `cc`). The wolfSSL dependency follows that preprocessor output. When the command has no such header, the script copies the `-D` macros into a header and passes `--options-h`. `--dep-wolfssl` is `yes` when `CONFIG_WOLFMQTT_TLS` or `ENABLE_MQTT_TLS` is set and `ENABLE_MQTT_CURL` is not. The curl backend defines `ENABLE_MQTT_TLS` and links libcurl, so that configuration does not record a wolfSSL component.
 
-ESP-IDF, QNX, Harmony, and STM32Cube: produce `compile_commands.json` from the IDE build (CMake export, or `bear -- make`). The script keeps the wolfMQTT library sources. When a selected compile command names `user_settings.h` or `wolfSSL.I-CUBE-wolfMQTT_conf.h`, the script passes `--settings-h` and the command's `-I` and `-isystem` directories, so a header such as `sdkconfig.h` resolves. `--dep-wolfssl` follows `ENABLE_MQTT_TLS` on those sources. A caller-supplied `--options-h` or `--settings-h` supplies that decision instead. An application entry outside `src/mqtt_*.c` does not.
+ESP-IDF, QNX, Harmony, and STM32Cube: produce `compile_commands.json` from the IDE build (CMake export, or `bear -- make`). The script keeps the wolfMQTT library sources. When a selected compile command names `user_settings.h` or `wolfSSL.I-CUBE-wolfMQTT_conf.h`, the script passes `--settings-h` and the command's `-I` and `-isystem` directories, in that order, so a header such as `sdkconfig.h` resolves. `--dep-wolfssl` follows the preprocessor output of that header together with the selected sources' `-D` flags. A caller-supplied `--settings-h` is preprocessed the same way. A caller-supplied `--options-h` is a flat header, and its defines are added to the `-D` flags. An explicit `--dep-wolfssl` is left unchanged. An application entry outside `src/mqtt_*.c` does not.
 
-The Visual Studio script preprocesses `wolfmqtt/vs_settings.h` with the host compiler and `-D_WIN32`. `HAVE_CONFIG_H` stays unset, so `WOLFMQTT_PROPERTY_CB` under `#ifdef WOLFMQTT_V5` is recorded. The script lists the five sources in `wolfmqtt.vcxproj` because that project file does not produce a library this host can hash. A CMake Visual Studio build uses `cmake --build build --target sbom` and hashes the library.
+The Visual Studio script preprocesses `wolfmqtt/vs_settings.h` with the host compiler and `-D_WIN32`. `HAVE_CONFIG_H` stays unset, so `WOLFMQTT_PROPERTY_CB` under `#ifdef WOLFMQTT_V5` is recorded. The compiler is `--hostcc`, or `HOSTCC`, otherwise `cc`. The last `--hostcc` wins. When that compiler cannot run, the script stops. A text scan of the template cannot record `WOLFMQTT_PROPERTY_CB`. The script lists the five sources in `wolfmqtt.vcxproj` because that project file does not produce a library this host can hash. A CMake Visual Studio build uses `cmake --build build --target sbom` and hashes the library.
 
 The Arduino script requires `--options-h`. Pass the `wolfmqtt/options.h` from the Arduino build. `wolfmqtt/options.h.in` is the empty Autotools template. The script records every `src/*.c` file that `IDE/ARDUINO/wolfmqtt-arduino.sh` copies. `--dep-wolfssl` follows `ENABLE_MQTT_TLS` in the header you pass. Wrap a real Arduino build with a compilation database and use the `compdb` mode when you need the board's macros.
 
