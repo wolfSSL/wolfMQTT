@@ -15,6 +15,11 @@
 
 set -e
 
+# A frontend imports included_sources.py from tools/sbom/frontends.
+# That import writes __pycache__ beside the vendored copy. The Zephyr
+# loader also sets sys.dont_write_bytecode before its own import.
+export PYTHONDONTWRITEBYTECODE=1
+
 ROOT=$(CDPATH= cd -- "$(dirname "$0")/.." && pwd)
 MODE=${1:-}
 if [ -n "$MODE" ]; then
