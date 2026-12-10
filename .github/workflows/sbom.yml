@@ -125,6 +125,7 @@ jobs:
           PY
           scripts/sbom-port.sh zephyr --compdb "$stub/compile_commands.json" \
             --cdx-out zephyr.cdx.json --spdx-out zephyr.spdx.json
+          test ! -d tools/sbom/frontends/__pycache__
           python3 tools/sbom/validate_sbom.py --name-prefix wolfmqtt \
             zephyr.cdx.json zephyr.spdx.json
           python3 - <<'PY'
@@ -236,6 +237,36 @@ jobs:
           comps = [c.get("name", "") for c in cdx.get("components", [])]
           assert "wolfssl" not in comps, comps
           print("zephyr plain ok")
+          PY
+
+          cat > "$stub/zephyr-options.h" <<'EOF'
+          #define WOLFMQTT_ZEPHYR_OPTIONS 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "zephyr-options.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "output": "CMakeFiles/app.dir/src/mqtt_client.c.obj",
+              "command": "cc -c -DENABLE_MQTT_TLS -o CMakeFiles/app.dir/src/mqtt_client.c.obj src/mqtt_client.c",
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh zephyr --compdb "$stub/zephyr-options.json" \
+            --options-h "$stub/zephyr-options.h" \
+            --cdx-out zephyr-options.cdx.json --spdx-out zephyr-options.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("zephyr-options.cdx.json"))
+          names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert any(n.endswith("WOLFMQTT_ZEPHYR_OPTIONS") for n in names), names
+          assert "wolfssl" not in comps, comps
+          print("zephyr options header ignores -D ok")
           PY
 
           mkdir -p "$stub/zephyr-gated"
@@ -363,6 +394,37 @@ jobs:
           comps = [c.get("name", "") for c in cdx.get("components", [])]
           assert "wolfssl" in comps, comps
           print("caller options tls ok")
+          PY
+
+          cat > "$stub/plain-options.h" <<'EOF'
+          #define WOLFMQTT_FROM_OPTIONS 1
+          EOF
+          python3 - <<PY
+          import json, os
+          root = os.getcwd()
+          stub = "$stub"
+          out = os.path.join(stub, "options-without-tls.json")
+          entry = {
+              "directory": root,
+              "file": "src/mqtt_client.c",
+              "command": "cc -c -DENABLE_MQTT_TLS src/mqtt_client.c",
+          }
+          with open(out, "w") as f:
+              json.dump([entry], f)
+          PY
+          scripts/sbom-port.sh compdb "$stub/options-without-tls.json" \
+            --options-h "$stub/plain-options.h" \
+            --cdx-out options-without-tls.cdx.json \
+            --spdx-out options-without-tls.spdx.json
+          python3 - <<'PY'
+          import json
+          cdx = json.load(open("options-without-tls.cdx.json"))
+          names = [p.get("name", "") for p in cdx["metadata"]["component"].get("properties", [])]
+          comps = [c.get("name", "") for c in cdx.get("components", [])]
+          assert any(n.endswith("WOLFMQTT_FROM_OPTIONS") for n in names), names
+          assert not any(n.endswith("ENABLE_MQTT_TLS") for n in names), names
+          assert "wolfssl" not in comps, comps
+          print("options header ignores -D ok")
           PY
 
           python3 - <<PY

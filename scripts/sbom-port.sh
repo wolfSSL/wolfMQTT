@@ -96,15 +96,17 @@ import sys
 zephyr_path, root, state, *args = sys.argv[1:]
 compdb = None
 caller_cfg = False
+caller_kind = ""
 caller_header = ""
 it = iter(args)
 for arg in it:
     if arg in ("--options-h", "--user-settings"):
         caller_cfg = True
+        caller_kind = arg
         caller_header = next(it, "") or ""
     elif arg.startswith("--options-h=") or arg.startswith("--user-settings="):
         caller_cfg = True
-        caller_header = arg.split("=", 1)[1]
+        caller_kind, caller_header = arg.split("=", 1)
     elif arg == "--compdb":
         compdb = next(it, None)
     elif arg.startswith("--compdb="):
@@ -118,6 +120,7 @@ if not compdb:
     write("missing", "", "no")
     sys.exit(2)
 
+sys.dont_write_bytecode = True
 spec = importlib.util.spec_from_file_location("zephyr_sbom", zephyr_path)
 mod = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(mod)
@@ -283,6 +286,18 @@ if not caller_cfg:
                 if settings:
                     break
 
+if caller_kind == "--options-h":
+    # The generator records only this header. The wolfSSL dependency
+    # follows the header, so a -D on the compile line adds nothing the
+    # header lacks.
+    text = read_text(caller_header)
+    tls = (macro_on(text, "ENABLE_MQTT_TLS")
+           or macro_on(text, "CONFIG_WOLFMQTT_TLS"))
+    curl = macro_on(text, "ENABLE_MQTT_CURL")
+    dep = "yes" if tls and not curl else "no"
+    write("caller", "", dep)
+    sys.exit(0)
+
 if caller_header:
     note_header(caller_header, True)
 
@@ -391,7 +406,8 @@ compdb)
     # derives. -I and -isystem from those commands are forwarded in the
     # order the compile command lists them, so a header such as
     # sdkconfig.h resolves. The wolfSSL dependency comes from that same
-    # preprocessor output. A flat --options-h is added to the -D flags.
+    # preprocessor output. A flat --options-h supplies the dependency
+    # on its own.
     state=$(mktemp)
     incs=""
     trap 'rm -f "$state"; if [ -n "$incs" ]; then rm -f "$incs"; fi' EXIT INT TERM HUP
@@ -651,13 +667,11 @@ for entry in db:
 if dep != "keep":
     header = ""
     if caller_kind == "--options-h":
-        # A flat header is already expanded. Add its defines to the -D
-        # flags. Do not let the header replace a -DENABLE_MQTT_TLS.
+        # The generator records only this header. The wolfSSL dependency
+        # follows the header, so a -D the header lacks adds no component.
         text = read_text(caller_header)
-        if macro_on(text, "ENABLE_MQTT_TLS"):
-            tls = True
-        if macro_on(text, "ENABLE_MQTT_CURL"):
-            curl = True
+        tls = macro_on(text, "ENABLE_MQTT_TLS")
+        curl = macro_on(text, "ENABLE_MQTT_CURL")
     elif caller_kind == "--settings-h" or settings:
         header = caller_header if caller_kind == "--settings-h" else settings
         final_incs = []

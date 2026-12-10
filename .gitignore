@@ -73,6 +73,8 @@ build/
 /wolfmqtt-*.spdx.json
 /wolfmqtt-*.spdx
 /_sbom_staging/
+__pycache__/
+*.pyc
 
 # examples
 examples/aws/awsiot
