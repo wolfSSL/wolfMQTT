@@ -413,6 +413,8 @@ compdb)
     # sdkconfig.h resolves. The wolfSSL dependency comes from that same
     # preprocessor output. A flat --options-h supplies the dependency
     # on its own.
+    prefix=$(python3 -c 'import re, sys; print(re.escape(sys.argv[1]))' "$ROOT")
+    set -- --include "^${prefix}"'/src/mqtt_[^/]+\.c$' "$@"
     state=$(mktemp)
     incs=""
     trap 'rm -f "$state"; if [ -n "$incs" ]; then rm -f "$incs"; fi' EXIT INT TERM HUP
@@ -564,8 +566,7 @@ def add_inc(path, dest):
 # The frontend keeps a source when any --include matches and no --exclude
 # matches, inside --root. This mode always passes one include for the
 # library sources. An application entry must not choose the dependency.
-include_res = [re.compile(r"(^|/)src/mqtt_[^/]+\.c$")]
-include_res += [re.compile(p) for p in flag_values("--include")]
+include_res = [re.compile(p) for p in flag_values("--include")]
 exclude_res = [re.compile(p) for p in flag_values("--exclude")]
 root_abs = os.path.realpath(root)
 
@@ -732,7 +733,6 @@ PY
         --license-override GPL-3.0-or-later \
         --supplier "wolfSSL Inc." \
         --root "$ROOT" \
-        --include '(^|/)src/mqtt_[^/]+\.c$' \
         "$@"
     ;;
 visual-studio)
@@ -740,13 +740,18 @@ visual-studio)
     srcs=$(mktemp)
     probe=$(mktemp)
     trap 'rm -f "$srcs" "$probe"' EXIT INT TERM HUP
-    cat > "$srcs" <<EOF
-$ROOT/src/mqtt_client.c
-$ROOT/src/mqtt_packet.c
-$ROOT/src/mqtt_socket.c
-$ROOT/src/mqtt_sn_client.c
-$ROOT/src/mqtt_sn_packet.c
-EOF
+    python3 - "$ROOT" > "$srcs" <<'PY'
+import os
+import sys
+import xml.etree.ElementTree as ET
+
+root = sys.argv[1]
+project = ET.parse(os.path.join(root, "wolfmqtt.vcxproj"))
+for item in project.findall(".//{*}ClCompile[@Include]"):
+    path = item.get("Include").replace("\\", "/")
+    if path.endswith(".c"):
+        print(os.path.join(root, path))
+PY
     # Preprocess wolfmqtt/vs_settings.h with the same compiler the driver
     # uses. -D_WIN32 selects the template. HAVE_CONFIG_H stays unset, so
     # the template body is visible. WOLFMQTT_PROPERTY_CB sits inside
