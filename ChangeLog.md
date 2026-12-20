@@ -1,6 +1,72 @@
 ## Release Notes
 
-### v2.1.1 (In Development)
+### Unreleased
+
+* Behavior Changes
+    - MQTT-SN: `SN_Publish.topic_name` now holds the 2-byte TopicId most
+      significant byte first, as on the wire (MQTT-SN 1.2 section 5.4.12), for
+      normal topic IDs as well as short names and predefined IDs. Code that set
+      it with `publish.topic_name = (char*)&topicID;` from a host-order
+      `word16` sends a byte-swapped TopicId on little-endian hosts and the
+      gateway rejects it. Store the id big-endian instead:
+      `buf[0] = (byte)(topicID >> 8); buf[1] = (byte)topicID;
+      publish.topic_name = (char*)buf;`. Received PUBLISH topic IDs use the
+      same byte order. See `examples/sn-client/sn-client.c`.
+    - Broker: clients may no longer publish to Topic Names beginning with `$`
+      (MQTT 5.0 section 4.7.2). A v5 QoS 1/2 PUBLISH is answered with Reason
+      Code 0x90, a v5 QoS 0 PUBLISH is dropped and a v3.1.1 client is
+      disconnected. A CONNECT whose Will Topic begins with `$` is refused (v5
+      CONNACK 0x90, v3.1.1 CONNACK 0x03). This stops `$aws/...` and similar
+      topics passing through the broker; define
+      `BROKER_ALLOW_CLIENT_DOLLAR_TOPICS` to restore the old behavior.
+    - Broker: dynamic-memory builds cap allocated clients, including
+      connections that have not sent CONNECT yet, at `BROKER_MAX_DYN_CLIENTS`
+      (default 1024). Further connections are closed on accept.
+    - Broker: in static-memory builds a QoS 1/2 delivery that does not fit a
+      subscriber's in-flight window waits in a per-client live queue of
+      `BROKER_MAX_STATIC_LIVE_MSGS` entries instead of being sent past the
+      v5 Receive Maximum. A subscriber whose live queue is full is
+      disconnected (v5: DISCONNECT 0x97 Quota Exceeded). A delivery larger
+      than a queue entry (`BROKER_MAX_STATIC_OFFLINE_DATA_LEN`) is dropped
+      and logged.
+    - Broker: Subscription Identifiers are not supported. The CONNACK now
+      advertises them as unavailable, and a SUBSCRIBE carrying one is a
+      Protocol Error answered with DISCONNECT 0xA1.
+    - Broker: a v5 client that exceeds the broker's Receive Maximum is
+      disconnected with Reason Code 0x93, and one whose packet fails to
+      decode in a handler gets a reason-coded DISCONNECT before the close.
+    - Broker: v5 retained messages keep their Properties, including across a
+      persistence restart. Retained records with Properties set a flag in the
+      formerly reserved byte and append the Properties after the payload.
+      Records written by earlier releases still load. An earlier release
+      reading the new records loads the message without its Properties.
+    - Broker: new `ws_require_origin` option. With `ws_allowed_origin` set,
+      it also rejects WebSocket requests that carry no Origin header. Off by
+      default.
+    - Client: a v5 PUBACK, PUBREC, PUBREL, PUBCOMP or DISCONNECT with a
+      Reason Code not defined for that packet is now rejected as
+      `MQTT_CODE_ERROR_MALFORMED_DATA`. So are SUBACK and UNSUBACK with Packet
+      Identifier 0 and an UNSUBACK with more reason codes than the ack holds.
+    - Client: in builds with `WOLFMQTT_MAX_QOS` below 2, `MqttClient_Subscribe`
+      and `SN_Client_Subscribe` lower a requested QoS to that cap, and an
+      inbound PUBLISH above it is rejected as
+      `MQTT_CODE_ERROR_MALFORMED_DATA`.
+    - Client: a `MqttClient_Publish` without a publish callback whose
+      non-zero `buffer_len` is shorter than `total_len` now returns
+      `MQTT_CODE_ERROR_BAD_ARG` instead of reading past the buffer.
+    - Client: the TLS minimum DH key size (`WOLF_TLS_DHKEY_BITS_MIN`) is now
+      applied only to the context wolfMQTT creates itself. A context built in
+      the `MqttClient_SetTlsCb` callback keeps its own setting, so set
+      `wolfSSL_CTX_SetMinDhKey_Sz` there when a minimum above wolfSSL's
+      default is required.
+    - MQTT-SN: a REGISTER, QoS 1 PUBLISH or Will update that the gateway
+      answers with a ReturnCode other than Accepted now returns
+      `MQTT_CODE_ERROR_SN_REJECTED` (-22) instead of success.
+
+### v2.2.0 (10/08/2026)
+Release 2.2.0 has been developed according to wolfSSL's development and QA
+process (see link below) and successfully passed the quality criteria.
+https://www.wolfssl.com/about/wolfssl-software-development-process-quality-assurance
 
 * New Features
     - Automatic client keep-alive: the core client now sends a `PINGREQ` from
@@ -219,6 +285,63 @@
       ClientId that populated it. Reusing one `MqttClient` under a new
       ClientId no longer inherits the previous Session's pending packet ids
       when the server answers Session Present = 1 [MQTT-3.1.3-2] (#595)
+    - `WOLFMQTT_NO_STDIO` builds failed to compile because the default
+      `WOLFMQTT_MALLOC` / `WOLFMQTT_FREE` expand to `malloc()` / `free()` but
+      `<stdlib.h>` was only included alongside `<stdio.h>`. The header is now
+      included with the allocator defaults that need it, which also fixes
+      `WOLFMQTT_CUSTOM_PRINTF` ports such as MPLAB Harmony, and a port that
+      supplies both macros no longer pulls it in for the allocator. The
+      default `XATOI` needs `atoi` from the same header, so it is included
+      with that macro too (#619)
+    - `WOLFMQTT_CUSTOM_MALLOC` without `WOLFMQTT_MALLOC` and `WOLFMQTT_FREE`
+      now fails in the header with a message naming both macros, instead of an
+      implicit declaration reported from inside `mqtt_client.c` (#619)
+    - `<string.h>` is no longer pulled in for `WOLFMQTT_CUSTOM_STRING` ports.
+      It was previously included alongside `<stdio.h>` whatever the setting, so
+      such a port picked up the standard string declarations by accident; it
+      must now supply its own string macros and any headers those need (#619)
+    - `WOLFMQTT_SESSION_ID_TRACK` is derived from `WOLFMQTT_MAX_QOS` and
+      `WOLFMQTT_NO_SESSION_REPLAY`, so a build that also defined it on the
+      command line hit a macro redefinition, fatal under `-Werror`. Such a
+      define is now discarded rather than redefining the macro (#619)
+    - `WOLFMQTT_NO_STDIO` broker builds failed to compile because the log
+      calls drop their arguments once `PRINTF` is a no-op, leaving the log
+      string sanitizer with no callers. `WOLFMQTT_NO_STDIO` now implies
+      `WOLFMQTT_BROKER_NO_LOG`, except where `WOLFMQTT_CUSTOM_PRINTF` supplies
+      a working sink (#619)
+
+* What's Changed
+    - Low-severity hardening, encode/decode validation, credential/payload zeroization, and SN/example fixes (#560)
+    - Fenrir fixes (#559)
+    - Fenrir fixes (#561)
+    - Coverity fixes (#562)
+    - Add auto-ping feature to client (#563)
+    - Coverity and fenrir fixes (#564)
+    - Fix fenrir issues (#565)
+    - Fenrir fixes (#566)
+    - Serialize curl getinfo under lockCURL to fix multithread stress race (#568)
+    - Low-severity hardening and compliance fixes (#567)
+    - Harden CONNECT credential handling compliance (#572)
+    - Preserve nonblocking enhanced authentication state (#574)
+    - Preserve persistent sessions on WebSocket close (#573)
+    - Add contribution guidance (CONTRIBUTING.md) (#569)
+    - Preserve the static persistent session delivery (#570)
+    - Propagate persistence restore failures (#571)
+    - Fix broker session persistence and nonblocking CONTINUE handling (#575)
+    - Fenrir fixes: MQTT v5 client and broker (#576)
+    - Harden MQTT protocol validation and lifecycle handling (#577)
+    - Ensure expired messages have their records removed (#578)
+    - Reject AUTH, server-sent DISCONNECT and payload bytes in UNSUBACK below v5. Publish Will on write failure. (#583)
+    - MQTT compliance fixes for CONNECT ordering, Packet Identifier tracking, CONNACK, keepalive, and QoS replay (#615)
+    - Harden QoS delivery, persistent sessions, reauthentication, and MQTT SN sends (#579)
+    - Fix MQTT 5 property validation and QoS 2 state handling in broker and client (#618)
+    - Reject undersized MQTT-SN Length field in SN_Packet_Read (#621)
+    - Broker returns v5 UNSUBACK "No subscription existed" reason code when no filter matched (#617)
+    - Preserve resumed MQTT sessions and verify TLS broker identity (#623)
+    - Fix non-TLS builds and static analysis issues (#620)
+
+* New Contributors
+    - @ageprocpp made their first contribution (#617)
 
 ### v2.1.0 (07/02/2026)
 Release 2.1.0 has been developed according to wolfSSL's development and QA

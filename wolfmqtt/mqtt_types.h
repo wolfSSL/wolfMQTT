@@ -92,7 +92,9 @@
     /* Multi-threading uses binary semaphores */
     #if defined(WOLFMQTT_USER_THREADING)
         /* User provides API's and wm_Sem type.
-         * Add your wc_Sem into user_settings.h */
+         * Add your wc_Sem into user_settings.h. Define WOLFMQTT_SEM_SIGNAL
+         * if wm_SemUnlock may be called by a thread other than the one that
+         * locked the semaphore. */
 
     #elif defined(__MACH__)
         /* Apple Style Dispatch Semaphore */
@@ -101,6 +103,7 @@
         typedef struct {
             dispatch_semaphore_t sem;
         } wm_Sem;
+        #define WOLFMQTT_SEM_SIGNAL
         #define WOLFMQTT_THREAD_ID_T pthread_t
         #define WOLFMQTT_THREAD_SELF() pthread_self()
         #define WOLFMQTT_THREAD_EQUAL(a, b) pthread_equal((a), (b))
@@ -116,6 +119,9 @@
         #endif
             pthread_mutex_t mutex;
         } wm_Sem;
+        #ifndef WOLFMQTT_NO_COND_SIGNAL
+            #define WOLFMQTT_SEM_SIGNAL
+        #endif
         #define WOLFMQTT_THREAD_ID_T pthread_t
         #define WOLFMQTT_THREAD_SELF() pthread_self()
         #define WOLFMQTT_THREAD_EQUAL(a, b) pthread_equal((a), (b))
@@ -125,6 +131,7 @@
         #include <FreeRTOS.h>
         #include <semphr.h>
         typedef SemaphoreHandle_t wm_Sem;
+        #define WOLFMQTT_SEM_SIGNAL
         #if defined(INCLUDE_xTaskGetCurrentTaskHandle) && \
             (INCLUDE_xTaskGetCurrentTaskHandle == 1)
             #define WOLFMQTT_THREAD_ID_T TaskHandle_t
@@ -138,6 +145,7 @@
         #include <ws2tcpip.h>
         #include <windows.h>
         typedef HANDLE wm_Sem;
+        #define WOLFMQTT_SEM_SIGNAL
         #define WOLFMQTT_THREAD_ID_T DWORD
         #define WOLFMQTT_THREAD_SELF() GetCurrentThreadId()
         #define WOLFMQTT_THREAD_EQUAL(a, b) ((a) == (b))
@@ -145,12 +153,22 @@
     #elif defined(THREADX)
         #include <tx_api.h>
         typedef TX_SEMAPHORE wm_Sem;
+        #define WOLFMQTT_SEM_SIGNAL
         #define WOLFMQTT_THREAD_ID_T TX_THREAD*
         #define WOLFMQTT_THREAD_SELF() tx_thread_identify()
         #define WOLFMQTT_THREAD_EQUAL(a, b) ((a) == (b))
 
     #else
         #error "Multithreading requires binary semaphore implementation!"
+    #endif
+
+    #ifdef WOLFMQTT_NO_THREAD_ID
+        /* Build as a port without thread identities would, e.g. FreeRTOS
+         * without xTaskGetCurrentTaskHandle: the owner of lockSend and
+         * lockRecv is then unknown. */
+        #undef WOLFMQTT_THREAD_ID_T
+        #undef WOLFMQTT_THREAD_SELF
+        #undef WOLFMQTT_THREAD_EQUAL
     #endif
 
     WOLFMQTT_API int wm_SemInit(wm_Sem* s);
@@ -243,6 +261,11 @@ enum MqttPacketResponseCodes {
                                                code >= 0x80; see
                                                MqttPublish.resp.reason_code for
                                                the specific reason. */
+    MQTT_CODE_ERROR_SN_REJECTED = -22, /* MQTT-SN gateway rejected a
+                                          REGISTER, QoS 1 PUBLISH or Will
+                                          update with a ReturnCode other
+                                          than Accepted; see the request's
+                                          return_code for the reason. */
 
     MQTT_CODE_CONTINUE = -101,
     MQTT_CODE_STDIN_WAKE = -102,
@@ -279,6 +302,11 @@ enum MqttPacketResponseCodes {
         #define XMEMCMP(s1,s2,n)    memcmp((s1),(s2),(n))
     #endif
     #ifndef XATOI
+        /* atoi is declared in <stdlib.h>, not the <string.h> above. The
+         * allocator backstop further down includes that header only when its
+         * own defaults are needed, so a port supplying WOLFMQTT_MALLOC and
+         * WOLFMQTT_FREE would otherwise leave the default XATOI undeclared. */
+        #include <stdlib.h>
         #define XATOI(s)            atoi((s))
     #endif
     #ifndef XISALNUM
@@ -296,11 +324,12 @@ enum MqttPacketResponseCodes {
     #endif
 #endif
 
-/* XMEMCHR backstop. Standard builds and existing custom-string ports
- * (which already pull in <string.h> via other paths) keep building
- * without changes. Custom-string ports that intentionally avoid
- * <string.h> get an explicit #error directing them to define XMEMCHR
- * themselves, instead of a confusing missing-header diagnostic. */
+/* XMEMCHR backstop. Standard builds keep building without changes: the
+ * <string.h> above declares memchr alongside the other defaults. A
+ * custom-string port supplies its own string macros and whatever headers
+ * those need - no wolfMQTT header includes <string.h> for it - so leaving
+ * XMEMCHR undefined gets an explicit #error directing it to define XMEMCHR
+ * itself, instead of a confusing missing-header diagnostic. */
 #ifndef XMEMCHR
     #ifdef WOLFMQTT_CUSTOM_STRING
         #error "WOLFMQTT_CUSTOM_STRING set: please define XMEMCHR"
@@ -309,13 +338,24 @@ enum MqttPacketResponseCodes {
     #endif
 #endif
 
+/* Allocator backstop, mirroring the XMEMCHR one above. The malloc()/free()
+ * defaults need <stdlib.h> whether or not stdio is available, so it is
+ * included beside them rather than with <stdio.h>. A custom-malloc port that
+ * intentionally avoids <stdlib.h> gets an explicit #error naming both macros
+ * it must define, instead of a confusing implicit-declaration diagnostic from
+ * the first WOLFMQTT_FREE call site in mqtt_client.c. */
 #ifndef WOLFMQTT_CUSTOM_MALLOC
+    #if !defined(WOLFMQTT_MALLOC) || !defined(WOLFMQTT_FREE)
+        #include <stdlib.h>
+    #endif
     #ifndef WOLFMQTT_MALLOC
         #define WOLFMQTT_MALLOC(s)  malloc((s))
     #endif
     #ifndef WOLFMQTT_FREE
         #define WOLFMQTT_FREE(p)    {void* xp = (p); if((xp)) free((xp));}
     #endif
+#elif !defined(WOLFMQTT_MALLOC) || !defined(WOLFMQTT_FREE)
+    #error "WOLFMQTT_CUSTOM_MALLOC set: define WOLFMQTT_MALLOC/WOLFMQTT_FREE"
 #endif
 
 #ifndef WOLFMQTT_PACK
@@ -376,8 +416,6 @@ enum MqttPacketResponseCodes {
     #endif
 
     #ifndef WOLFMQTT_NO_STDIO
-        #include <stdlib.h>
-        #include <string.h>
         #include <stdio.h>
     #else
         #undef PRINTF
@@ -415,6 +453,14 @@ enum MqttPacketResponseCodes {
 #ifdef WOLFMQTT_NO_STDIO
     #undef WOLFMQTT_DEBUG_CLIENT
     #undef WOLFMQTT_DEBUG_SOCKET
+#endif
+
+/* PRINTF became a no-op above, so the broker log calls have no sink and drop
+ * their arguments, leaving the helpers that only feed them with no callers.
+ * A port that supplies its own PRINTF keeps its logging. */
+#if defined(WOLFMQTT_NO_STDIO) && !defined(WOLFMQTT_CUSTOM_PRINTF) && \
+    !defined(WOLFMQTT_BROKER_NO_LOG)
+    #define WOLFMQTT_BROKER_NO_LOG
 #endif
 
 #ifdef WOLFMQTT_DEBUG_TRACE

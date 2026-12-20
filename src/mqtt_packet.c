@@ -33,22 +33,29 @@ struct MqttPropMatrix {
     MqttDataType data;
     word16 packet_type_mask; /* allowed packets */
 };
+/* Will Properties have their own allow-list [MQTT-3.1.3.2]. Packet type 0 is
+ * reserved and never sent, so its bit marks the Will scope. */
+#define MQTT_PROP_SCOPE_WILL MQTT_PACKET_TYPE_RESERVED
 static const struct MqttPropMatrix gPropMatrix[] = {
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_PAYLOAD_FORMAT_IND,         MQTT_DATA_TYPE_BYTE,
+        (1 << MQTT_PROP_SCOPE_WILL) |
         (1 << MQTT_PACKET_TYPE_PUBLISH) },
     { MQTT_PROP_MSG_EXPIRY_INTERVAL,        MQTT_DATA_TYPE_INT,
-        (1 << MQTT_PACKET_TYPE_CONNECT) |
+        (1 << MQTT_PROP_SCOPE_WILL) |
         (1 << MQTT_PACKET_TYPE_PUBLISH) },
     { MQTT_PROP_CONTENT_TYPE,               MQTT_DATA_TYPE_STRING,
+        (1 << MQTT_PROP_SCOPE_WILL) |
         (1 << MQTT_PACKET_TYPE_PUBLISH) },
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_RESP_TOPIC,                 MQTT_DATA_TYPE_STRING,
+        (1 << MQTT_PROP_SCOPE_WILL) |
         (1 << MQTT_PACKET_TYPE_PUBLISH) },
     { MQTT_PROP_CORRELATION_DATA,           MQTT_DATA_TYPE_BINARY,
+        (1 << MQTT_PROP_SCOPE_WILL) |
         (1 << MQTT_PACKET_TYPE_PUBLISH) },
     { MQTT_PROP_NONE, MQTT_DATA_TYPE_NONE, 0 },
     { MQTT_PROP_SUBSCRIPTION_ID,            MQTT_DATA_TYPE_VAR_INT,
@@ -79,7 +86,7 @@ static const struct MqttPropMatrix gPropMatrix[] = {
     { MQTT_PROP_REQ_PROB_INFO,              MQTT_DATA_TYPE_BYTE,
         (1 << MQTT_PACKET_TYPE_CONNECT) },
     { MQTT_PROP_WILL_DELAY_INTERVAL,        MQTT_DATA_TYPE_INT,
-        (1 << MQTT_PACKET_TYPE_CONNECT) },
+        (1 << MQTT_PROP_SCOPE_WILL) },
     { MQTT_PROP_REQ_RESP_INFO,              MQTT_DATA_TYPE_BYTE,
         (1 << MQTT_PACKET_TYPE_CONNECT) },
     { MQTT_PROP_RESP_INFO,                  MQTT_DATA_TYPE_STRING,
@@ -745,7 +752,6 @@ static int Utf8WellFormed(const byte* s, word16 len)
     return 1;
 }
 
-#ifndef WOLFMQTT_NO_UTF8_VALIDATION
 /* [MQTT-1.5.3-1] Returns 1 if an MQTT UTF-8 string field is well-formed
  * (RFC 3629) and therefore safe for the encoder to emit, 0 otherwise. Empty
  * strings are well-formed. Encoders call this in their length-computation pass
@@ -756,7 +762,6 @@ static int MqttEncode_Utf8Ok(const char* str, size_t len)
     return (len == 0) ||
            ((str != NULL) && Utf8WellFormed((const byte*)str, (word16)len));
 }
-#endif /* !WOLFMQTT_NO_UTF8_VALIDATION */
 
 /* Returns pointer to string (which is not guaranteed to be null terminated).
  * [MQTT-1.5.3-1] Rejects ill-formed UTF-8 with MQTT_CODE_ERROR_MALFORMED_DATA;
@@ -926,8 +931,11 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
             }
             case MQTT_DATA_TYPE_SHORT:
             {
-                /* [MQTT-3.3.2-7] A Topic Alias of 0 is a Protocol Error. */
-                if (cur_prop->type == MQTT_PROP_TOPIC_ALIAS &&
+                /* [MQTT-3.3.2-7] A Topic Alias of 0 is a Protocol Error.
+                 * MQTT 5.0 sections 3.1.2.11.3 and 3.2.2.3.3: so is a
+                 * Receive Maximum of 0. */
+                if ((cur_prop->type == MQTT_PROP_TOPIC_ALIAS ||
+                        cur_prop->type == MQTT_PROP_RECEIVE_MAX) &&
                         cur_prop->data_short == 0) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
                 }
@@ -959,12 +967,14 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                  * property block its own decoder (or a peer) treats as
                  * malformed. */
                 if (cur_prop->type == MQTT_PROP_RESP_TOPIC &&
-                        !MqttPacket_TopicNameValid(cur_prop->data_str.str,
+                        (cur_prop->data_str.len == 0 ||
+                         !MqttPacket_TopicNameValid(cur_prop->data_str.str,
                             cur_prop->data_str.len,
-                            MQTT_CONNECT_PROTOCOL_LEVEL_5)) {
+                            MQTT_CONNECT_PROTOCOL_LEVEL_5))) {
+                    /* [MQTT-4.7.3-1] nor be empty: the empty-name Topic
+                     * Alias allowance is for PUBLISH Topic Names only. */
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #ifndef WOLFMQTT_NO_UTF8_VALIDATION
                 /* [MQTT-1.5.3-1] The property value is an MQTT UTF-8 string;
                  * reject ill-formed UTF-8 before emitting so it round-trips
                  * through MqttDecode_Props. */
@@ -972,7 +982,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                         cur_prop->data_str.len)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #endif
                 tmp = MqttEncode_Data(buf,
                         (const byte*)cur_prop->data_str.str,
                         cur_prop->data_str.len);
@@ -1014,7 +1023,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
             {
                 /* String is prefixed with a Two Byte Integer length field that
                    gives the number of bytes */
-            #ifndef WOLFMQTT_NO_UTF8_VALIDATION
                 /* [MQTT-1.5.3-1] Both the name and value of a User Property are
                  * MQTT UTF-8 strings; reject ill-formed UTF-8 before emitting. */
                 if (!MqttEncode_Utf8Ok(cur_prop->data_str.str,
@@ -1023,7 +1031,6 @@ int MqttEncode_Props(MqttPacketType packet, MqttProp* props, byte* buf)
                         cur_prop->data_str2.len)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-            #endif
                 tmp = MqttEncode_Data(buf,
                         (const byte*)cur_prop->data_str.str,
                         cur_prop->data_str.len);
@@ -1087,7 +1094,7 @@ int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf,
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
             break;
         }
-        /* Allocate a structure and add to head. */
+        /* Allocate a structure and append it, keeping wire order. */
         cur_prop = MqttProps_Add(props);
         if (cur_prop == NULL) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MEMORY);
@@ -1106,16 +1113,28 @@ int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf,
         if (rc < 0) {
             break;
         }
-        cur_prop->type = (MqttPropertyType)prop_type;
         tmp = rc;
+        /* The Identifier must fit in the remaining Property Length */
+        if ((word32)tmp > prop_len) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+            break;
+        }
         buf += tmp;
         total += tmp;
         prop_len -= tmp;
 
-        if (cur_prop->type >= sizeof(gPropMatrix) / sizeof(gPropMatrix[0])) {
+        /* Validate before storing: the node is already linked into *props
+         * and, in the static pool, type MQTT_PROP_NONE marks a free slot that
+         * another thread's MqttProps_Add could claim. */
+        if (prop_type >= sizeof(gPropMatrix) / sizeof(gPropMatrix[0])) {
             rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
             break;
         }
+        if (prop_type == (word32)MQTT_PROP_NONE) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY_MISMATCH);
+            break;
+        }
+        cur_prop->type = (MqttPropertyType)prop_type;
 
         /* Validate property type is allowed for packet type */
         if (!(gPropMatrix[cur_prop->type].packet_type_mask & (1 << packet))) {
@@ -1164,7 +1183,6 @@ int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf,
                     break;
                 }
                 cur_prop->data_byte = *buf++;
-                tmp++;
                 total++;
                 prop_len--;
                 /* Every MQTT 5 Byte property is Boolean-valued (0 or 1), and
@@ -1252,9 +1270,13 @@ int MqttDecode_Props(MqttPacketType packet, MqttProp** props, byte* pbuf,
                     /* [MQTT-3.3.2-14] A Response Topic is a Topic Name and
                      * MUST NOT contain wildcard characters. */
                     if (cur_prop->type == MQTT_PROP_RESP_TOPIC &&
-                            !MqttPacket_TopicNameValid(cur_prop->data_str.str,
+                            (cur_prop->data_str.len == 0 ||
+                             !MqttPacket_TopicNameValid(
+                                cur_prop->data_str.str,
                                 cur_prop->data_str.len,
-                                MQTT_CONNECT_PROTOCOL_LEVEL_5)) {
+                                MQTT_CONNECT_PROTOCOL_LEVEL_5))) {
+                        /* [MQTT-4.7.3-1] nor be empty (the Topic Alias
+                         * allowance is for PUBLISH Topic Names only). */
                         rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                     }
                 }
@@ -1491,12 +1513,10 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         if (str_len > (size_t)0xFFFF) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] Client Identifier is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->client_id, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         /* [MQTT-3.1.3-7] A Client that supplies a zero-byte ClientId MUST
          * also set CleanSession to 1. There is no ClientId for a Server to
          * key a persistent session on, so [MQTT-3.1.3-8] requires a
@@ -1524,17 +1544,21 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         if (str_len > (size_t)0xFFFF) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
+        /* [MQTT-4.7.3-1] The Will Topic is at least one character long at
+         * every protocol level; the empty-topic Topic Alias exception in
+         * MqttPacket_TopicNameValid is for PUBLISH only. */
+        if (str_len == 0) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
         /* [MQTT-3.1.3.3] Will Topic is a Topic Name: no wildcards */
         if (!MqttPacket_TopicNameValid(mc_connect->lwt_msg->topic_name,
                 (word16)str_len, mc_connect->protocol_level)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] Will Topic is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->lwt_msg->topic_name, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         if (mc_connect->lwt_msg->qos > MQTT_QOS_2) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
@@ -1563,7 +1587,8 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         }
 
         /* Determine length of properties */
-        lwt_props_len = MqttEncode_Props(MQTT_PACKET_TYPE_CONNECT,
+        lwt_props_len = MqttEncode_Props(
+                (MqttPacketType)MQTT_PROP_SCOPE_WILL,
                 mc_connect->lwt_msg->props, NULL);
         if (lwt_props_len >= 0) {
             int tmp_len = MqttEncode_Vbi(NULL, lwt_props_len);
@@ -1585,12 +1610,10 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         if (str_len > (size_t)0xFFFF) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] User Name is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(mc_connect->username, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
         remain_len += (int)str_len + MQTT_DATA_LEN_SIZE;
     }
     if (mc_connect->password) {
@@ -1622,10 +1645,8 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
     tx_payload = &tx_buf[header_len];
 
     /* Encode variable header */
-    /* Protocol version */
-    if (mc_connect->protocol_level != 0) {
-        packet.protocol_level = mc_connect->protocol_level;
-    }
+    /* Protocol version (a zero level was normalized to the default above) */
+    packet.protocol_level = mc_connect->protocol_level;
 
     /* Set connection flags */
     if (mc_connect->clean_session) {
@@ -1682,7 +1703,7 @@ int MqttEncode_Connect(byte *tx_buf, int tx_buf_len, MqttConnect *mc_connect)
         /* Encode the lwt property length */
         tx_payload += tmp_len;
 
-        tmp_len = MqttEncode_Props(MQTT_PACKET_TYPE_CONNECT,
+        tmp_len = MqttEncode_Props((MqttPacketType)MQTT_PROP_SCOPE_WILL,
             mc_connect->lwt_msg->props, tx_payload);
         if (tmp_len < 0) {
             return tmp_len;
@@ -1843,11 +1864,9 @@ int MqttDecode_Connect(byte *rx_buf, int rx_buf_len, MqttConnect *mc_connect)
      * Corner case: a peer claiming level 6 but sending a v5-shape wire
      * (extra properties-length VBI present) will misparse on the v3.1.1
      * path and the strict tail-consumption check below returns
-     * MALFORMED_DATA, which the broker translates to a silent socket
-     * close - CONNACK 0x01 is emitted only when the v3.1.1-shape decode
-     * succeeds. This is a best-effort spec compliance trade-off; clients
-     * that misrepresent their protocol level should not expect the broker
-     * to reverse-engineer the wire shape. */
+     * MALFORMED_DATA. protocol_level is already recorded at that point, so
+     * the broker still answers any unsupported level with CONNACK 0x01
+     * [MQTT-3.1.2-2], whether or not the body decodes. */
     if (mc_connect->protocol_level == MQTT_CONNECT_PROTOCOL_LEVEL_5) {
         /* Decode Length of Properties */
         if (rx_buf_len < (rx_payload - rx_buf)) {
@@ -1919,10 +1938,15 @@ int MqttDecode_Connect(byte *rx_buf, int rx_buf_len, MqttConnect *mc_connect)
             rx_payload += lwt_tmp;
             if (lwt_props_len > 0) {
                 /* Decode, then enforce the tighter Will allow-list below. */
-                lwt_tmp = MqttDecode_Props(MQTT_PACKET_TYPE_CONNECT,
+                lwt_tmp = MqttDecode_Props(
+                        (MqttPacketType)MQTT_PROP_SCOPE_WILL,
                         &mc_connect->lwt_msg->props, rx_payload,
                         (word32)(rx_buf_len - (rx_payload - rx_buf)),
                         lwt_props_len);
+                /* Report a non-Will property as the encoder does */
+                if (lwt_tmp == MQTT_CODE_ERROR_PROPERTY_MISMATCH) {
+                    lwt_tmp = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
+                }
                 if (lwt_tmp < 0) {
                     rc = lwt_tmp;
                     goto cleanup;
@@ -2066,6 +2090,49 @@ cleanup:
 }
 #endif /* WOLFMQTT_BROKER */
 
+/* Validate against MQTT v3.1.1 section 3.2.2.3 or the MQTT 5.0 CONNACK
+ * Reason Code table in section 3.2.2.2. Used by the decoder and, in broker
+ * builds, the encoder. */
+static int MqttPacket_ConnectAckReturnCodeValid(byte code,
+    byte protocol_level)
+{
+#ifdef WOLFMQTT_V5
+    if (protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        switch (code) {
+            case MQTT_REASON_SUCCESS:
+            case MQTT_REASON_UNSPECIFIED_ERR:
+            case MQTT_REASON_MALFORMED_PACKET:
+            case MQTT_REASON_PROTOCOL_ERR:
+            case MQTT_REASON_IMPL_SPECIFIC_ERR:
+            case MQTT_REASON_UNSUP_PROTO_VER:
+            case MQTT_REASON_CLIENT_ID_NOT_VALID:
+            case MQTT_REASON_BAD_USER_OR_PASS:
+            case MQTT_REASON_NOT_AUTHORIZED:
+            case MQTT_REASON_SERVER_UNAVAILABLE:
+            case MQTT_REASON_SERVER_BUSY:
+            case MQTT_REASON_BANNED:
+            case MQTT_REASON_BAD_AUTH_METHOD:
+            case MQTT_REASON_TOPIC_NAME_INVALID:
+            case MQTT_REASON_PACKET_TOO_LARGE:
+            case MQTT_REASON_QUOTA_EXCEEDED:
+            case MQTT_REASON_PAYLOAD_FORMAT_INVALID:
+            case MQTT_REASON_RETAIN_NOT_SUPPORTED:
+            case MQTT_REASON_QOS_NOT_SUPPORTED:
+            case MQTT_REASON_USE_ANOTHER_SERVER:
+            case MQTT_REASON_SERVER_MOVED:
+            case MQTT_REASON_CON_RATE_EXCEED:
+                return 1;
+            default:
+                return 0;
+        }
+    }
+#else
+    (void)protocol_level;
+#endif
+
+    return code <= MQTT_CONNECT_ACK_CODE_REFUSED_NOT_AUTH;
+}
+
 int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len,
     MqttConnectAck *connect_ack)
 {
@@ -2116,6 +2183,32 @@ int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len,
     if (connect_ack) {
         connect_ack->flags = *rx_payload++;
         connect_ack->return_code = *rx_payload++;
+
+    #ifdef WOLFMQTT_V5
+        /* [MQTT-3.1.2-2] A v3.1.1-only server refuses a level 5 CONNECT with
+         * the two-byte v3.1.1 CONNACK carrying return code 0x01. Report that
+         * refusal as is (return_code 0x01, no properties) so the caller can
+         * retry at level 4; any other two-byte form stays malformed. */
+        if (connect_ack->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+                remain_len == 2 && connect_ack->flags == 0 &&
+                connect_ack->return_code ==
+                    MQTT_CONNECT_ACK_CODE_REFUSED_PROTO) {
+            connect_ack->props = NULL;
+            return header_len + remain_len;
+        }
+    #endif
+
+        /* A code outside the table for this protocol version is a protocol
+         * violation, not an ordinary refusal. */
+    #ifdef WOLFMQTT_V5
+        if (!MqttPacket_ConnectAckReturnCodeValid(connect_ack->return_code,
+                connect_ack->protocol_level)) {
+    #else
+        if (!MqttPacket_ConnectAckReturnCodeValid(connect_ack->return_code,
+                MQTT_CONNECT_PROTOCOL_LEVEL_4)) {
+    #endif
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
 
         /* [MQTT-3.2.2-1] Bits 7-1 of the Connect Acknowledge Flags byte are
          * reserved and MUST be 0. Any other value is a protocol violation;
@@ -2180,48 +2273,6 @@ int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len,
 }
 
 #ifdef WOLFMQTT_BROKER
-/* Validate against MQTT v3.1.1 section 3.2.2.3 or the MQTT 5.0 CONNACK
- * Reason Code table in section 3.2.2.2. */
-static int MqttPacket_ConnectAckReturnCodeValid(byte code,
-    byte protocol_level)
-{
-#ifdef WOLFMQTT_V5
-    if (protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
-        switch (code) {
-            case MQTT_REASON_SUCCESS:
-            case MQTT_REASON_UNSPECIFIED_ERR:
-            case MQTT_REASON_MALFORMED_PACKET:
-            case MQTT_REASON_PROTOCOL_ERR:
-            case MQTT_REASON_IMPL_SPECIFIC_ERR:
-            case MQTT_REASON_UNSUP_PROTO_VER:
-            case MQTT_REASON_CLIENT_ID_NOT_VALID:
-            case MQTT_REASON_BAD_USER_OR_PASS:
-            case MQTT_REASON_NOT_AUTHORIZED:
-            case MQTT_REASON_SERVER_UNAVAILABLE:
-            case MQTT_REASON_SERVER_BUSY:
-            case MQTT_REASON_BANNED:
-            case MQTT_REASON_BAD_AUTH_METHOD:
-            case MQTT_REASON_TOPIC_NAME_INVALID:
-            case MQTT_REASON_PACKET_TOO_LARGE:
-            case MQTT_REASON_QUOTA_EXCEEDED:
-            case MQTT_REASON_PAYLOAD_FORMAT_INVALID:
-            case MQTT_REASON_RETAIN_NOT_SUPPORTED:
-            case MQTT_REASON_QOS_NOT_SUPPORTED:
-            case MQTT_REASON_USE_ANOTHER_SERVER:
-            case MQTT_REASON_SERVER_MOVED:
-            case MQTT_REASON_CON_RATE_EXCEED:
-                return 1;
-            default:
-                return 0;
-        }
-    }
-#else
-    (void)protocol_level;
-#endif
-
-    return code <= MQTT_CONNECT_ACK_CODE_REFUSED_NOT_AUTH;
-}
-
 int MqttEncode_ConnectAck(byte *tx_buf, int tx_buf_len,
     MqttConnectAck *connect_ack)
 {
@@ -2366,12 +2417,10 @@ int MqttEncode_Publish(byte *tx_buf, int tx_buf_len, MqttPublish *publish,
                                        (word16)str_len, level)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #ifndef WOLFMQTT_NO_UTF8_VALIDATION
         /* [MQTT-1.5.3-1] PUBLISH Topic Name is an MQTT UTF-8 string. */
         if (!MqttEncode_Utf8Ok(publish->topic_name, str_len)) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
-    #endif
     #ifdef WOLFMQTT_V5
         /* [MQTT-3.3.2-8] An empty v5 Topic Name requires a Topic Alias so the
          * decoder (and any conformant broker) can resolve the topic. */
@@ -2436,7 +2485,14 @@ int MqttEncode_Publish(byte *tx_buf, int tx_buf_len, MqttPublish *publish,
 
     if (((publish->buffer != NULL) || (use_cb == 1)) &&
         (publish->total_len > 0)) {
-        payload_len = publish->total_len;
+        /* MQTT 3.1.1 section 2.2.3 / MQTT 5.0 section 1.5.5: check the
+         * Remaining Length in word32 before narrowing to int, so a huge
+         * total_len cannot wrap negative and slip past the limit. */
+        if (variable_len < 0 || publish->total_len >
+                MQTT_PACKET_MAX_REMAIN_LEN - (word32)variable_len) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+        }
+        payload_len = (int)publish->total_len;
     }
 
     /* Encode fixed header */
@@ -2844,14 +2900,24 @@ int MqttDecode_PublishResp(byte* rx_buf, int rx_buf_len, byte type,
 #ifdef WOLFMQTT_V5
         publish_resp->props = NULL;
         if (publish_resp->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+            byte* packet_end;
+
+            /* remain_len is attacker-controlled; the whole packet must be
+             * present before any field is bounded by its end */
+            if (rx_buf_len < header_len + remain_len) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
+            packet_end = &rx_buf[header_len + remain_len];
+
             if (remain_len > MQTT_DATA_LEN_SIZE) {
-                /* remain_len is attacker-controlled; confirm the reason-code
-                 * byte was received before reading past the buffer */
-                if (rx_buf_len < (rx_payload - rx_buf) + 1) {
-                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-                }
                 /* Decode the Reason Code */
                 publish_resp->reason_code = *rx_payload++;
+                /* MQTT 5.0 sections 3.4.2.1 to 3.7.2.1: only the codes
+                 * listed for this packet type are defined. */
+                if (!MqttPacket_PublishRespReasonCodeValid(type,
+                        publish_resp->reason_code)) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
             }
             else {
                 publish_resp->reason_code = MQTT_REASON_SUCCESS;
@@ -2862,30 +2928,32 @@ int MqttDecode_PublishResp(byte* rx_buf, int rx_buf_len, byte type,
                 int props_tmp;
 
                 /* Decode Length of Properties */
-                if (rx_buf_len < (rx_payload - rx_buf)) {
-                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-                }
                 props_tmp = MqttDecode_Vbi(rx_payload, &props_len,
-                        (word32)(rx_buf_len - (rx_payload - rx_buf)));
+                        (word32)(packet_end - rx_payload));
                 if (props_tmp < 0)
                     return props_tmp;
-
-                if (props_len <= (word32)(rx_buf_len - (rx_payload - rx_buf))) {
-                    rx_payload += props_tmp;
-                    if (props_len > 0) {
-                        /* Decode the Properties */
-                        props_tmp = MqttDecode_Props((MqttPacketType)type,
-                                &publish_resp->props, rx_payload,
-                                (word32)(rx_buf_len - (rx_payload - rx_buf)),
-                                props_len);
-                        if (props_tmp < 0)
-                            return props_tmp;
-                        rx_payload += props_tmp;
-                    }
-                }
-                else {
+                rx_payload += props_tmp;
+                if (props_len > (word32)(packet_end - rx_payload)) {
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
                 }
+                if (props_len > 0) {
+                    /* Decode the Properties */
+                    props_tmp = MqttDecode_Props((MqttPacketType)type,
+                            &publish_resp->props, rx_payload,
+                            (word32)(packet_end - rx_payload), props_len);
+                    if (props_tmp < 0)
+                        return props_tmp;
+                    rx_payload += props_tmp;
+                }
+            }
+            /* MQTT 5.0 sections 3.4.2 to 3.7.2: no payload follows the
+             * Properties. */
+            if (rx_payload != packet_end) {
+                if (publish_resp->props != NULL) {
+                    (void)MqttProps_Free(publish_resp->props);
+                    publish_resp->props = NULL;
+                }
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
         }
 #endif
@@ -2946,12 +3014,16 @@ int MqttEncode_Subscribe(byte *tx_buf, int tx_buf_len,
         #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #ifndef WOLFMQTT_NO_UTF8_VALIDATION
             /* [MQTT-1.5.3-1] Topic Filter is an MQTT UTF-8 string. */
             if (!MqttEncode_Utf8Ok(topic->topic_filter, str_len)) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #endif
+            /* MQTT 3.1.1 section 2.2.3 / MQTT 5.0 section 2.1.4: keep the
+             * sum within the Remaining Length limit so it cannot overflow */
+            if ((word32)remain_len > MQTT_PACKET_MAX_REMAIN_LEN -
+                    ((word32)str_len + MQTT_DATA_LEN_SIZE + 1)) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
             remain_len += (int)str_len + MQTT_DATA_LEN_SIZE;
             remain_len++; /* For QoS */
         }
@@ -3202,8 +3274,9 @@ int MqttDecode_Subscribe(byte *rx_buf, int rx_buf_len, MqttSubscribe *subscribe)
             /* Preserve v5 No Local / Retain As Published / Retain Handling
              * (bits 2-5) so the full options byte round-trips. Reserved and
              * QoS bits were validated above; for a valid v3.1.1 packet these
-             * bits are 0. The broker stores these but does not yet enforce
-             * them on delivery. */
+             * bits are 0. The broker applies Retain Handling when it sends
+             * retained messages for a new subscription and keeps No Local
+             * and Retain As Published with the subscription for fan-out. */
             topic->sub_options = (byte)(options & MQTT_SUBSCRIBE_OPTIONS_MASK);
         #endif
             subscribe->topic_count++;
@@ -3256,6 +3329,14 @@ int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len,
     if (remain_len < MQTT_DATA_LEN_SIZE) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
     }
+#ifdef WOLFMQTT_V5
+    /* MQTT 5.0 section 3.9.2: a v5 SUBACK always carries a Property Length
+     * after the Packet Identifier, even when it is zero. */
+    if (subscribe_ack->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+            remain_len <= MQTT_DATA_LEN_SIZE) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+#endif
 
     rx_payload = &rx_buf[header_len];
 
@@ -3268,6 +3349,11 @@ int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len,
             return tmp;
         }
         rx_payload += tmp;
+        /* [MQTT-2.3.1-1] The acknowledged request's identifier is
+         * non-zero; reject 0 before any properties are decoded. */
+        if (subscribe_ack->packet_id == 0) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PACKET_ID);
+        }
 
 #ifdef WOLFMQTT_V5
         subscribe_ack->props = NULL;
@@ -3329,10 +3415,20 @@ int MqttDecode_SubscribeAck(byte* rx_buf, int rx_buf_len,
             #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
-            subscribe_ack->return_code_count =
-                (word16)((payload_len > 0xFFFF) ? 0xFFFF : payload_len);
-            if (payload_len > MAX_MQTT_TOPICS)
-                payload_len = MAX_MQTT_TOPICS;
+            /* [MQTT-3.9.3-1] One return code per Topic Filter, and the ack
+             * stores MAX_MQTT_TOPICS of them: more cannot be represented or
+             * checked, so refuse the SUBACK rather than truncate it (as
+             * MqttDecode_UnsubscribeAck does). */
+            if (payload_len > MAX_MQTT_TOPICS) {
+            #ifdef WOLFMQTT_V5
+                if (subscribe_ack->props != NULL) {
+                    (void)MqttProps_Free(subscribe_ack->props);
+                    subscribe_ack->props = NULL;
+                }
+            #endif
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
+            subscribe_ack->return_code_count = (word16)payload_len;
         #ifdef WOLFMQTT_V5
             level = subscribe_ack->protocol_level;
         #endif
@@ -3408,12 +3504,16 @@ int MqttEncode_Unsubscribe(byte *tx_buf, int tx_buf_len,
         #endif
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #ifndef WOLFMQTT_NO_UTF8_VALIDATION
             /* [MQTT-1.5.3-1] Topic Filter is an MQTT UTF-8 string. */
             if (!MqttEncode_Utf8Ok(topic->topic_filter, str_len)) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
-        #endif
+            /* MQTT 3.1.1 section 2.2.3 / MQTT 5.0 section 2.1.4: keep the
+             * sum within the Remaining Length limit so it cannot overflow */
+            if ((word32)remain_len > MQTT_PACKET_MAX_REMAIN_LEN -
+                    ((word32)str_len + MQTT_DATA_LEN_SIZE)) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
             remain_len += (int)str_len + MQTT_DATA_LEN_SIZE;
         }
         else {
@@ -3644,10 +3744,12 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
 
     /* MQTT 3.1.1 section 3.11.1: the variable header is exactly the two-byte
      * Packet Identifier and there is no payload, so Remaining Length is fixed
-     * at 2. v5 section 3.11 appends Properties and Reason Codes. */
+     * at 2. v5 section 3.11.2 appends a Property Length, which is present
+     * even when zero, so a v5 packet holding only the Packet Identifier is
+     * malformed. */
 #ifdef WOLFMQTT_V5
     if (unsubscribe_ack->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
-        if (remain_len < MQTT_DATA_LEN_SIZE) {
+        if (remain_len <= MQTT_DATA_LEN_SIZE) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
     }
@@ -3670,6 +3772,11 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
             return tmp;
         }
         rx_payload += tmp;
+        /* [MQTT-2.3.1-1] The acknowledged request's identifier is
+         * non-zero; reject 0 before any properties are decoded. */
+        if (unsubscribe_ack->packet_id == 0) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PACKET_ID);
+        }
 #ifdef WOLFMQTT_V5
         unsubscribe_ack->props = NULL;
         if (unsubscribe_ack->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
@@ -3678,7 +3785,8 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
              * here would push rx_payload past this packet and underflow
              * reason_code_count to a huge word16. */
             byte* packet_end = &rx_buf[header_len + remain_len];
-            word16 rc_idx;
+            word32 rc_idx;
+            word32 rc_len;
 
             if (remain_len > MQTT_DATA_LEN_SIZE) {
                 word32 props_len = 0;
@@ -3712,16 +3820,14 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
             if (rx_payload > packet_end) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
-            unsubscribe_ack->reason_codes = rx_payload;
-            unsubscribe_ack->reason_code_count =
-                (word16)(packet_end - rx_payload);
+            /* Count the codes at full width; narrowing first would wrap a
+             * count of 65536 or more and skip the checks below. */
+            rc_len = (word32)(packet_end - rx_payload);
 
             /* [MQTT-4.8.0-1] Reject reserved UNSUBACK reason codes, mirroring
              * the SUBACK path; free any decoded v5 props before returning. */
-            for (rc_idx = 0; rc_idx < unsubscribe_ack->reason_code_count;
-                    rc_idx++) {
-                if (!MqttPacket_UnsubAckReasonCodeValid(
-                        unsubscribe_ack->reason_codes[rc_idx])) {
+            for (rc_idx = 0; rc_idx < rc_len; rc_idx++) {
+                if (!MqttPacket_UnsubAckReasonCodeValid(rx_payload[rc_idx])) {
                     if (unsubscribe_ack->props != NULL) {
                         (void)MqttProps_Free(unsubscribe_ack->props);
                         unsubscribe_ack->props = NULL;
@@ -3729,6 +3835,24 @@ int MqttDecode_UnsubscribeAck(byte *rx_buf, int rx_buf_len,
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
             }
+            /* Copy into the ack, as the SUBACK return codes are: in
+             * multithread builds the receive buffer is reused by another
+             * reader before the waiting thread looks at the codes. The ack
+             * holds MAX_MQTT_TOPICS codes, so more cannot be represented and
+             * reason_code_count must never exceed what is stored. */
+            if (rc_len > MAX_MQTT_TOPICS) {
+                if (unsubscribe_ack->props != NULL) {
+                    (void)MqttProps_Free(unsubscribe_ack->props);
+                    unsubscribe_ack->props = NULL;
+                }
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
+            unsubscribe_ack->reason_code_count = (word16)rc_len;
+            XMEMSET(unsubscribe_ack->reason_codes_buf, 0,
+                sizeof(unsubscribe_ack->reason_codes_buf));
+            XMEMCPY(unsubscribe_ack->reason_codes_buf, rx_payload,
+                unsubscribe_ack->reason_code_count);
+            unsubscribe_ack->reason_codes = unsubscribe_ack->reason_codes_buf;
         }
 #endif
     }
@@ -4046,41 +4170,50 @@ int MqttDecode_Disconnect(byte *rx_buf, int rx_buf_len, MqttDisconnect *disc)
 
     disc->props = NULL;
     if (remain_len > 0) {
-        /* remain_len is attacker-controlled; confirm the reason-code byte
-         * was received before reading past the buffer */
-        if (rx_buf_len < (rx_payload - rx_buf) + 1) {
+        byte* packet_end;
+
+        /* remain_len is attacker-controlled; the whole packet must be
+         * present before any field is bounded by its end */
+        if (rx_buf_len < header_len + remain_len) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
         }
+        packet_end = &rx_buf[header_len + remain_len];
+
         /* Decode variable header */
         disc->reason_code = *rx_payload++;
+        /* [MQTT-3.14.2-1] The Reason Code must be one of Table 3-10 */
+        if (!MqttPacket_DisconnectReasonCodeValid(disc->reason_code)) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
 
         if (remain_len > 1) {
             int props_tmp;
             /* Decode Length of Properties */
-            if (rx_buf_len < (rx_payload - rx_buf)) {
-                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-            }
             props_tmp = MqttDecode_Vbi(rx_payload, &props_len,
-                    (word32)(rx_buf_len - (rx_payload - rx_buf)));
+                    (word32)(packet_end - rx_payload));
             if (props_tmp < 0)
                 return props_tmp;
-
-            if (props_len <= (word32)(rx_buf_len - (rx_payload - rx_buf))) {
-                rx_payload += props_tmp;
-                if (props_len > 0) {
-                    /* Decode the Properties */
-                    props_tmp = MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
-                            &disc->props, rx_payload,
-                            (word32)(rx_buf_len - (rx_payload - rx_buf)),
-                            props_len);
-                    if (props_tmp < 0)
-                        return props_tmp;
-                    rx_payload += props_tmp;
-                }
-            }
-            else {
+            rx_payload += props_tmp;
+            if (props_len > (word32)(packet_end - rx_payload)) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
+            if (props_len > 0) {
+                /* Decode the Properties */
+                props_tmp = MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
+                        &disc->props, rx_payload,
+                        (word32)(packet_end - rx_payload), props_len);
+                if (props_tmp < 0)
+                    return props_tmp;
+                rx_payload += props_tmp;
+            }
+        }
+        /* MQTT 5.0 section 3.14.3: DISCONNECT has no payload. */
+        if (rx_payload != packet_end) {
+            if (disc->props != NULL) {
+                (void)MqttProps_Free(disc->props);
+                disc->props = NULL;
+            }
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
         }
     }
     else {
@@ -4107,9 +4240,13 @@ int MqttEncode_Auth(byte *tx_buf, int tx_buf_len, MqttAuth *auth)
     }
 
     /* [MQTT-4.12] AUTH (REAUTH/CONT_AUTH) must carry an Authentication Method
-     * property; reject if the list is empty or lacks it. */
+     * property; reject if the list is empty or lacks it. A Success AUTH may
+     * omit Properties entirely (MQTT 5.0 section 3.15.2.1), but once it has
+     * any, the Authentication Method is required too (section 3.15.2.2.2). */
     if ((auth->reason_code == MQTT_REASON_CONT_AUTH) ||
-        (auth->reason_code == MQTT_REASON_REAUTH)) {
+        (auth->reason_code == MQTT_REASON_REAUTH) ||
+        ((auth->reason_code == MQTT_REASON_SUCCESS) &&
+         (auth->props != NULL))) {
         auth_prop = auth->props;
         while (auth_prop != NULL && auth_prop->type != MQTT_PROP_AUTH_METHOD) {
             auth_prop = auth_prop->next;
@@ -4201,6 +4338,7 @@ int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)
     int header_len, remain_len, tmp;
     byte *rx_payload;
     word32 props_len = 0;
+    MqttProp* auth_prop;
 
 
     /* Validate required arguments */
@@ -4218,11 +4356,15 @@ int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)
 
     auth->props = NULL;
     if (remain_len > 0) {
-        /* remain_len is attacker-controlled; confirm the reason-code byte
-         * was received before reading past the buffer */
-        if (rx_buf_len < (rx_payload - rx_buf) + 1) {
+        byte* packet_end;
+
+        /* remain_len is attacker-controlled; the whole packet must be
+         * present before any field is bounded by its end */
+        if (rx_buf_len < header_len + remain_len) {
             return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
         }
+        packet_end = &rx_buf[header_len + remain_len];
+
         /* Decode variable header */
         auth->reason_code = *rx_payload++;
         if ((auth->reason_code == MQTT_REASON_SUCCESS) ||
@@ -4230,34 +4372,47 @@ int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)
             (auth->reason_code == MQTT_REASON_REAUTH))
         {
             /* Decode Length of Properties */
-            if (rx_buf_len < (rx_payload - rx_buf)) {
-                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-            }
             tmp = MqttDecode_Vbi(rx_payload, &props_len,
-                    (word32)(rx_buf_len - (rx_payload - rx_buf)));
+                    (word32)(packet_end - rx_payload));
             if (tmp < 0)
                 return tmp;
 
-            if (props_len <= (word32)(rx_buf_len - (rx_payload - rx_buf))) {
+            if (props_len <= (word32)(packet_end - rx_payload - tmp)) {
                 rx_payload += tmp;
-                if ((rx_payload - rx_buf) > rx_buf_len) {
-                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-                }
                 if (props_len > 0) {
                     /* Decode the Properties */
                     tmp = MqttDecode_Props(MQTT_PACKET_TYPE_AUTH,
                             &auth->props, rx_payload,
-                            (word32)(rx_buf_len - (rx_payload - rx_buf)),
-                            props_len);
+                            (word32)(packet_end - rx_payload), props_len);
                     if (tmp < 0)
                         return tmp;
                     rx_payload += tmp;
+                }
+                /* MQTT 5.0 section 3.15.3: AUTH has no payload. */
+                if (rx_payload != packet_end) {
+                    if (auth->props != NULL) {
+                        (void)MqttProps_Free(auth->props);
+                        auth->props = NULL;
+                    }
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
                 if (auth->props == NULL) {
                     /* An AUTH that carries a reason code must also carry
                        properties (at minimum the Authentication Method). The
                        short form (reason 0x00 Success, no properties) has a
                        Remaining Length of 0 and never reaches this branch. */
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+                /* MQTT 5.0 section 3.15.2.2.2: omitting the Authentication
+                 * Method is a Protocol Error. */
+                auth_prop = auth->props;
+                while (auth_prop != NULL &&
+                        auth_prop->type != MQTT_PROP_AUTH_METHOD) {
+                    auth_prop = auth_prop->next;
+                }
+                if (auth_prop == NULL) {
+                    (void)MqttProps_Free(auth->props);
+                    auth->props = NULL;
                     return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
             }
@@ -4281,8 +4436,8 @@ int MqttDecode_Auth(byte *rx_buf, int rx_buf_len, MqttAuth *auth)
     return header_len + remain_len;
 }
 
-/* Must be called once from a single thread before any concurrent access
- * to MQTTv5 property functions. Not thread-safe if called concurrently. */
+/* Reference counted: each call must be paired with one MqttProps_ShutDown
+ * call. Calls must not run concurrently with each other. */
 int MqttProps_Init(void)
 {
     int ret = MQTT_CODE_SUCCESS;
@@ -4297,9 +4452,9 @@ int MqttProps_Init(void)
     return  ret;
 }
 
-/* Must be called once from a single thread after all concurrent access
- * to MQTTv5 property functions has ceased. Not thread-safe if called
- * concurrently. */
+/* Releases one MqttProps_Init reference and frees the shared property lock
+ * when the last one is released. Calls must not run concurrently with each
+ * other. */
 int MqttProps_ShutDown(void)
 {
     int ret = MQTT_CODE_SUCCESS;
@@ -4395,21 +4550,36 @@ int MqttProps_Free(MqttProp *head)
     }
 #endif
     while (head != NULL) {
-#ifndef WOLFMQTT_DYN_PROP
-        head->type = MQTT_PROP_NONE; /* available */
-        head = head->next;
-#else
         MqttProp *tmp;
 
         tmp = head->next;
+        /* Wipe the whole record so no pointer, length or value of the
+         * released property (e.g. v5 Authentication Data) is left behind.
+         * In the static pool this also marks the slot available, since
+         * MQTT_PROP_NONE is zero. */
+        CLIENT_FORCE_ZERO(head, sizeof(MqttProp));
+#ifdef WOLFMQTT_DYN_PROP
         WOLFMQTT_FREE(head);
-        head = tmp;
 #endif
+        head = tmp;
     }
 #if !defined(WOLFMQTT_DYN_PROP) && defined(WOLFMQTT_MULTITHREAD)
     (void)wm_SemUnlock(&clientPropStack_lock);
 #endif
     return ret;
+}
+
+/* Find the first property of a specific type. Returns NULL if none */
+MqttProp* MqttProps_FindType(MqttProp *head, MqttPropertyType type)
+{
+    while (head != NULL) {
+        if (head->type == type) {
+            break;
+        }
+        head = head->next;
+    }
+
+    return head;
 }
 
 #endif /* WOLFMQTT_V5 */
@@ -4451,9 +4621,10 @@ int MqttPacket_Write(MqttClient *client, byte* tx_buf, int tx_buf_len)
 
     rc = MqttPacket_HandleNetError(client, rc);
 #ifndef WOLFMQTT_NO_TIME
-    /* Record when a full control packet leaves the wire so the keep-alive
-     * scheduler can measure how long the outbound link has been idle. Only
-     * needed while auto-ping is armed; skip the clock read otherwise. */
+    /* Record each fully written buffer (a whole packet, or one segment of a
+     * streamed PUBLISH payload) so the keep-alive scheduler can measure how
+     * long the outbound link has been idle. Only needed while auto-ping is
+     * armed; skip the clock read otherwise. */
     if (rc == tx_buf_len && client->keep_alive_sec != 0) {
         client->last_tx_time = WOLFMQTT_GET_TIME_S();
     }
@@ -4465,7 +4636,8 @@ int MqttPacket_Write(MqttClient *client, byte* tx_buf, int tx_buf_len)
 int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
     int timeout_ms)
 {
-    int rc, len, remain_read = 0;
+    int rc, len, remain_read = 0, header_len = 0;
+    word32 read_len;
     MqttPacket* header;
 
     if (client == NULL || rx_buf == NULL) {
@@ -4541,13 +4713,12 @@ int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
              * whose last allowed byte still sets the continuation bit, so i can
              * never reach MQTT_PACKET_MAX_LEN_BYTES at this point. */
 
-            /* Try and decode remaining length */
-            if (rx_buf_len < (client->packet.header_len - (i + 1))) {
-                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-            }
+            /* Try and decode remaining length. header->len starts after the
+             * one type/flags byte, and the entry check guarantees rx_buf_len
+             * covers a full fixed header, so the bound is rx_buf_len - 1 (as
+             * in MqttDecode_FixedHeader). */
             rc = MqttDecode_Vbi(header->len,
-                    &remain_len_u32,
-                    rx_buf_len - (client->packet.header_len - (i + 1)));
+                    &remain_len_u32, (word32)(rx_buf_len - 1));
             if (rc < 0) { /* Indicates error */
                 return MqttPacket_HandleNetError(client, rc);
             }
@@ -4567,22 +4738,33 @@ int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
 
         case MQTT_PK_READ:
         {
-            /* read remainder of packet */
+            /* read remainder of packet; use locals the socket read cannot
+             * modify */
             remain_read = client->packet.remain_len;
+            header_len = client->packet.header_len;
             client->packet.stat = MQTT_PK_READ;
 
             /* Make sure it does not overflow rx_buf */
-            if (rx_buf_len < client->packet.header_len) {
+            if (header_len < 0 || header_len > rx_buf_len) {
                 return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
             }
-            if (remain_read > rx_buf_len - client->packet.header_len) {
-                remain_read = rx_buf_len - client->packet.header_len;
+            if (remain_read < 0) {
+                return MqttPacket_HandleNetError(client,
+                    MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA));
+            }
+            if (remain_read > rx_buf_len - header_len) {
+                remain_read = rx_buf_len - header_len;
             }
 
             /* Read remaining */
             if (client->packet.remain_len > 0) {
-                rc = MqttSocket_Read(client, &rx_buf[client->packet.header_len],
+                rc = MqttSocket_Read(client, &rx_buf[header_len],
                     remain_read, timeout_ms);
+                if (rc == 0) {
+                    /* A zero-byte read cannot resume the body, as while
+                     * reading the header (MQTT 3.1.1 section 2.2.3). */
+                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+                }
                 if (rc <= 0) {
                     return MqttPacket_HandleNetError(client, rc);
                 }
@@ -4600,14 +4782,13 @@ int MqttPacket_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
     /* reset state */
     client->packet.stat = MQTT_PK_BEGIN;
 
-    /* Return read length. header_len and remain_read are each bounded by
-     * rx_buf_len above, so their sum cannot exceed it; clamp to keep the
-     * returned length provably in range for static analysis. */
-    rc = client->packet.header_len + remain_read;
-    if (rc > rx_buf_len) {
-        rc = rx_buf_len;
+    /* Return read length. Both terms are non-negative ints, so the unsigned
+     * sum cannot wrap; the clamp is defensive. */
+    read_len = (word32)header_len + (word32)remain_read;
+    if (read_len > (word32)rx_buf_len) {
+        read_len = (word32)rx_buf_len;
     }
-    return rc;
+    return (int)read_len;
 }
 
 #ifndef WOLFMQTT_NO_ERROR_STRINGS

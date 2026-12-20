@@ -132,8 +132,11 @@ struct _MqttClient;
                             name / len is provided and valid.
  *  \param      msg_done    If non-zero value then we have received the entire
                             message and payload.
- *  \return     MQTT_CODE_SUCCESS to remain connected (other values will cause
-                net disconnect - see enum MqttPacketResponseCodes)
+ *  \return     MQTT_CODE_SUCCESS to continue. Any other value is returned
+                to the caller of MqttClient_WaitMessage, and the connected
+                flag is cleared if payload bytes remain unread. The library
+                does not close the transport; the application must call
+                MqttClient_NetDisconnect (see enum MqttPacketResponseCodes)
  */
 typedef int (*MqttMsgCb)(struct _MqttClient *client, MqttMessage *message,
     byte msg_new, byte msg_done);
@@ -180,7 +183,49 @@ enum MqttClientFlags {
      * guard and let a second CONNECT go out on the same Network Connection.
      * Managed by the library - set by MqttClient_Disconnect_ex and cleared by
      * MqttSocket_Connect and MqttSocket_Disconnect. */
-    MQTT_CLIENT_FLAG_DISCONNECT_SENT = 0x01 << 6
+    MQTT_CLIENT_FLAG_DISCONNECT_SENT = 0x01 << 6,
+    /* TLS callback configured a certificate identity on client->tls.ssl.
+     * Set only after wolfSSL_check_domain_name/check_ip_address succeeds. */
+    MQTT_CLIENT_FLAG_TLS_CUSTOM_PEER_NAME = 0x01 << 7,
+    /* Library-created VERIFY_NONE context. Managed by the library so TLS
+     * retries retain the default verification policy. */
+    MQTT_CLIENT_FLAG_TLS_DEFAULT_CTX = 0x01 << 8,
+    /* Skip host identity setup when the callback disables authentication.
+     * Does not change wolfSSL's certificate verification policy. */
+    MQTT_CLIENT_FLAG_TLS_SKIP_HOST_CHECK = 0x01 << 9,
+    /* The last CONNECT asked for a Session that outlives the Network
+     * Connection (CleanSession 0, or a non-zero v5 Session Expiry Interval),
+     * so unacknowledged QoS > 0 messages must be replayable. A v5 CONNACK
+     * Session Expiry Interval overrides the requested value (MQTT 5.0
+     * section 3.2.2.3.2). Managed by the library - set or cleared by
+     * MqttClient_Connect and updated from the CONNACK. Applications must
+     * not set or clear it through MqttClient_Flags. */
+    MQTT_CLIENT_FLAG_PERSISTENT_SESSION = 0x01 << 10,
+    /* A v5 CONNECT carrying an Authentication Method has been written and no
+     * CONNACK has arrived yet. [MQTT-3.1.2-30] allows only AUTH or DISCONNECT
+     * in that window, so the other send APIs refuse. Managed by the library -
+     * set by MqttClient_Connect, cleared when the CONNACK is processed and by
+     * MqttSocket_Connect and MqttSocket_Disconnect. */
+    MQTT_CLIENT_FLAG_AUTH_PENDING = 0x01 << 11,
+    /* The last v5 CONNECT written had a zero (or absent) Session Expiry
+     * Interval, so a non-zero one in the Client's DISCONNECT would be a
+     * Protocol Error (MQTT 5.0 section 3.14.2.2.2). Managed by the library -
+     * set or cleared by MqttClient_Connect. */
+    MQTT_CLIENT_FLAG_CONNECT_EXPIRY_ZERO = 0x01 << 12,
+    /* Application-settable, before MqttClient_Connect. A v5 CONNACK that
+     * reports Session Present = 1 when this client holds no Session State
+     * for the ClientId (e.g. after a process restart) is refused with
+     * MQTT_CODE_ERROR_SERVER_PROP, so the application can reconnect with
+     * Clean Start = 1 ([MQTT-3.2.2-4]). Off by default: Session State lives
+     * only in memory, so a restarted client always lacks it. Needs a build
+     * that tracks the Session ClientId (session replay or QoS 2). */
+    MQTT_CLIENT_FLAG_STRICT_SESSION = 0x01 << 13,
+    /* The receive stream lost its packet framing (or a fatal protocol error
+     * ended the connection), so unread bytes may sit mid-packet. Reads and
+     * sends are refused with MQTT_CODE_ERROR_NETWORK until a new transport
+     * is opened. Managed by the library - cleared by MqttSocket_Connect and
+     * MqttSocket_Disconnect. */
+    MQTT_CLIENT_FLAG_STREAM_LOST = 0x01 << 14
 };
 /*! \brief      Sets flags in the MqttClient structure. To be used from
                 the application before calling MqttClient_NetConnect.
@@ -274,8 +319,10 @@ typedef struct _MqttSk {
  * MqttPublish is gone, so the client keeps its own copy. That costs memory,
  * hence a pool sized separately from the (much cheaper) identifier table:
  * raise MQTT_MAX_REPLAY_MSGS to retain more in-flight messages, or define
- * WOLFMQTT_NO_SESSION_REPLAY to compile the store out entirely. A message
- * that does not fit is still sent, just not retained for replay.
+ * WOLFMQTT_NO_SESSION_REPLAY to compile the store out entirely. On a Session
+ * that outlives the connection, a QoS > 0 publish that finds the pool full is
+ * refused with MQTT_CODE_ERROR_OUT_OF_BUFFER before it is sent; on a clean
+ * Session, which is never replayed, it is still sent without a copy.
  *
  * A PUBREL awaiting its PUBCOMP is retained regardless of the size limits:
  * it carries no payload, only the Packet Identifier. */
@@ -305,6 +352,15 @@ typedef struct _MqttSk {
     #if (MQTT_MAX_REPLAY_PAYLOAD < 1)
         #error "MQTT_MAX_REPLAY_PAYLOAD must be at least 1"
     #endif
+    /* Encoded v5 PUBLISH properties kept for replay; a PUBLISH whose
+     * properties encode to more is not retained, like an oversized
+     * payload. */
+    #ifndef MQTT_MAX_REPLAY_PROPS
+        #define MQTT_MAX_REPLAY_PROPS 64
+    #endif
+    #if (MQTT_MAX_REPLAY_PROPS < 1)
+        #error "MQTT_MAX_REPLAY_PROPS must be at least 1"
+    #endif
 #endif
 
 typedef struct _MqttReplayMsg {
@@ -326,13 +382,43 @@ typedef struct _MqttReplayMsg {
      * for the pool or came from a payload callback, which has nothing to
      * copy; such an entry can still replay a PUBREL but not a PUBLISH. */
     byte    haveCopy;
+    /* Published on the Network Connection being established rather than
+     * carried from the Session that ended. Sends are admitted once CONNECT is
+     * on the wire, so both kinds can be in the pool when CONNACK arrives, and
+     * only the latter are the old Session's to discard or re-send. Cleared on
+     * every entry when a handshake starts. */
+    byte    onThisConn;
+    /* Send order [MQTT-4.6.0-1]: taken from MqttClient.replay_seq when the
+     * PUBLISH is first recorded, and again when its PUBREC arrives so a
+     * PUBREL replays in PUBREC order. */
+    word32  seq;
+    /* Still to be re-sent by the Session replay in progress. */
+    byte    replayPending;
+#ifdef WOLFMQTT_V5
+    /* The re-sent PUBLISH holds one unit of the server's Receive Maximum,
+     * returned by its PUBACK / PUBCOMP or a failing PUBREC [MQTT-4.9.0-2]. */
+    byte    quotaHeld;
+    /* The PUBLISH Properties as encoded (no Property Length), so a v5
+     * replay is the same message [MQTT-4.4.0-1]. props_len 0 = none. */
+    word32  props_len;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    byte    props[MQTT_MAX_REPLAY_PROPS];
+#else
+    byte*   props;      /* heap-owned, NULL when props_len is 0 */
+#endif
+#endif
 } MqttReplayMsg;
 #endif /* !WOLFMQTT_NO_SESSION_REPLAY */
 
 /* [MQTT-3.1.3-2] The ClientId identifies the Client and its Session. Both the
  * inbound QoS 2 de-duplication table and the outbound Session replay store use
  * a fingerprint of it to tell a resumed Session from a different one, so the
- * fingerprint exists whenever either of them does. */
+ * fingerprint exists whenever either of them does. Derived from those two
+ * settings rather than set by hand: a command-line or user_settings.h define
+ * is discarded here, since on its own it would redefine the macro and select
+ * a build that records a fingerprint nothing reads. Use WOLFMQTT_MAX_QOS and
+ * WOLFMQTT_NO_SESSION_REPLAY to control it. */
+#undef WOLFMQTT_SESSION_ID_TRACK
 #if (WOLFMQTT_MAX_QOS >= 2) || !defined(WOLFMQTT_NO_SESSION_REPLAY)
     #define WOLFMQTT_SESSION_ID_TRACK
     /* Bytes of the ClientId retained for that comparison. It is an exact
@@ -395,7 +481,7 @@ typedef struct _MqttClient {
 #endif
 
     MqttPkRead   packet; /* publish packet state - protected by read lock */
-    MqttPublishResp packetAck; /* publish ACK - protected by write lock */
+    MqttPublishResp packetAck; /* publish ACK - protected by lockClient */
     MqttSk       read;   /* read socket state - protected by read lock */
     MqttSk       write;  /* write socket state - protected by write lock */
 
@@ -437,7 +523,9 @@ typedef struct _MqttClient {
     byte   init_flags; /* Internal resource-initialization flags. */
     #ifdef WOLFMQTT_THREAD_ID_T
     byte   write_owner_valid; /* lockSend owner is known. */
+    byte   read_owner_valid;  /* lockRecv owner is known. */
     WOLFMQTT_THREAD_ID_T write_owner;
+    WOLFMQTT_THREAD_ID_T read_owner;
     #endif
     wm_Sem lockSend;
     wm_Sem lockRecv;
@@ -492,17 +580,16 @@ typedef struct _MqttClient {
 
     /* Outbound Packet Identifiers written on the current Network Connection
      * and not yet released by their acknowledgement. Cleared when a connection
-     * starts or ends, since the client keeps no outbound session state across
-     * one. */
+     * starts or ends; messages kept in replay[] have their identifiers
+     * reserved again when a resumed Session re-sends them. */
     MqttSendId send_inflight[MQTT_MAX_SEND_INFLIGHT];
 
 #ifndef WOLFMQTT_NO_SESSION_REPLAY
     /* Unacknowledged outbound QoS > 0 messages retained for [MQTT-4.4.0-1]
      * replay after a CleanSession 0 reconnect. */
     MqttReplayMsg replay[MQTT_MAX_REPLAY_MSGS];
-    /* Next replay slot to send; MQTT_MAX_REPLAY_MSGS when none is pending.
-     * Kept on the client so a nonblocking replay can resume where it left
-     * off. */
+    /* Replay slot being sent; MQTT_MAX_REPLAY_MSGS when none is. Kept on the
+     * client so a nonblocking replay can resume a partly written slot. */
     int replayIdx;
 #endif
 
@@ -512,6 +599,39 @@ typedef struct _MqttClient {
      * MQTT_AUTH_METHOD_MAX the value is not stored and re-auth is refused. */
     word16 auth_method_len;
     byte   auth_method[MQTT_AUTH_METHOD_MAX];
+#endif
+#if defined(WOLFMQTT_MULTITHREAD) && defined(WOLFMQTT_SEM_SIGNAL)
+    /* Posted when a reader stops decoding into a pending response, so a
+     * thread unlinking that entry need not wait on lockRecv, which a
+     * dedicated reader retakes for its next blocking read. */
+    wm_Sem decodeDone;
+    word16 decodeWaiters; /* threads waiting on decodeDone, under lockClient */
+#endif
+#ifndef WOLFMQTT_NO_SESSION_REPLAY
+    word32 replay_seq; /* last send order given to a replay entry */
+    /* Write state for re-sending the rest of a resumed Session's messages
+     * after the CONNECT returned (a v5 replay waits for Receive Maximum
+     * quota), and the flag that lets one caller at a time do it. */
+    MqttMsgStat replay_stat;
+    byte replay_busy;
+    /* The connection ended while another thread owned the paused re-send
+     * write: that owner releases it on its next call (MqttClient_Replay_Flush)
+     * instead of a non-owner scrubbing its frame and unlocking its lockSend. */
+    byte replay_cancel;
+#endif
+    /* Request object for MqttClient_Ping. Separate from msg, which every
+     * read resets, because its pending response stays linked while waiting. */
+    MqttPing ping;
+#ifndef WOLFMQTT_NO_TIME
+    /* WOLFMQTT_GET_TIME_S() when the auto keep-alive PINGREQ was sent */
+    word32 keep_alive_ping_sent;
+#endif
+#ifdef WOLFMQTT_MULTITHREAD
+    /* Under lockClient: threads inside MqttClient_Ping, and set while a
+     * connect or disconnect cancels the ping object, which MqttClient_Ping
+     * then refuses to start or resume. */
+    word16 ping_calls;
+    byte   ping_cancelling;
 #endif
 } MqttClient;
 
@@ -526,7 +646,15 @@ typedef struct _MqttClient {
                             (uninitialized is okay)
  *  \param      net         Pointer to MqttNet structure that has been
                             initialized with callback pointers and context
- *  \param      msg_cb       Pointer to message callback function
+ *  \param      msg_cb       Pointer to message callback function. NULL is
+                            allowed for a publish-only client, but then an
+                            inbound PUBLISH (e.g. queued traffic on a resumed
+                            persistent Session) is not delivered and the wait
+                            returns MQTT_CODE_ERROR_CALLBACK. A QoS 1/2 PUBLISH
+                            is also not acknowledged, so the server keeps it
+                            and redelivers it later rather than losing it. A
+                            client that may receive QoS > 0 messages should
+                            set a callback.
  *  \param      tx_buf      Pointer to transmit buffer used during encoding
  *  \param      tx_buf_len  Maximum length of the transmit buffer
  *  \param      rx_buf      Pointer to receive buffer used during decoding
@@ -546,6 +674,10 @@ WOLFMQTT_API int MqttClient_Init(
     int cmd_timeout_ms);
 
 /*! \brief      Cleans up resources allocated to the MqttClient structure
+ *  \note       Does not access the tx_buf and rx_buf passed to
+                MqttClient_Init, so the caller may free them before or after
+                this call. MqttClient_NetDisconnect scrubs both buffers when
+                the transport is closed.
  *  \param      client      Pointer to MqttClient structure
  */
 WOLFMQTT_API void MqttClient_DeInit(MqttClient *client);
@@ -553,7 +685,8 @@ WOLFMQTT_API void MqttClient_DeInit(MqttClient *client);
 #ifdef WOLFMQTT_DISCONNECT_CB
 /*! \brief      Sets a disconnect callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      discb       Pointer to disconnect callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -568,7 +701,8 @@ WOLFMQTT_API int MqttClient_SetDisconnectCallback(
 #ifdef WOLFMQTT_PROPERTY_CB
 /*! \brief      Sets a property callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      propCb      Pointer to property callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -625,9 +759,15 @@ WOLFMQTT_API int MqttClient_Connect(
                 Maximum QoS, Retain unavailable, Topic Alias above the server
                 maximum, or Receive Maximum quota exhausted),
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
+                MQTT_CODE_ERROR_BAD_ARG for a v5 QoS>0 PUBLISH on a persistent
+                Session that carries a Topic Alias without a Topic Name (it
+                could not be re-sent after a reconnect [MQTT-4.4.0-1]),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
     \sa         MqttClient_Publish_WriteOnly
     \sa         MqttClient_Publish_ex
@@ -693,7 +833,10 @@ WOLFMQTT_API int MqttClient_Publish_ex(
                 broker-rejection detection for QoS>0 is required.
  *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_CONTINUE (for non-blocking),
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
@@ -720,7 +863,10 @@ WOLFMQTT_API int MqttClient_Publish_WriteOnly(
                 v3.1.1 rejection is 0x80, v5 rejection is any reason_code
                 >= 0x80),
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
                 or another MQTT_CODE_ERROR_* for transport/protocol
@@ -738,7 +884,10 @@ WOLFMQTT_API int MqttClient_Subscribe(
                             with topic list.
  *  \return     MQTT_CODE_SUCCESS,
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 MQTT_CODE_ERROR_PACKET_ID if the Packet Identifier is still
                 awaiting its acknowledgement [MQTT-2.3.1-2],
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
@@ -753,7 +902,10 @@ WOLFMQTT_API int MqttClient_Unsubscribe(
  *  \param      client      Pointer to MqttClient structure
  *  \return     MQTT_CODE_SUCCESS,
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int MqttClient_Ping(
@@ -767,7 +919,10 @@ WOLFMQTT_API int MqttClient_Ping(
  *  \param      ping        Pointer to MqttPing structure
  *  \return     MQTT_CODE_SUCCESS,
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
-                Network Connection [MQTT-3.1.0-1],
+                Network Connection [MQTT-3.1.0-1], or while a v5 CONNECT
+                carrying an Authentication Method awaits its CONNACK
+                [MQTT-3.1.2-30] (only MqttClient_Auth and
+                MqttClient_Disconnect may be called then),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int MqttClient_Ping_ex(MqttClient *client, MqttPing* ping);
@@ -787,10 +942,12 @@ WOLFMQTT_API int MqttClient_Auth(
 
 
 /*! \brief      Add a new property.
- *  Allocate a property structure and add it to the head of the list
-    pointed to by head. To be used prior to calling packet command.
+ *  Allocate a property structure and append it to the tail of the list
+    pointed to by head; *head is set only when the list is empty. To be
+    used prior to calling packet command.
  *  \param      head        Pointer-pointer to a property structure
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
+ *  \return     Pointer to the new property, or NULL if head is NULL or no
+                property could be allocated
  */
 WOLFMQTT_API MqttProp* MqttClient_PropsAdd(
     MqttProp **head);
@@ -807,8 +964,9 @@ WOLFMQTT_API int MqttClient_PropsFree(
 
 
 /*! \brief      Encodes and sends the MQTT Disconnect packet (no response)
- *  \note This is a non-blocking function that will try and send using
-                MqttNet.write
+ *  \note This function does not wait for a response. It sends using
+                MqttNet.write and, unless WOLFMQTT_NONBLOCK is defined,
+                blocks until the packet is written or the write fails.
  *  \param      client      Pointer to MqttClient structure
  *  \return     MQTT_CODE_SUCCESS,
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
@@ -820,13 +978,17 @@ WOLFMQTT_API int MqttClient_Disconnect(
 
 
 /*! \brief      Encodes and sends the MQTT Disconnect packet (no response)
- *  \note This is a non-blocking function that will try and send using
-                MqttNet.write
+ *  \note This function does not wait for a response. It sends using
+                MqttNet.write and, unless WOLFMQTT_NONBLOCK is defined,
+                blocks until the packet is written or the write fails.
  *  \param      client      Pointer to MqttClient structure
  *  \param      disconnect  Pointer to MqttDisconnect structure. NULL is valid.
  *  \return     MQTT_CODE_SUCCESS,
                 MQTT_CODE_ERROR_STAT if CONNECT has not been sent on this
                 Network Connection [MQTT-3.1.0-1],
+                MQTT_CODE_ERROR_BAD_ARG (nothing sent) if a v5 disconnect
+                carries a non-zero Session Expiry Interval after the CONNECT
+                carried a zero or absent one (MQTT 5.0 section 3.14.2.2.2),
                 or MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int MqttClient_Disconnect_ex(
@@ -842,6 +1004,13 @@ WOLFMQTT_API int MqttClient_Disconnect_ex(
                 connection disconnected (clears the connected flag); the
                 application should call MqttClient_NetDisconnect to tear down
                 the transport.
+ *  \note In builds without WOLFMQTT_NONBLOCK a partly received packet
+                cannot be resumed, so a read that times out after part of a
+                packet arrived returns MQTT_CODE_ERROR_NETWORK and marks the
+                connection disconnected, rather than MQTT_CODE_ERROR_TIMEOUT.
+                Use a timeout_ms long enough for one packet to arrive on the
+                link. A timeout before any byte of a packet still returns
+                MQTT_CODE_ERROR_TIMEOUT.
  *  \param      client      Pointer to MqttClient structure
  *  \param      timeout_ms  Milliseconds until read timeout
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
@@ -873,7 +1042,16 @@ WOLFMQTT_API int MqttClient_WaitMessage_ex(
 #if defined(WOLFMQTT_MULTITHREAD) || defined(WOLFMQTT_NONBLOCK)
 /*! \brief      In a multi-threaded and non-blocking mode this allows you to
                 cancel an MQTT object that was previously submitted.
- *  \note This is a blocking function that will wait for MqttNet.read
+ *  \note This function performs no network I/O. In multi-threaded
+                builds it may wait to take the client locks, and waits for
+                another thread that is decoding a response into msg to
+                finish, so msg may be freed on return. Do not call it from
+                a callback (message, property or publish payload) while a
+                response is being decoded into msg, such as a property
+                callback for msg's own ack. Where the platform provides
+                thread identities (WOLFMQTT_THREAD_ID_T) it detects this and
+                returns MQTT_CODE_ERROR_STAT without cancelling; otherwise it
+                deadlocks.
  *  \param      client      Pointer to MqttClient structure
  *  \param      msg         Pointer to MqttObject structure
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
@@ -890,8 +1068,8 @@ WOLFMQTT_API int MqttClient_CancelMessage(
  *  \note This function assumes caller owns the object
  *  \param      client      Pointer to MqttClient structure
  *  \param      msg         Pointer to MqttObject structure
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
-                (see enum MqttPacketResponseCodes)
+ *  \return     1 if a read or write is pending, 0 if not, or a negative
+                MQTT_CODE_ERROR_* (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int MqttClient_IsMessageActive(
     MqttClient *client,
@@ -901,13 +1079,20 @@ WOLFMQTT_API int MqttClient_IsMessageActive(
 /*! \brief      Performs network connect with TLS (if use_tls is non-zero value)
  *  Will perform the MqttTlsCb callback if use_tls is non-zero value
  *  \param      client      Pointer to MqttClient structure
- *  \param      host        Address of the broker server
+ *  \param      host        Broker DNS name or IP address. TLS checks the peer
+ *                          certificate against this value when the callback
+ *                          supplies a TLS context. Use a fully qualified DNS
+ *                          name for portable verification.
  *  \param      port        Optional custom port. If zero will use defaults
  *  \param      timeout_ms  Milliseconds until read timeout
  *  \param      use_tls     If non-zero value will connect with and use TLS for
                             encryption of data
  *  \param      cb          A function callback for configuration of the SSL
-                            context certificate checking
+                            context certificate checking. To use a certificate
+                            identity other than host, set it on client->tls.ssl
+                            and set MQTT_CLIENT_FLAG_TLS_CUSTOM_PEER_NAME.
+                            Callbacks that disable server authentication must
+                            set MQTT_CLIENT_FLAG_TLS_SKIP_HOST_CHECK.
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
@@ -920,11 +1105,42 @@ WOLFMQTT_API int MqttClient_NetConnect(
     MqttTlsCb cb);
 
 /*! \brief      Performs a network disconnect
+ *  \note       Scrubs tx_buf and rx_buf once the transport is closed. In
+                WOLFMQTT_MULTITHREAD builds a buffer whose read or write is
+                still active is left to its owner; release an abandoned
+                operation with MqttClient_CancelMessage, which scrubs it.
+ *  \note       In WOLFMQTT_MULTITHREAD builds this does not wait for other
+                threads: no other thread may be inside a client call that
+                reads or writes the network (for example blocked in
+                MqttClient_WaitMessage), or it could use transport or TLS
+                state while it is freed. Stop those threads first, or use
+                MqttClient_NetDisconnect_Wait. This function may be called
+                from a message callback.
  *  \param      client      Pointer to MqttClient structure
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int MqttClient_NetDisconnect(
+    MqttClient *client);
+
+/*! \brief      Performs a network disconnect after other threads' network I/O
+                on this client has finished
+ *  \note       In WOLFMQTT_MULTITHREAD builds this takes the receive lock and
+                then the send lock before releasing the transport, so a read
+                or write in progress on another thread completes (or times
+                out) first and nothing can use transport or TLS state while it
+                is freed. It must not be called from a callback (message,
+                property or publish payload) or other code already holding
+                those locks; use MqttClient_NetDisconnect there. Where the
+                platform provides thread identities (WOLFMQTT_THREAD_ID_T) it
+                detects this and returns MQTT_CODE_ERROR_STAT instead of
+                deadlocking. In other builds it is the same as
+                MqttClient_NetDisconnect.
+ *  \param      client      Pointer to MqttClient structure
+ *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+                (see enum MqttPacketResponseCodes)
+ */
+WOLFMQTT_API int MqttClient_NetDisconnect_Wait(
     MqttClient *client);
 
 /*! \brief      Gets number version of connected protocol version
@@ -966,8 +1182,33 @@ WOLFMQTT_LOCAL int MqttClient_RespList_Add(MqttClient *client,
         void *packet_obj);
 WOLFMQTT_LOCAL int MqttClient_CheckPendResp(MqttClient *client, byte wait_type,
         word16 wait_packet_id);
+WOLFMQTT_LOCAL void MqttClient_RespList_EndProcessing(MqttClient *client,
+        MqttPendResp *resp);
+WOLFMQTT_LOCAL int MqttClient_RespList_RemoveIdle(MqttClient *client,
+        MqttPendResp *rmResp);
+WOLFMQTT_LOCAL int MqttClient_RespList_RemoveOwned(MqttClient *client,
+        MqttPendResp *rmResp, int rc);
 #endif
 WOLFMQTT_LOCAL int MqttPacket_HandleNetError(MqttClient *client, int rc);
+#if WOLFMQTT_MAX_QOS >= 2
+/* Inbound QoS 2 de-duplication table (recv_qos2_pending), shared by the MQTT
+ * and MQTT-SN clients. */
+WOLFMQTT_LOCAL int MqttClient_RecvQos2_Contains(const MqttClient* client,
+    word16 packet_id);
+WOLFMQTT_LOCAL int MqttClient_RecvQos2_HasFreeSlot(const MqttClient* client);
+WOLFMQTT_LOCAL void MqttClient_RecvQos2_Add(MqttClient* client,
+    word16 packet_id);
+WOLFMQTT_LOCAL void MqttClient_RecvQos2_Remove(MqttClient* client,
+    word16 packet_id);
+#endif
+#ifdef WOLFMQTT_SESSION_ID_TRACK
+/* ClientId of the Session whose state the client holds, shared by the MQTT
+ * and MQTT-SN clients. */
+WOLFMQTT_LOCAL int MqttClient_SessionIdMatches(const MqttClient* client,
+    const char* client_id);
+WOLFMQTT_LOCAL void MqttClient_SessionIdRecord(MqttClient* client,
+    const char* client_id);
+#endif
 
 /* Securely zero `len` bytes of `mem` (e.g. client->tx_buf) to scrub plaintext
  * such as credentials or will payloads before releasing the send lock. Uses a

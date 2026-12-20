@@ -59,9 +59,9 @@ WOLFMQTT_API int SN_Client_SearchGW(
 
 /*! \brief      Encodes and sends the Connect packet and waits for the
                 Connect Acknowledgment packet. If Will is enabled, the gateway
-                prompts for LWT Topic and Message. Sending an empty will topic
-                indicates that the client wishes to delete the Will topic and
-                the Will message stored in the server.
+                prompts for LWT Topic and Message. The Will is always sent
+                with its flags, so an empty Will topic here does not use the
+                delete form (MQTT-SN 1.2 section 5.4.7).
  *  \note This is a blocking function that will wait for MqttNet.read
  *  \param      client      Pointer to MqttClient structure
  *  \param      connect     Pointer to SN_Connect structure initialized
@@ -80,14 +80,18 @@ WOLFMQTT_API int SN_Client_Connect(
     MqttClient *client,
     SN_Connect *connect);
 
-/*! \brief      Encodes and sends the MQTT-SN Will Topic Update packet. Sending
-                a NULL 'will' indicates that the client wishes to delete the
-                Will topic and the Will message stored in the server.
+/*! \brief      Encodes and sends the MQTT-SN Will Topic Update packet. Setting
+                will->willTopic to NULL sends an empty Will Topic Update,
+                which asks the server to delete the stored Will topic and
+                Will message.
  *  \note This is a blocking function that will wait for MqttNet.read
  *  \param      client      Pointer to MqttClient structure
  *  \param      will        Pointer to SN_Will structure initialized
-                            with topic and message parameters. NULL is valid.
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+                            with topic and message parameters. Must not be
+                            NULL; it also holds the request state.
+ *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_ERROR_SN_REJECTED if the
+                gateway answered with a ReturnCode other than Accepted
+                (see will->resp.topicResp.return_code), or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int SN_Client_WillTopicUpdate(MqttClient *client, SN_Will *will);
@@ -96,8 +100,11 @@ WOLFMQTT_API int SN_Client_WillTopicUpdate(MqttClient *client, SN_Will *will);
  *  \note This is a blocking function that will wait for MqttNet.read
  *  \param      client      Pointer to MqttClient structure
  *  \param      will        Pointer to SN_Will structure initialized
-                            with topic and message parameters. NULL is valid.
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+                            with topic and message parameters. Must not be
+                            NULL.
+ *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_ERROR_SN_REJECTED if the
+                gateway answered with a ReturnCode other than Accepted
+                (see will->resp.msgResp.return_code), or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int SN_Client_WillMsgUpdate(MqttClient *client, SN_Will *will);
@@ -110,7 +117,9 @@ WOLFMQTT_API int SN_Client_WillMsgUpdate(MqttClient *client, SN_Will *will);
  *  \note This is a blocking function that will wait for MqttNet.read
  *  \param      client      Pointer to MqttClient structure
  *  \param      regist      Pointer to SN_Register structure
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+ *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_ERROR_SN_REJECTED if the
+                gateway answered with a ReturnCode other than Accepted
+                (see regist->regack.return_code), or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int SN_Client_Register(
@@ -120,7 +129,8 @@ WOLFMQTT_API int SN_Client_Register(
 
 /*! \brief      Sets a register callback with custom context
  *  \param      client      Pointer to MqttClient structure
-                            (uninitialized is okay)
+                            (initialized with MqttClient_Init first;
+                            Init clears the callbacks)
  *  \param      regCb       Pointer to register callback function
  *  \param      ctx         Pointer to your own context
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_BAD_ARG
@@ -142,7 +152,9 @@ WOLFMQTT_API int SN_Client_SetRegisterCallback(
                             with message data
  *                          Note: SN_Publish and MqttMessage are same
                             structure.
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+ *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_ERROR_SN_REJECTED if the
+                gateway answered with a ReturnCode other than Accepted
+                (see publish->return_code (QoS 1)), or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int SN_Client_Publish(
@@ -182,11 +194,13 @@ WOLFMQTT_API int SN_Client_Unsubscribe(
     MqttClient *client,
     SN_Unsubscribe *unsubscribe);
 
-/*! \brief      Encodes and sends the MQTT-SN Disconnect packet. Client may
-                send the disconnect with a duration to indicate the client is
-                entering the "asleep" state.
- *  \note This is a non-blocking function that will try and send using
-                MqttNet.write
+/*! \brief      Encodes and sends an MQTT-SN Disconnect packet with no
+                Duration field (a plain disconnect). To enter the "asleep"
+                state use SN_Client_Disconnect_ex with SN_Disconnect.sleepTmr
+                set to a nonzero duration.
+ *  \note This function does not wait for a response. It sends using
+                MqttNet.write and, unless WOLFMQTT_NONBLOCK is defined,
+                blocks until the packet is written or the write fails.
  *  \param      client      Pointer to MqttClient structure
  *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
@@ -197,11 +211,17 @@ WOLFMQTT_API int SN_Client_Disconnect(
 /*! \brief      Encodes and sends the MQTT-SN Disconnect packet. Client may
                 send the disconnect with a duration to indicate the client is
                 entering the "asleep" state.
- *  \note This is a non-blocking function that will try and send using
-                MqttNet.write
+ *  \note With a NULL disconnect or a zero sleepTmr this only sends the
+                packet using MqttNet.write. With a nonzero sleepTmr it then
+                waits up to cmd_timeout_ms for the gateway's DISCONNECT
+                acknowledgement (MQTT-SN 1.2 section 6.14): blocking builds
+                wait for it, while WOLFMQTT_NONBLOCK builds may return
+                MQTT_CODE_CONTINUE and must be called again to complete.
  *  \param      client      Pointer to MqttClient structure
  *  \param      disconnect  Pointer to SN_Disconnect structure. NULL is valid.
- *  \return     MQTT_CODE_SUCCESS or MQTT_CODE_ERROR_*
+ *  \return     MQTT_CODE_SUCCESS, MQTT_CODE_CONTINUE when the call must be
+                repeated (another write is in progress, or a nonblocking wait
+                for the acknowledgement), or MQTT_CODE_ERROR_*
                 (see enum MqttPacketResponseCodes)
  */
 WOLFMQTT_API int SN_Client_Disconnect_ex(

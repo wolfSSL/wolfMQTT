@@ -78,14 +78,20 @@ jobs:
             extra_deps: "libwebsockets-dev"
             wolfssl_opts: "--enable-opensslcoexist --enable-enckeys"
           # Maximum-QoS matrix. WOLFMQTT_MAX_QOS=2 is the default and runs
-          # the full broker.test. The =1 and =0 caps are build-only (they
-          # compile out the QoS 2 state machine, which broker.test
-          # intentionally exercises); their compile coverage is provided by
-          # cmake-build.yml's WOLFMQTT_MAX_QOS matrix, so they are not
-          # duplicated here.
+          # the full broker.test. The =1 cap compiles out the QoS 2 state
+          # machine, which broker.test intentionally exercises, so that
+          # entry runs only the unit tests: they check the capped behavior
+          # (QoS 2 PUBLISH refused, SUBSCRIBE granted at the cap) and keep
+          # the QoS 2 flow tests out of the build. Compile coverage for =0
+          # comes from cmake-build.yml's WOLFMQTT_MAX_QOS matrix.
           - name: "Broker MAX_QOS=2 (default, full QoS)"
             cflags: ""
             wolfmqtt_opts: "--enable-v5 --enable-broker --enable-max-qos=2"
+          - name: "Broker MAX_QOS=1"
+            cflags: ""
+            wolfmqtt_opts: "--enable-v5 --enable-broker --enable-max-qos=1"
+            check_units: "yes"
+            skip_broker_test: "yes"
           - name: "Broker v5 (ordering / Receive Maximum)"
             cflags: ""
             wolfmqtt_opts: "--enable-broker --enable-v5"
@@ -107,6 +113,18 @@ jobs:
           - name: "Broker with persist + static memory"
             cflags: "-DWOLFMQTT_STATIC_MEMORY"
             wolfmqtt_opts: "--enable-broker --enable-v5 --enable-broker-persist"
+          - name: "Broker with persist (v3.1.1)"
+            cflags: ""
+            wolfmqtt_opts: "--enable-broker --enable-broker-persist"
+            check_units: "yes"
+          - name: "Broker with persist (no retained)"
+            cflags: ""
+            wolfmqtt_opts: "--enable-broker --enable-v5 --enable-broker-persist --disable-broker-retained"
+            check_units: "yes"
+          - name: "Broker with persist + nonblock"
+            cflags: ""
+            wolfmqtt_opts: "--enable-broker --enable-v5 --enable-broker-persist --enable-nonblock"
+            check_units: "yes"
 
     steps:
     - name: Install dependencies
@@ -129,6 +147,10 @@ jobs:
       run: ./configure ${{ matrix.wolfmqtt_opts }} CFLAGS="${{ matrix.cflags }}"
     - name: wolfmqtt make
       run: make
+
+    - name: "Run unit tests (${{ matrix.name }})"
+      if: matrix.check_units == 'yes'
+      run: make check check_SCRIPTS=
 
     - name: "Run broker tests (${{ matrix.name }})"
       if: matrix.skip_broker_test != 'yes'

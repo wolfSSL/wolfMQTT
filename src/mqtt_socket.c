@@ -46,6 +46,75 @@
 
 /* Public Functions */
 #if defined(ENABLE_MQTT_TLS) && !defined(ENABLE_MQTT_CURL)
+/* Return 1 for an IP literal, 0 for a DNS name, or -1 for an ambiguous
+ * numeric address. Network resolvers accept legacy IPv4 spellings such as
+ * 0x7f.0.0.1; these must not be authenticated as DNS names. */
+static int MqttSocket_HostType(const char* host)
+{
+    const char* p = host;
+    int numeric = 1;
+    int has_colon = 0;
+    int dots = 0;
+    int digits = 0;
+    int hex_address = 0;
+    int hex_only = 1;
+    unsigned int value = 0;
+
+    if (host == NULL || *host == '\0') {
+        return -1;
+    }
+    while (*p != '\0') {
+        if (*p == '[' || *p == ']' || *p == '%') {
+            return -1;
+        }
+        if (*p == ':') {
+            has_colon = 1;
+        }
+        if (*p == '0' && (p == host || p[-1] == '.') &&
+                (p[1] == 'x' || p[1] == 'X')) {
+            hex_address = 1;
+        }
+        if (!((*p >= '0' && *p <= '9') ||
+                (*p >= 'a' && *p <= 'f') ||
+                (*p >= 'A' && *p <= 'F') ||
+                *p == 'x' || *p == 'X' || *p == '.')) {
+            hex_only = 0;
+        }
+        if ((*p < '0' || *p > '9') && *p != '.') {
+            numeric = 0;
+        }
+        p++;
+    }
+    if (has_colon) {
+        return 1;
+    }
+    if (hex_address && hex_only) {
+        return -1;
+    }
+    if (!numeric) {
+        return 0;
+    }
+    for (p = host; *p != '\0'; p++) {
+        if (*p == '.') {
+            if (digits == 0 || ++dots > 3) {
+                return -1;
+            }
+            digits = 0;
+            value = 0;
+        }
+        else {
+            if (digits == 0 && *p == '0' && p[1] >= '0' && p[1] <= '9') {
+                return -1;
+            }
+            value = value * 10U + (unsigned int)(*p - '0');
+            if (++digits > 3 || value > 255U) {
+                return -1;
+            }
+        }
+    }
+    return (dots == 3 && digits > 0) ? 1 : -1;
+}
+
 int MqttSocket_TlsSocketReceive(WOLFSSL* ssl, char *buf, int sz,
     void *ptr)
 {
@@ -123,6 +192,22 @@ int MqttSocket_Init(MqttClient *client, MqttNet *net)
     return rc;
 }
 
+/* Saturate rather than overflow: the broker never resets its read total. */
+static int MqttSocket_AddTotal(int total, int len)
+{
+    word32 sum = 0;
+
+    if (total > 0) {
+        sum = (word32)total;
+    }
+    /* both terms are non-negative ints, so this cannot wrap */
+    sum += (word32)len;
+    if (sum > (word32)0x7FFFFFFF) {
+        sum = (word32)0x7FFFFFFF;
+    }
+    return (int)sum;
+}
+
 static int MqttSocket_WriteDo(MqttClient *client, const byte* buf, int buf_len,
     int timeout_ms)
 {
@@ -134,8 +219,8 @@ static int MqttSocket_WriteDo(MqttClient *client, const byte* buf, int buf_len,
         client->tls.sockRcWrite = 0; /* init value */
 
         rc = wolfSSL_write(client->tls.ssl, (char*)buf, buf_len);
-        if (rc < 0) {
-            int error = wolfSSL_get_error(client->tls.ssl, 0);
+        if (rc <= 0) {
+            int error = wolfSSL_get_error(client->tls.ssl, rc);
             client->tls.lastError = error;
         #ifdef WOLFMQTT_DEBUG_SOCKET
             if (error != WOLFSSL_ERROR_WANT_WRITE
@@ -154,7 +239,14 @@ static int MqttSocket_WriteDo(MqttClient *client, const byte* buf, int buf_len,
             if (error == WC_PENDING_E) {
                 rc = MQTT_CODE_CONTINUE;
             }
+            else
         #endif
+            /* A closed or failed session must not look like a retryable
+             * zero-byte write. */
+            if (rc >= 0 && error != WOLFSSL_ERROR_WANT_WRITE &&
+                    error != WOLFSSL_ERROR_WANT_READ) {
+                rc = MQTT_CODE_ERROR_NETWORK;
+            }
         }
     }
     else
@@ -177,6 +269,7 @@ int MqttSocket_Write(MqttClient *client, const byte* buf, int buf_len,
     int timeout_ms)
 {
     int rc;
+    int remain;
 
     /* Validate arguments */
     if (client == NULL || client->net == NULL || client->net->write == NULL ||
@@ -185,47 +278,55 @@ int MqttSocket_Write(MqttClient *client, const byte* buf, int buf_len,
     }
 
     /* check for buffer position overflow */
-    if (client->write.pos >= buf_len) {
+    if (client->write.pos < 0 || client->write.pos >= buf_len) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
     }
+    /* Track bytes left in a local the net callback cannot reach */
+    remain = buf_len - client->write.pos;
 
 #ifdef WOLFMQTT_NONBLOCK
-    rc = MqttSocket_WriteDo(client, &buf[client->write.pos],
-        buf_len - client->write.pos, timeout_ms);
+    rc = MqttSocket_WriteDo(client, &buf[buf_len - remain], remain, timeout_ms);
     if (rc >= 0) {
         /* Clamp return value: write callback is user-provided and may
          * return more than the requested length */
-        if (rc > buf_len - client->write.pos) {
-            rc = buf_len - client->write.pos;
+        if (rc > remain) {
+            rc = remain;
         }
-        client->write.pos += rc;
-        client->write.total += rc;
-        if (client->write.pos < buf_len) {
+        remain -= rc;
+        client->write.pos = buf_len - remain;
+        client->write.total = MqttSocket_AddTotal(client->write.total, rc);
+        if (remain > 0) {
             rc = MQTT_CODE_CONTINUE;
         }
     }
 
 #else
     do {
-        rc = MqttSocket_WriteDo(client, &buf[client->write.pos],
-            buf_len - client->write.pos, timeout_ms);
+        rc = MqttSocket_WriteDo(client, &buf[buf_len - remain], remain,
+            timeout_ms);
         if (rc <= 0) {
             break;
         }
         /* Clamp return value: write callback is user-provided and may
          * return more than the requested length */
-        if (rc > buf_len - client->write.pos) {
-            rc = buf_len - client->write.pos;
+        if (rc > remain) {
+            rc = remain;
         }
-        client->write.pos += rc;
-        client->write.total += rc;
-    } while (client->write.pos < buf_len);
+        remain -= rc;
+        client->write.pos = buf_len - remain;
+        client->write.total = MqttSocket_AddTotal(client->write.total, rc);
+    } while (remain > 0);
+    /* A blocking write that makes no progress cannot finish the packet;
+     * returning 0 would read as success to callers. */
+    if (rc == 0) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
+    }
 #endif /* WOLFMQTT_NONBLOCK */
 
     /* handle return code */
     if (rc > 0) {
         /* return length write and reset position */
-        rc = client->write.pos;
+        rc = buf_len - remain;
         client->write.pos = 0;
     }
 
@@ -243,8 +344,8 @@ static int MqttSocket_ReadDo(MqttClient *client, byte* buf, int buf_len,
         client->tls.sockRcRead = 0; /* init value */
 
         rc = wolfSSL_read(client->tls.ssl, (char*)buf, buf_len);
-        if (rc < 0) {
-            int error = wolfSSL_get_error(client->tls.ssl, 0);
+        if (rc <= 0) {
+            int error = wolfSSL_get_error(client->tls.ssl, rc);
             client->tls.lastError = error;
         #ifdef WOLFMQTT_DEBUG_SOCKET
             if (error != WOLFSSL_ERROR_WANT_READ
@@ -269,6 +370,12 @@ static int MqttSocket_ReadDo(MqttClient *client, byte* buf, int buf_len,
             if (error == WOLFSSL_ERROR_ZERO_RETURN) {
                 rc = MQTT_CODE_ERROR_NETWORK;
             }
+            /* A closed or failed session must not look like a retryable
+             * zero-byte read. */
+            else if (rc >= 0 && error != WOLFSSL_ERROR_WANT_READ &&
+                    error != WOLFSSL_ERROR_WANT_WRITE) {
+                rc = MQTT_CODE_ERROR_NETWORK;
+            }
         }
     }
     else
@@ -289,6 +396,7 @@ static int MqttSocket_ReadDo(MqttClient *client, byte* buf, int buf_len,
 int MqttSocket_Read(MqttClient *client, byte* buf, int buf_len, int timeout_ms)
 {
     int rc;
+    int remain;
 
     /* Validate arguments */
     if (client == NULL || client->net == NULL || client->net->read == NULL ||
@@ -297,53 +405,51 @@ int MqttSocket_Read(MqttClient *client, byte* buf, int buf_len, int timeout_ms)
     }
 
     /* check for buffer position overflow */
-    if (client->read.pos >= buf_len) {
+    if (client->read.pos < 0 || client->read.pos >= buf_len) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
     }
+    /* Track bytes left in a local the net callback cannot reach */
+    remain = buf_len - client->read.pos;
 
 #ifdef WOLFMQTT_NONBLOCK
-    rc = MqttSocket_ReadDo(client, &buf[client->read.pos],
-        buf_len - client->read.pos, timeout_ms);
+    rc = MqttSocket_ReadDo(client, &buf[buf_len - remain], remain, timeout_ms);
     if (rc >= 0) {
         /* Clamp return value: read callback is user-provided and may
          * return more than the requested length */
-        if (rc > buf_len - client->read.pos) {
-            rc = buf_len - client->read.pos;
+        if (rc > remain) {
+            rc = remain;
         }
-        client->read.pos += rc;
-        client->read.total += rc;
-        if (client->read.pos < buf_len) {
+        remain -= rc;
+        client->read.pos = buf_len - remain;
+        client->read.total = MqttSocket_AddTotal(client->read.total, rc);
+        if (remain > 0) {
             rc = MQTT_CODE_CONTINUE;
         }
     }
 
 #else
     do {
-        rc = MqttSocket_ReadDo(client, &buf[client->read.pos],
-            buf_len - client->read.pos, timeout_ms);
+        rc = MqttSocket_ReadDo(client, &buf[buf_len - remain], remain,
+            timeout_ms);
         if (rc <= 0) {
             break;
         }
         /* Clamp return value: read callback is user-provided and may
          * return more than the requested length */
-        if (rc > buf_len - client->read.pos) {
-            rc = buf_len - client->read.pos;
+        if (rc > remain) {
+            rc = remain;
         }
-        client->read.pos += rc;
-        client->read.total += rc;
-    } while (client->read.pos < buf_len);
+        remain -= rc;
+        client->read.pos = buf_len - remain;
+        client->read.total = MqttSocket_AddTotal(client->read.total, rc);
+    } while (remain > 0);
 #endif /* WOLFMQTT_NONBLOCK */
 
     /* handle return code */
     if (rc > 0) {
         /* return length read and reset position */
-        rc = client->read.pos;
+        rc = buf_len - remain;
         client->read.pos = 0;
-        /* Never report more than the caller requested; guards against a
-         * read callback that returns more bytes than buf_len */
-        if (rc > buf_len) {
-            rc = buf_len;
-        }
     }
 
     return rc;
@@ -360,11 +466,8 @@ int MqttSocket_Peek(MqttClient *client, byte* buf, int buf_len, int timeout_ms)
         return MQTT_CODE_ERROR_BAD_ARG;
     }
 
-    /* check for buffer position overflow */
-    if (client->read.pos >= buf_len) {
-        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-    }
-
+    /* A peek always fills buf from offset 0 and starts a new packet, so
+     * read.pos does not bound it; it is reset below. */
     rc = client->net->peek(client->net->context, buf, buf_len, timeout_ms);
     if (rc > 0) {
     #ifdef WOLFMQTT_DEBUG_SOCKET
@@ -415,7 +518,9 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
          * MqttClient_NetDisconnect. */
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_CONNECT_SENT |
-             MQTT_CLIENT_FLAG_DISCONNECT_SENT),
+             MQTT_CLIENT_FLAG_DISCONNECT_SENT |
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST),
             MQTT_CLIENT_FLAG_IS_CONNECTED);
     }
 
@@ -468,15 +573,22 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
                 goto exit;
             }
             wolfSSL_CTX_set_verify(client->tls.ctx, WOLFSSL_VERIFY_NONE, 0);
+            MqttClient_Flags(client, 0, MQTT_CLIENT_FLAG_TLS_DEFAULT_CTX);
         #ifdef WOLFMQTT_DEBUG_SOCKET
             PRINTF("Warning: TLS set to VERIFY_NONE. Use MqttClient_SetTlsCb "
                 "to set peer verification in production");
         #endif
+        #ifndef NO_DH
+            /* Only for the library's own context: a context the TLS callback
+             * built keeps its own minimum DH key size rather than having it
+             * lowered to this default. */
+            if (wolfSSL_CTX_SetMinDhKey_Sz(client->tls.ctx,
+                    WOLF_TLS_DHKEY_BITS_MIN) != WOLFSSL_SUCCESS) {
+                rc = MQTT_CODE_ERROR_TLS_CONNECT;
+                goto exit;
+            }
+        #endif
         }
-
-    #ifndef NO_DH
-        wolfSSL_CTX_SetMinDhKey_Sz(client->tls.ctx, WOLF_TLS_DHKEY_BITS_MIN);
-    #endif
 
         /* Setup the IO callbacks */
         wolfSSL_CTX_SetIORecv(client->tls.ctx, MqttSocket_TlsSocketReceive);
@@ -504,11 +616,44 @@ int MqttSocket_Connect(MqttClient *client, const char* host, word16 port,
             wolfSSL_SetCertCbCtx(client->tls.ssl, client->ctx);
         }
 
+        /* Verify the server identity against the destination before sending
+         * MQTT credentials over the TLS connection. */
+        if (!(MqttClient_Flags(client, 0, 0) &
+                (MQTT_CLIENT_FLAG_TLS_CUSTOM_PEER_NAME |
+                 MQTT_CLIENT_FLAG_TLS_DEFAULT_CTX |
+                 MQTT_CLIENT_FLAG_TLS_SKIP_HOST_CHECK))) {
+            int host_type = MqttSocket_HostType(host);
+
+            if (host_type < 0) {
+                rc = BAD_FUNC_ARG;
+            }
+            else if (host_type > 0) {
+#if defined(WOLFSSL_IP_ALT_NAME) && defined(LIBWOLFSSL_VERSION_HEX) && \
+    LIBWOLFSSL_VERSION_HEX >= 0x05009001
+                rc = wolfSSL_check_ip_address(client->tls.ssl, host);
+#else
+                /* This wolfSSL build cannot verify an IP address SAN. */
+                rc = NOT_COMPILED_IN;
+#endif
+            }
+            else {
+                rc = wolfSSL_check_domain_name(client->tls.ssl, host);
+            }
+            if (rc != WOLFSSL_SUCCESS) {
+                client->tls.lastError = rc < 0 ? rc : BAD_FUNC_ARG;
+                rc = MQTT_CODE_ERROR_TLS_CONNECT;
+                goto exit;
+            }
+        }
+
         MqttClient_Flags(client, 0, MQTT_CLIENT_FLAG_IS_TLS);
         rc = wolfSSL_connect(client->tls.ssl);
         if (rc != WOLFSSL_SUCCESS) {
+            /* Keep IS_TLS while the handshake is only paused (WANT_READ or
+             * WANT_WRITE) so nothing written meanwhile goes out in plaintext
+             * on the connected socket. A hard failure clears it in
+             * MqttSocket_Disconnect below. */
             rc = MQTT_CODE_ERROR_TLS_CONNECT;
-            MqttClient_Flags(client, MQTT_CLIENT_FLAG_IS_TLS, 0);
             goto exit;
         }
 
@@ -523,7 +668,10 @@ exit:
     #endif
         int errnum = 0;
         if (client->tls.ssl) {
-            errnum = wolfSSL_get_error(client->tls.ssl, 0);
+            errnum = client->tls.lastError;
+            if (errnum == 0) {
+                errnum = wolfSSL_get_error(client->tls.ssl, 0);
+            }
             if (   errnum == WOLFSSL_ERROR_WANT_READ
                 || errnum == WOLFSSL_ERROR_WANT_WRITE
             #ifdef WOLFSSL_ASYNC_CRYPT
@@ -582,7 +730,10 @@ int MqttSocket_Disconnect(MqttClient *client)
         }
         #endif
         MqttClient_Flags(client,
-                (MQTT_CLIENT_FLAG_IS_TLS | MQTT_CLIENT_FLAG_IS_DTLS), 0);
+                (MQTT_CLIENT_FLAG_IS_TLS | MQTT_CLIENT_FLAG_IS_DTLS |
+                 MQTT_CLIENT_FLAG_TLS_CUSTOM_PEER_NAME |
+                 MQTT_CLIENT_FLAG_TLS_DEFAULT_CTX |
+                 MQTT_CLIENT_FLAG_TLS_SKIP_HOST_CHECK), 0);
     #endif
 
         /* Make sure socket is closed */
@@ -593,7 +744,9 @@ int MqttSocket_Disconnect(MqttClient *client)
          * the next one must start with its own CONNECT [MQTT-3.1.0-1]. */
         MqttClient_Flags(client,
             (MQTT_CLIENT_FLAG_IS_CONNECTED | MQTT_CLIENT_FLAG_CONNECT_SENT |
-             MQTT_CLIENT_FLAG_DISCONNECT_SENT), 0);
+             MQTT_CLIENT_FLAG_DISCONNECT_SENT |
+             MQTT_CLIENT_FLAG_AUTH_PENDING |
+             MQTT_CLIENT_FLAG_STREAM_LOST), 0);
 
     #ifdef ENABLE_MQTT_CURL
         if (client->curl_initialized) {

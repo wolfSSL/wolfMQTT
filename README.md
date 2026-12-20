@@ -54,6 +54,29 @@ cmake .. -DWITH_WOLFSSL_TREE=/path/to/wolfssl/
 cmake --build .
 ```
 
+Verified TLS connections to IP addresses require wolfSSL 5.9.1 or newer built
+with `WOLFSSL_IP_ALT_NAME` to verify the certificate's IP address subject
+alternative name; otherwise they fail before the handshake. DNS name
+verification also works with older wolfSSL releases.
+Legacy numeric IP spellings, bracketed IPv6, and scoped IPv6 are rejected.
+wolfSSL 5.9.2 and newer also reject single-label DNS names other than
+`localhost` during identity setup. Use a fully qualified DNS name for
+portable verified connections.
+The library's default `VERIFY_NONE` context skips these identity checks.
+Application TLS callbacks that disable server authentication, either with
+`WOLFSSL_VERIFY_NONE` or a verification callback that accepts all certificates,
+must set `MQTT_CLIENT_FLAG_TLS_SKIP_HOST_CHECK` with `MqttClient_Flags`.
+The flag skips host identity setup only; it does not change wolfSSL's
+certificate verification policy. Set it on each new connection, since
+disconnect clears it. The example sets it for `-t` without `-A` and for
+`WOLFMQTT_ALLOW_INSECURE_TLS`. Without that override, embedded CA builds
+still verify the peer.
+
+Compatibility change: TLS callbacks that configure their own certificate
+identity on `client->tls.ssl` must also set
+`MQTT_CLIENT_FLAG_TLS_CUSTOM_PEER_NAME` after the name or IP check succeeds.
+Otherwise, wolfMQTT replaces that identity with the connection host.
+
 Additional CMake options:
 * `-DWOLFMQTT_UNIT_TESTS=no` disables the `wolfmqtt_unit_tests` target (default `yes`). The target is only added when wolfMQTT is the top-level project, so downstream consumers using `add_subdirectory()` are unaffected.
 
@@ -127,6 +150,7 @@ These are the network connect / disconnect interfaces that wrap the MqttNet call
 
 * `int MqttClient_NetConnect(MqttClient *client, const char* host, word16 port, int timeout_ms, int use_tls, MqttTlsCb cb);`
 * `int MqttClient_NetDisconnect(MqttClient *client);`
+* `int MqttClient_NetDisconnect_Wait(MqttClient *client);` - like `MqttClient_NetDisconnect`, but in `WOLFMQTT_MULTITHREAD` builds waits for other threads' network I/O on the client to finish first. Do not call it from a message, property or publish payload callback; where thread identities are available it returns `MQTT_CODE_ERROR_STAT` there instead of deadlocking.
 
 Helper functions:
 
@@ -201,6 +225,8 @@ This example exercises the multithreading capabilities of the client library. Th
 The multi-threading feature can also be used with the non-blocking socket (--enable-nonblock).
 
 If you are having issues with thread synchronization on Linux consider using not the conditional signal (`WOLFMQTT_NO_COND_SIGNAL`).
+
+With `WOLFMQTT_NO_COND_SIGNAL`, or with `WOLFMQTT_USER_THREADING` unless `WOLFMQTT_SEM_SIGNAL` is defined, a write-only publish or `MqttClient_CancelMessage` whose response another thread is decoding waits for that thread to release the receive lock instead of being signalled. A thread that blocks in `MqttClient_WaitMessage` can then hold them up until its read returns.
 
 ### Atomic publish and subscribe examples
 In the `examples/pub-sub` folder, there are two simple client examples:

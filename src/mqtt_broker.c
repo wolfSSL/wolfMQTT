@@ -133,12 +133,23 @@ typedef char wolfmqtt_broker_time_t_must_be_unsigned[
  * arguments can appear in one log statement; the broker log path is single
  * threaded (as is PRINTF itself). Output is NUL-terminated and truncated to
  * fit. NULL src yields "(null)". */
-static const char* BrokerLog_Sanitize(const char* src)
+static char broker_log_san_pool[BROKER_LOG_SAN_POOL][BROKER_LOG_SAN_SZ];
+
+#ifdef WOLFMQTT_BROKER_AUTH
+/* Wipe every sanitizer slot, for a log line whose argument (e.g. a failed
+ * login's User Name) should not stay in static memory until the slot is
+ * reused. */
+static void BrokerLog_SanitizeClear(void)
+{
+    BROKER_FORCE_ZERO(broker_log_san_pool, sizeof(broker_log_san_pool));
+}
+#endif
+
+WOLFMQTT_LOCAL const char* BrokerLog_Sanitize(const char* src)
 {
     static const char hex_digits[] = "0123456789abcdef";
-    static char pool[BROKER_LOG_SAN_POOL][BROKER_LOG_SAN_SZ];
     static int pool_idx = 0;
-    char* dst = pool[pool_idx];
+    char* dst = broker_log_san_pool[pool_idx];
     word32 di = 0;
 
     /* Clear the slot before reuse so no residue from a previous longer
@@ -215,7 +226,11 @@ static void BrokerSubs_EndClientSession(MqttBroker* broker,
 
 /* No-op stubs when features are compiled out */
 #ifndef WOLFMQTT_BROKER_RETAINED
+    #ifdef WOLFMQTT_V5
+    #define BrokerRetained_Store(b, t, p, l, q, e, pr)  (0)
+    #else
     #define BrokerRetained_Store(b, t, p, l, q, e)      (0)
+    #endif
     #define BrokerRetained_Delete(b, t)                 do {} while(0)
     #define BrokerRetained_FreeAll(b)                   do {} while(0)
     #define BrokerRetained_DeliverToClient(b, c, f, q)  MQTT_CODE_SUCCESS
@@ -224,6 +239,7 @@ static void BrokerSubs_EndClientSession(MqttBroker* broker,
     #define BrokerClient_ClearWill(bc)                  do {} while(0)
     #define BrokerClient_PublishWill(b, bc)             do {} while(0)
     #define BrokerPendingWill_Cancel(b, id)             do {} while(0)
+    #define BrokerPendingWill_PublishNow(b, id)         do {} while(0)
     #define BrokerPendingWill_Process(b)                (0)
     #define BrokerPendingWill_FreeAll(b)                do {} while(0)
 #endif
@@ -525,6 +541,39 @@ static void BrokerTls_Free(MqttBroker* broker)
 }
 #endif /* ENABLE_MQTT_TLS && !WOLFMQTT_BROKER_CUSTOM_NET */
 
+#if defined(WOLFMQTT_WOLFIP) || !defined(WOLFMQTT_BROKER_CUSTOM_NET)
+/* Record err (0 for an accepted or no pending connection) as the latest
+ * accept result for broker's listener listen_sock. Returns 1 when err is a
+ * failure not yet logged for that listener, so a persistent failure is
+ * reported once and an idle listener cannot clear another's entry. */
+static int BrokerAcceptLog_Update(MqttBroker* broker,
+    BROKER_SOCKET_T listen_sock, int err)
+{
+    int* last;
+
+    if (broker == NULL) {
+        return 0;
+    }
+    if (listen_sock == broker->listen_sock) {
+        last = &broker->accept_log_err;
+    }
+#ifdef ENABLE_MQTT_TLS
+    else if (listen_sock == broker->listen_sock_tls) {
+        last = &broker->accept_log_err_tls;
+    }
+#endif
+    else {
+        /* Not one of this broker's listeners: report every failure. */
+        return (err != 0) ? 1 : 0;
+    }
+    if (*last == err) {
+        return 0;
+    }
+    *last = err;
+    return (err != 0) ? 1 : 0;
+}
+#endif /* WOLFMQTT_WOLFIP || !WOLFMQTT_BROKER_CUSTOM_NET */
+
 /* -------------------------------------------------------------------------- */
 /* wolfIP network backend                                                      */
 /* -------------------------------------------------------------------------- */
@@ -542,6 +591,9 @@ typedef struct BrokerWolfIP_Ctx {
  * with one broker instance. For multiple instances, use
  * WOLFMQTT_BROKER_CUSTOM_NET and provide per-instance context. */
 static BrokerWolfIP_Ctx broker_wolfip_ctx;
+/* Broker that logs for the wolfIP adapter, set by MqttBroker_Init when it is
+ * given this adapter's context. */
+static MqttBroker* broker_wolfip_log;
 
 static int BrokerWolfIP_Listen(void* ctx, BROKER_SOCKET_T* sock,
     word16 port, int backlog)
@@ -590,13 +642,29 @@ static int BrokerWolfIP_Accept(void* ctx, BROKER_SOCKET_T listen_sock,
 
     fd = wolfIP_sock_accept(wctx->stack, listen_sock, NULL, NULL);
     if (fd == -WOLFIP_EAGAIN) {
-        /* No pending connection */
+        /* No pending connection. */
+        (void)BrokerAcceptLog_Update(broker_wolfip_log, listen_sock, 0);
         return MQTT_CODE_CONTINUE;
     }
-    if (fd < 0) {
+    if (fd == -WOLFIP_EINVAL) {
+        /* The listening socket itself is invalid. */
         return MQTT_CODE_ERROR_NETWORK;
     }
+    if (fd < 0) {
+        /* wolfIP returns -1 for an exhausted socket pool, a connection its
+         * filter rejected, and a listener no longer in the listening state,
+         * without telling them apart. Retry on the next step rather than stop
+         * the broker, which a peer could otherwise force by opening
+         * connections, but report the condition. */
+        if (BrokerAcceptLog_Update(broker_wolfip_log, listen_sock, fd)) {
+            WBLOG_ERR(broker_wolfip_log,
+                "broker: accept failed sock=%d rc=%d, retrying",
+                (int)listen_sock, fd);
+        }
+        return MQTT_CODE_CONTINUE;
+    }
 
+    (void)BrokerAcceptLog_Update(broker_wolfip_log, listen_sock, 0);
     *client_sock = fd;
     return MQTT_CODE_SUCCESS;
 }
@@ -736,6 +804,7 @@ static int BrokerPosix_Accept(void* ctx, BROKER_SOCKET_T listen_sock,
     BROKER_SOCKET_T* client_sock)
 {
     BROKER_SOCKET_T fd;
+    int err;
 #ifdef SO_NOSIGPIPE
     int on = 1;
 #endif
@@ -743,14 +812,35 @@ static int BrokerPosix_Accept(void* ctx, BROKER_SOCKET_T listen_sock,
 
     fd = accept(listen_sock, NULL, NULL);
     if (fd < 0) {
-        if (errno == EWOULDBLOCK || errno == EAGAIN) {
-            return MQTT_CODE_CONTINUE;
+        err = errno;
+        /* Only an unusable listening socket is fatal. Per-connection and
+         * resource errors (ECONNABORTED, EINTR, EMFILE, pending network
+         * errors) are retried, so a peer cannot stop the broker by
+         * aborting its own handshake or exhausting descriptors. */
+        if (err == EBADF || err == EINVAL || err == ENOTSOCK ||
+                err == EFAULT) {
+            return MQTT_CODE_ERROR_NETWORK;
         }
-        return MQTT_CODE_ERROR_NETWORK;
+        if (err == EAGAIN || err == EWOULDBLOCK) {
+            /* No pending connection. */
+            (void)BrokerAcceptLog_Update((MqttBroker*)ctx, listen_sock, 0);
+        }
+        else if (err != EINTR &&
+                BrokerAcceptLog_Update((MqttBroker*)ctx, listen_sock, err)) {
+            WBLOG_ERR((MqttBroker*)ctx,
+                "broker: accept failed sock=%d errno=%d, retrying",
+                (int)listen_sock, err);
+        }
+        return MQTT_CODE_CONTINUE;
     }
+    (void)BrokerAcceptLog_Update((MqttBroker*)ctx, listen_sock, 0);
     if (BrokerPosix_SetNonBlocking(fd) != MQTT_CODE_SUCCESS) {
+        /* Drop just this connection; the listener is still healthy. */
+        WBLOG_ERR((MqttBroker*)ctx,
+            "broker: accept sock=%d set nonblocking failed errno=%d",
+            (int)fd, errno);
         close(fd);
-        return MQTT_CODE_ERROR_SYSTEM;
+        return MQTT_CODE_CONTINUE;
     }
 #ifdef SO_NOSIGPIPE
     /* macOS / BSDs: suppress SIGPIPE on writes to a peer-closed socket.
@@ -898,6 +988,46 @@ int MqttBrokerNet_Init(MqttBrokerNet* net)
 
 #endif /* WOLFMQTT_WOLFIP / !WOLFMQTT_BROKER_CUSTOM_NET */
 
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* A WebSocket client has no raw socket to close, so a broker-initiated close
+ * (e.g. a queue-full DISCONNECT) marks it instead and BrokerClient_Process
+ * reaps it on the next step through BrokerClient_AbnormalClose, as the static
+ * build does. A TCP client's socket was already closed by the caller. */
+static void BrokerClient_MarkWsClose(BrokerClient* bc)
+{
+#ifdef ENABLE_MQTT_WEBSOCKET
+    if (bc->ws_ctx != NULL) {
+        BrokerWsCtx* ws = (BrokerWsCtx*)bc->ws_ctx;
+
+        if (!ws->pending_remove) {
+            ws->pending_close = 1;
+        }
+    }
+#else
+    (void)bc;
+#endif
+}
+#endif
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Admission cap for dynamic-memory builds. Every accepted socket gets a
+ * client and its buffers before CONNECT, so the number of clients must be
+ * bounded the way the static client table bounds it. */
+static int BrokerClient_AtCapacity(const MqttBroker* broker)
+{
+    const BrokerClient* cur;
+    int count = 0;
+
+    for (cur = broker->clients; cur != NULL; cur = cur->next) {
+        count++;
+        if (count >= BROKER_MAX_DYN_CLIENTS) {
+            return 1;
+        }
+    }
+    return 0;
+}
+#endif
+
 /* -------------------------------------------------------------------------- */
 /* WebSocket server support (libwebsockets)                                    */
 /* -------------------------------------------------------------------------- */
@@ -983,9 +1113,14 @@ static BrokerClient* BrokerClient_AddWs(MqttBroker* broker, struct lws *wsi)
         }
     }
 #else
-    bc = (BrokerClient*)WOLFMQTT_MALLOC(sizeof(BrokerClient));
-    if (bc == NULL) {
+    if (BrokerClient_AtCapacity(broker)) {
         rc = MQTT_CODE_ERROR_MEMORY;
+    }
+    if (rc == MQTT_CODE_SUCCESS) {
+        bc = (BrokerClient*)WOLFMQTT_MALLOC(sizeof(BrokerClient));
+        if (bc == NULL) {
+            rc = MQTT_CODE_ERROR_MEMORY;
+        }
     }
     if (rc == MQTT_CODE_SUCCESS) {
         XMEMSET(bc, 0, sizeof(*bc));
@@ -1077,11 +1212,18 @@ static int callback_broker_mqtt(struct lws *wsi,
 
     (void)user;
 
+    if (reason == LWS_CALLBACK_OPENSSL_PERFORM_CLIENT_CERT_VERIFICATION) {
+        /* lws replaces the TLS library's verdict with this return value
+         * (0 = accept), so keep preverify_ok (in len) to reject a client
+         * certificate that does not chain to ws_tls_ca. */
+        return (len != 0) ? 0 : 1;
+    }
+
     if (reason == LWS_CALLBACK_FILTER_PROTOCOL_CONNECTION) {
         /* CSWSH defense: when an Origin allowlist is configured, reject a
          * browser-supplied Origin that does not match exactly. Requests with
          * no Origin header (native clients) are not browser-originated and are
-         * allowed through. */
+         * allowed through unless ws_require_origin is set. */
         if (broker != NULL && broker->ws_allowed_origin != NULL) {
             /* Distinguish an absent Origin (native, non-browser client that is
              * allowed through) from one that is present but does not fit the
@@ -1102,6 +1244,10 @@ static int callback_broker_mqtt(struct lws *wsi,
                         "broker: ws origin rejected (len=%d)", tot);
                     return -1;
                 }
+            }
+            else if (broker->ws_require_origin) {
+                WBLOG_ERR(broker, "broker: ws origin missing, rejected");
+                return -1;
             }
         }
     }
@@ -1424,6 +1570,10 @@ static int BrokerWs_Init(MqttBroker* broker)
         info.ssl_cert_filepath = broker->ws_tls_cert;
         info.ssl_private_key_filepath = broker->ws_tls_key;
         if (broker->ws_tls_ca != NULL) {
+            /* Request a client certificate and fail the handshake when none
+             * is presented or it does not chain to ws_tls_ca, matching the
+             * native TLS listener's mutual TLS. */
+            info.options |= LWS_SERVER_OPTION_REQUIRE_VALID_OPENSSL_CLIENT_CERT;
             info.ssl_ca_filepath = broker->ws_tls_ca;
         }
     }
@@ -1876,7 +2026,90 @@ static void BrokerProps_FreeClone(MqttProp* head)
         head = next;
     }
 }
+
+/* Encode e->props as PUBLISH Properties (no length prefix) into buf, or only
+ * size them when buf is NULL. Returns the length or a negative error. */
+WOLFMQTT_LOCAL int BrokerOutPub_EncodeProps(const BrokerOutPub* e, byte* buf)
+{
+    if (e == NULL) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+    }
+    if (e->props == NULL) {
+        return 0;
+    }
+    return MqttEncode_Props(MQTT_PACKET_TYPE_PUBLISH, e->props, buf);
+}
+
+/* Decode PUBLISH Properties written by BrokerOutPub_EncodeProps into a
+ * broker-owned list on e. The whole buffer must decode, and a Message Expiry
+ * Interval must be present exactly when e->has_expiry is set, as
+ * BrokerOutPub_Alloc records it. */
+WOLFMQTT_LOCAL int BrokerOutPub_DecodeProps(BrokerOutPub* e, const byte* buf,
+    word32 len)
+{
+    MqttProp* decoded = NULL;
+    const MqttProp* prop;
+    int rc;
+    int expiry_found = 0;
+
+    if (e == NULL || e->props != NULL || (buf == NULL && len > 0)) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+    }
+    if (len == 0) {
+        return e->has_expiry ? MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA)
+            : 0;
+    }
+    /* The broker's own property pool reference (MqttBroker_Init) covers
+     * restore, which runs before any client exists. */
+    rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &decoded, (byte*)buf,
+        len, len);
+    if (rc >= 0 && (word32)rc != len) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    if (rc >= 0) {
+        for (prop = decoded; prop != NULL; prop = prop->next) {
+            if (prop->type == MQTT_PROP_MSG_EXPIRY_INTERVAL) {
+                expiry_found = 1;
+                break;
+            }
+        }
+        if (expiry_found != (e->has_expiry ? 1 : 0)) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+    }
+    if (rc >= 0) {
+        /* The decoded list points into buf, so keep a deep copy. */
+        e->props = BrokerProps_Clone(decoded);
+        if (e->props == NULL) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MEMORY);
+        }
+    }
+    if (decoded != NULL) {
+        (void)MqttProps_Free(decoded);
+    }
+    return (rc < 0) ? rc : 0;
+}
 #endif /* WOLFMQTT_V5 */
+
+/* MQTT 5.0 section 3.3.2.3.3: has the copy's Message Expiry Interval passed?
+ * Time is in whole seconds, so an explicit zero interval has passed once a
+ * second has: a copy whose delivery starts at once still goes out. A
+ * non-zero interval has passed for certain only once the elapsed count
+ * exceeds it, since enq_time is truncated to its second. */
+static int BrokerOutPub_Expired(const BrokerOutPub* e,
+    WOLFMQTT_BROKER_TIME_T now)
+{
+    WOLFMQTT_BROKER_TIME_T elapsed;
+
+    if (!e->has_expiry || now < e->enq_time) {
+        return 0;
+    }
+    elapsed = now - e->enq_time;
+    if (e->expiry_sec == 0) {
+        return (elapsed > 0) ? 1 : 0;
+    }
+    return (elapsed > e->expiry_sec) ? 1 : 0;
+}
 
 /* Free a single queue entry (topic, payload, props, the entry itself). */
 static void BrokerOutPub_Free(BrokerOutPub* e)
@@ -1903,6 +2136,56 @@ static void BrokerOutPub_Free(BrokerOutPub* e)
     WOLFMQTT_FREE(e);
 }
 
+/* Returns 1 when the PUBLISH that BrokerClient_DrainOutQueue would encode for
+ * topic, payload_len, qos and props, sent to a client at protocol_level, fits
+ * a transmit buffer of tx_len bytes. The encoder clamps an oversized payload
+ * to the buffer while the fixed header still declares all of it [MQTT 3.1.1
+ * section 2.2.3], so such a message can never be delivered. */
+static int BrokerOutPub_FitsTx(const char* topic, word32 payload_len,
+    MqttQoS qos, byte protocol_level
+#ifdef WOLFMQTT_V5
+    , const MqttProp* props
+#endif
+    , int tx_len)
+{
+    word32 remain_len;
+    int vbi_len;
+#ifdef WOLFMQTT_V5
+    int props_len;
+#endif
+
+    /* Topic Name (MQTT 3.1.1 section 3.3.2.1), Packet Identifier for QoS 1
+     * and 2 (section 3.3.2.2), then the payload. */
+    remain_len = MQTT_DATA_LEN_SIZE + (word32)XSTRLEN(topic) + payload_len;
+    if (qos > MQTT_QOS_0) {
+        remain_len += MQTT_DATA_LEN_SIZE;
+    }
+#ifdef WOLFMQTT_V5
+    /* Property Length and Properties (MQTT 5.0 section 3.3.2.3). */
+    if (protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        props_len = MqttEncode_Props(MQTT_PACKET_TYPE_PUBLISH,
+            (MqttProp*)props, NULL);
+        if (props_len < 0) {
+            return 0;
+        }
+        vbi_len = MqttEncode_Vbi(NULL, (word32)props_len);
+        if (vbi_len < 0) {
+            return 0;
+        }
+        remain_len += (word32)props_len + (word32)vbi_len;
+    }
+#else
+    (void)protocol_level;
+#endif
+    vbi_len = MqttEncode_Vbi(NULL, remain_len);
+    if (vbi_len < 0 || tx_len <= 0) {
+        return 0;
+    }
+    /* Fixed header byte and Remaining Length (MQTT 3.1.1 section 2.2). */
+    return (remain_len <= (word32)tx_len &&
+            1 + (word32)vbi_len + remain_len <= (word32)tx_len) ? 1 : 0;
+}
+
 /* Allocate a new entry holding a deep copy of topic + payload (+ props if
  * src_props is non-NULL). Returns NULL on allocation failure (caller
  * decides whether that means drop or close). Fields are zero-initialized;
@@ -1916,6 +2199,9 @@ static BrokerOutPub* BrokerOutPub_Alloc(const char* topic,
 {
     BrokerOutPub* e;
     size_t topic_len;
+#ifdef WOLFMQTT_V5
+    const MqttProp* prop;
+#endif
 
     if (topic == NULL) {
         return NULL;
@@ -1954,8 +2240,18 @@ static BrokerOutPub* BrokerOutPub_Alloc(const char* topic,
             BrokerOutPub_Free(e);
             return NULL;
         }
+        /* MQTT 5.0 section 3.3.2.3.3: the copy expires this long after it
+         * was queued. */
+        for (prop = e->props; prop != NULL; prop = prop->next) {
+            if (prop->type == MQTT_PROP_MSG_EXPIRY_INTERVAL) {
+                e->has_expiry = 1;
+                e->expiry_sec = prop->data_int;
+                break;
+            }
+        }
     }
 #endif
+    e->enq_time = WOLFMQTT_BROKER_GET_TIME_S();
     return e;
 }
 
@@ -1999,6 +2295,68 @@ static void BrokerClient_FreeOutQueue(BrokerClient* bc)
     bc->out_q_pending_len = 0;
 }
 
+/* Unlink cur (preceded by prev) from bc's out_q, drop any persisted copy and
+ * free it. Returns the entry that followed cur. */
+static BrokerOutPub* BrokerClient_OutQRemove(BrokerClient* bc,
+    BrokerOutPub* prev, BrokerOutPub* cur)
+{
+    BrokerOutPub* next = cur->next;
+
+    if (prev == NULL) {
+        bc->out_q_head = next;
+    }
+    else {
+        prev->next = next;
+    }
+    if (bc->out_q_tail == cur) {
+        bc->out_q_tail = prev;
+    }
+    bc->out_q_count--;
+#ifdef WOLFMQTT_BROKER_PERSIST
+    /* If this entry was previously shadow-written (orphan path), drop the
+     * disk record now so a future restart cannot replay it. Idempotent for
+     * entries that were never persisted (QoS 0, or not-yet-orphaned). */
+    if (cur->qos > MQTT_QOS_0 && BROKER_STR_VALID(bc->client_id)) {
+        (void)BrokerPersist_DelOutPub(bc->broker, bc->client_id,
+            cur->packet_id);
+    }
+#endif
+    BrokerOutPub_Free(cur);
+    return next;
+}
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+static void BrokerOrphan_ReconcileSent(MqttBroker* broker,
+    const char* client_id, BrokerOutPub* sent);
+#endif
+
+/* A write can service this client's close callback before returning - the
+ * WebSocket transport runs lws_service inline - which hands the queue to the
+ * Session carrier. The walked entries came from bc->out_q_head, so an empty
+ * head while one is still held means the carrier owns them now. onWire says
+ * whether any of this packet reached the subscriber, since the markers the
+ * drain would have set below are skipped once the entry is gone. Returns
+ * non-zero when the drain must stop and leave them to it. */
+static int BrokerClient_OutQueueMoved(BrokerClient* bc, BrokerOutPub* sent,
+    int onWire, int enc_len)
+{
+    if (bc->out_q_head != NULL) {
+        return 0;
+    }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    if (onWire) {
+        BrokerOrphan_ReconcileSent(bc->broker, bc->client_id, sent);
+    }
+#else
+    (void)sent;
+    (void)onWire;
+#endif
+    bc->out_q_pending_len = 0;
+    BROKER_FORCE_ZERO(bc->tx_buf, enc_len);
+    return 1;
+}
+
+
 /* Send as many QUEUED entries from out_q as the inflight cap allows.
  *
  * Ordering: walks from out_q_head, never reorders. Already-sent entries
@@ -2032,6 +2390,10 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
     while (cur != NULL) {
         MqttPublish out_pub;
         int enc_rc;
+        WOLFMQTT_BROKER_TIME_T now;
+    #ifdef WOLFMQTT_V5
+        MqttProp* prop;
+    #endif
 
         if (cur->state != BROKER_OUTQ_QUEUED) {
 #if WOLFMQTT_MAX_QOS >= 2
@@ -2059,6 +2421,11 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
                         return MQTT_CODE_ERROR_SYSTEM;
                     }
                     wr_rc = MqttPacket_Write(&bc->client, bc->tx_buf, rel_rc);
+                    if (BrokerClient_OutQueueMoved(bc, cur,
+                            wr_rc == rel_rc || bc->client.write.pos > 0,
+                            rel_rc)) {
+                        return sent;
+                    }
                     if (wr_rc == MQTT_CODE_CONTINUE) {
                         bc->out_q_pending_len = rel_rc;
                         return wr_rc;
@@ -2078,6 +2445,25 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
             prev = cur;
             cur = cur->next;
             continue;
+        }
+        /* Expiry applies until onward delivery starts; a deferred write or a
+         * DUP retransmission reuses the interval it was first sent with. */
+        if (cur->has_expiry && bc->out_q_pending_len == 0 &&
+                !cur->retransmit_dup && !cur->partial_send) {
+            now = WOLFMQTT_BROKER_GET_TIME_S();
+            if (BrokerOutPub_Expired(cur, now)) {
+                /* [MQTT-3.3.2-5] Delete the expired copy */
+                WBLOG_DBG(bc->broker,
+                    "broker: drain dropped expired PUBLISH sock=%d topic=%s",
+                    (int)bc->sock, BrokerLog_Sanitize(cur->topic));
+                cur = BrokerClient_OutQRemove(bc, prev, cur);
+                continue;
+            }
+            if (now > cur->enq_time) {
+                /* Keep the same deadline, measured from now */
+                cur->expiry_sec -= (word32)(now - cur->enq_time);
+                cur->enq_time = now;
+            }
         }
         if (cur->qos > MQTT_QOS_0 && bc->out_q_inflight >= effective_cap) {
             /* Cap reached. Stop here - cannot send anything behind it
@@ -2100,10 +2486,22 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
     #ifdef WOLFMQTT_V5
         out_pub.protocol_level = cur->protocol_level;
         out_pub.props = cur->props;
+        /* [MQTT-3.3.2-6] Send the interval remaining after the wait */
+        for (prop = cur->props; prop != NULL; prop = prop->next) {
+            if (prop->type == MQTT_PROP_MSG_EXPIRY_INTERVAL) {
+                prop->data_int = cur->expiry_sec;
+                break;
+            }
+        }
     #endif
 
         enc_rc = MqttEncode_Publish(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc),
                     &out_pub, 0);
+        /* A payload clamped to tx_buf leaves Remaining Length declaring bytes
+         * the frame does not carry [MQTT 3.1.1 section 2.2.3]. */
+        if (enc_rc > 0 && out_pub.buffer_pos != cur->payload_len) {
+            enc_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+        }
         if (enc_rc <= 0) {
             if (bc->out_q_pending_len != 0) {
                 return (enc_rc < 0) ? enc_rc : MQTT_CODE_ERROR_SYSTEM;
@@ -2116,33 +2514,7 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
             BROKER_FORCE_ZERO(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc));
             /* Drop just this entry and continue. Encoding failure for
              * a single message is not fatal to the connection. */
-            if (prev == NULL) {
-                bc->out_q_head = cur->next;
-            }
-            else {
-                prev->next = cur->next;
-            }
-            if (bc->out_q_tail == cur) {
-                bc->out_q_tail = prev;
-            }
-            bc->out_q_count--;
-            {
-                BrokerOutPub* free_me = cur;
-                cur = cur->next;
-            #ifdef WOLFMQTT_BROKER_PERSIST
-                /* If this entry was previously shadow-written (orphan
-                 * path), drop the disk record now so a future restart
-                 * cannot replay an undeliverable message. Idempotent
-                 * for entries that were never persisted (QoS 0, or
-                 * not-yet-orphaned). */
-                if (free_me->qos > MQTT_QOS_0 &&
-                        BROKER_STR_VALID(bc->client_id)) {
-                    (void)BrokerPersist_DelOutPub(bc->broker,
-                        bc->client_id, free_me->packet_id);
-                }
-            #endif
-                BrokerOutPub_Free(free_me);
-            }
+            cur = BrokerClient_OutQRemove(bc, prev, cur);
             continue;
         }
         if (bc->out_q_pending_len != 0 &&
@@ -2152,12 +2524,20 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
         {
             int wr_rc;
             wr_rc = MqttPacket_Write(&bc->client, bc->tx_buf, enc_rc);
+            if (BrokerClient_OutQueueMoved(bc, cur,
+                    wr_rc == enc_rc || bc->client.write.pos > 0,
+                    enc_rc)) {
+                return sent;
+            }
             /* Scrub the forwarded PUBLISH (which may carry a replayed will or
              * an application payload) once the buffer is idle. Skip only the
              * MQTT_CODE_CONTINUE case, where a non-blocking or TLS-async send
              * still references bc->tx_buf. */
             if (wr_rc == MQTT_CODE_CONTINUE) {
                 bc->out_q_pending_len = enc_rc;
+                if (cur->qos == MQTT_QOS_0 && bc->client.write.pos > 0) {
+                    cur->partial_send = 1;
+                }
                 if (cur->qos > MQTT_QOS_0 && bc->client.write.pos > 0) {
                     /* This PUBLISH has been attempted on the current
                      * connection. If the partial write later fails and the
@@ -2171,6 +2551,9 @@ static int BrokerClient_DrainOutQueue(BrokerClient* bc)
             bc->out_q_pending_len = 0;
             BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
             if (wr_rc != enc_rc) {
+                if (cur->qos == MQTT_QOS_0 && bc->client.write.pos > 0) {
+                    cur->partial_send = 1;
+                }
                 /* Socket dropped (EPIPE/ECONNRESET/etc). Leave this
                  * entry in QUEUED state, do not advance, do not bump
                  * inflight. The broker's read path will detect the
@@ -2345,6 +2728,14 @@ static void BrokerClient_OnPubAck(BrokerClient* bc, word16 packet_id)
             (int)bc->sock, (unsigned)packet_id);
         return;
     }
+    /* A PUBACK completes only a QoS 1 exchange. Leave a QoS 2 entry awaiting
+     * its PUBREC so the identifier is not released early [MQTT-2.3.1-3]. */
+    if (e->qos != MQTT_QOS_1) {
+        WBLOG_DBG(bc->broker,
+            "broker: PUBACK for QoS %d PUBLISH sock=%d packet_id=%u",
+            (int)e->qos, (int)bc->sock, (unsigned)packet_id);
+        return;
+    }
     BrokerClient_UnlinkOutPub(bc, prev, e);
 #ifdef WOLFMQTT_BROKER_PERSIST
     /* Defense in depth: in normal flow the orphan-reclaim path already
@@ -2361,10 +2752,11 @@ static void BrokerClient_OnPubAck(BrokerClient* bc, word16 packet_id)
 
 #if WOLFMQTT_MAX_QOS >= 2
 /* PUBREC from subscriber - advance the QoS 2 entry to PUBREL_SENT.
- * Returns 1 if a matching entry was found (so the caller knows whether
- * the PUBREL we send is correlated to a real outbound message), 0
- * otherwise. The wire response is still sent in both cases to remain
- * idempotent for buggy peers. */
+ * Returns 1 if a matching QoS 2 entry in PUBLISH_SENT state was advanced;
+ * 0 if no entry matches (spurious PUBREC), in which case the caller still
+ * answers with PUBREL; -1 if the matching entry is a QoS 1 delivery (a
+ * Protocol Error), in which case the caller sends no PUBREL and treats it
+ * as fatal. */
 static int BrokerClient_OnPubRec(BrokerClient* bc, word16 packet_id)
 {
     BrokerOutPub* prev = NULL;
@@ -2451,6 +2843,21 @@ static void BrokerClient_OnPubComp(BrokerClient* bc, word16 packet_id)
 #endif /* WOLFMQTT_MAX_QOS >= 2 */
 #endif /* !WOLFMQTT_STATIC_MEMORY */
 
+#if defined(WOLFMQTT_BROKER_WILL) && defined(WOLFMQTT_V5) && \
+    !defined(WOLFMQTT_STATIC_MEMORY)
+/* Release a pending-Will record reserved at CONNECT and not used. */
+static void BrokerClient_FreeWillRsv(BrokerClient* bc)
+{
+    if (bc->will_rsv != NULL) {
+        if (bc->will_rsv->client_id != NULL) {
+            WOLFMQTT_FREE(bc->will_rsv->client_id);
+        }
+        WOLFMQTT_FREE(bc->will_rsv);
+        bc->will_rsv = NULL;
+    }
+}
+#endif
+
 static void BrokerClient_Free(BrokerClient* bc)
 {
     if (bc == NULL) {
@@ -2513,6 +2920,13 @@ static void BrokerClient_Free(BrokerClient* bc)
         BROKER_FORCE_ZERO(bc->will_payload, bc->will_payload_len);
         WOLFMQTT_FREE(bc->will_payload);
     }
+#ifdef WOLFMQTT_V5
+    if (bc->will_props) {
+        BROKER_FORCE_ZERO(bc->will_props, bc->will_props_len);
+        WOLFMQTT_FREE(bc->will_props);
+    }
+    BrokerClient_FreeWillRsv(bc);
+#endif
 #endif
     if (bc->tx_buf) {
         BROKER_FORCE_ZERO(bc->tx_buf, bc->tx_buf_len);
@@ -2550,9 +2964,14 @@ static BrokerClient* BrokerClient_Add(MqttBroker* broker,
         bc->in_use = 1;
     }
 #else
-    bc = (BrokerClient*)WOLFMQTT_MALLOC(sizeof(BrokerClient));
-    if (bc == NULL) {
+    if (BrokerClient_AtCapacity(broker)) {
         rc = MQTT_CODE_ERROR_MEMORY;
+    }
+    if (rc == MQTT_CODE_SUCCESS) {
+        bc = (BrokerClient*)WOLFMQTT_MALLOC(sizeof(BrokerClient));
+        if (bc == NULL) {
+            rc = MQTT_CODE_ERROR_MEMORY;
+        }
     }
     if (rc == MQTT_CODE_SUCCESS) {
         XMEMSET(bc, 0, sizeof(*bc));
@@ -2624,6 +3043,8 @@ static BrokerClient* BrokerClient_Add(MqttBroker* broker,
 #endif
     }
     else if (bc != NULL) {
+        /* The caller closes the rejected socket */
+        bc->sock = BROKER_SOCKET_INVALID;
         BrokerClient_Free(bc);
         bc = NULL;
     }
@@ -2741,6 +3162,24 @@ static void BrokerStaticOrphan_RemoveAt(BrokerStaticOrphanSession* orphan,
         sizeof(orphan->out_q[0]));
 }
 
+/* MQTT 5.0 section 3.3.2.3.3: has an unsent copy's Message Expiry Interval
+ * passed? Same rule as BrokerOutPub_Expired: time is in whole seconds, so an
+ * explicit zero interval has passed only once a second has. */
+static int BrokerStaticOutPub_Expired(const BrokerStaticOutPub* entry,
+    WOLFMQTT_BROKER_TIME_T now)
+{
+    WOLFMQTT_BROKER_TIME_T elapsed;
+
+    if (entry->was_sent || !entry->has_expiry || now < entry->enq_time) {
+        return 0;
+    }
+    elapsed = now - entry->enq_time;
+    if (entry->expiry_sec == 0) {
+        return (elapsed > 0) ? 1 : 0;
+    }
+    return (elapsed > entry->expiry_sec) ? 1 : 0;
+}
+
 static void BrokerStaticOrphan_RemoveExpiredQueued(
     BrokerStaticOrphanSession* orphan, WOLFMQTT_BROKER_TIME_T now)
 {
@@ -2751,10 +3190,8 @@ static void BrokerStaticOrphan_RemoveExpiredQueued(
     }
     while (i < orphan->out_q_count) {
         BrokerStaticOutPub* entry = &orphan->out_q[i];
-        if (entry->state == BROKER_OUTQ_QUEUED && !entry->was_sent &&
-                entry->has_expiry &&
-                now >= entry->enq_time &&
-                now - entry->enq_time >= entry->expiry_sec) {
+        if (entry->state == BROKER_OUTQ_QUEUED &&
+                BrokerStaticOutPub_Expired(entry, now)) {
             BrokerStaticOrphan_RemoveAt(orphan, i);
         }
         else {
@@ -2823,9 +3260,13 @@ static int BrokerStaticOrphan_IsExpired(BrokerStaticOrphanSession* orphan,
     if (orphan == NULL || !orphan->in_use) {
         return 0;
     }
+    /* [MQTT-3.1.2-23] Whole-second clock: an interval has passed for certain
+     * only one tick after it would by the clock, so compare with >. A zero
+     * interval ends the Session at once. */
     return orphan->session_expiry_sec != 0xFFFFFFFFu &&
         now >= orphan->orphan_since &&
-        now - orphan->orphan_since >= orphan->session_expiry_sec;
+        (orphan->session_expiry_sec == 0 ||
+         now - orphan->orphan_since > orphan->session_expiry_sec);
 }
 
 static int BrokerStaticOrphan_HasLiveClient(MqttBroker* broker,
@@ -2920,21 +3361,20 @@ static BrokerStaticOrphanSession* BrokerStaticOrphan_Take(MqttBroker* broker,
     return free_slot;
 }
 
-static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
-    BrokerStaticOrphanSession* orphan, const char* topic, const byte* payload,
-    word32 payload_len, MqttQoS qos, byte retain, word16 packet_id
+/* Copy one QoS 1/2 delivery into a fixed queue entry: topic, the encoded
+ * Properties followed by the payload, and the Message Expiry Interval so it
+ * can be reduced by the time the entry waits [MQTT-3.3.2-6]. The packet
+ * identifier is left to the caller. */
+static int BrokerStaticOutPub_Fill(BrokerStaticOutPub* entry,
+    const char* topic, const byte* payload, word32 payload_len, MqttQoS qos,
+    byte retain
 #ifdef WOLFMQTT_V5
     , MqttProp* props
 #endif
-    )
+    , WOLFMQTT_BROKER_TIME_T now)
 {
-    BrokerStaticOutPub* entry;
     size_t topic_len;
-    word16 candidate_id;
     word32 wire_len;
-    int i;
-    int id_in_use;
-    WOLFMQTT_BROKER_TIME_T now;
 #ifdef WOLFMQTT_V5
     int rc;
     int prop_len = 0;
@@ -2942,9 +3382,8 @@ static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
 #endif
 
     topic_len = BROKER_STR_VALID(topic) ? XSTRLEN(topic) : 0;
-    if (broker == NULL || orphan == NULL || !orphan->in_use ||
-            topic_len == 0 ||
-            qos == MQTT_QOS_0 || topic_len >= BROKER_MAX_TOPIC_LEN ||
+    if (entry == NULL || topic_len == 0 || qos == MQTT_QOS_0 ||
+            topic_len >= BROKER_MAX_TOPIC_LEN ||
             (payload_len > 0 && payload == NULL)) {
         return MQTT_CODE_ERROR_BAD_ARG;
     }
@@ -2977,13 +3416,6 @@ static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
         return MQTT_CODE_ERROR_OUT_OF_BUFFER;
     }
 
-    now = WOLFMQTT_BROKER_GET_TIME_S();
-    BrokerStaticOrphan_RemoveExpiredQueued(orphan, now);
-    if (orphan->out_q_count >= BROKER_MAX_STATIC_OFFLINE_MSGS_PER_SUB) {
-        return MQTT_CODE_ERROR_OUT_OF_BUFFER;
-    }
-
-    entry = &orphan->out_q[orphan->out_q_count];
     XMEMSET(entry, 0, sizeof(*entry));
     XMEMCPY(entry->topic, topic, topic_len + 1);
 #ifdef WOLFMQTT_V5
@@ -3013,6 +3445,45 @@ static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
     entry->payload_len = payload_len;
     entry->qos = qos;
     entry->retain = retain;
+    entry->enq_time = now;
+    return MQTT_CODE_SUCCESS;
+}
+
+static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
+    BrokerStaticOrphanSession* orphan, const char* topic, const byte* payload,
+    word32 payload_len, MqttQoS qos, byte retain, word16 packet_id
+#ifdef WOLFMQTT_V5
+    , MqttProp* props
+#endif
+    )
+{
+    BrokerStaticOutPub* entry;
+    word16 candidate_id;
+    int i;
+    int id_in_use;
+    int rc;
+    WOLFMQTT_BROKER_TIME_T now;
+
+    if (broker == NULL || orphan == NULL || !orphan->in_use) {
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+
+    now = WOLFMQTT_BROKER_GET_TIME_S();
+    BrokerStaticOrphan_RemoveExpiredQueued(orphan, now);
+    if (orphan->out_q_count >= BROKER_MAX_STATIC_OFFLINE_MSGS_PER_SUB) {
+        return MQTT_CODE_ERROR_OUT_OF_BUFFER;
+    }
+
+    entry = &orphan->out_q[orphan->out_q_count];
+    rc = BrokerStaticOutPub_Fill(entry, topic, payload, payload_len, qos,
+        retain
+#ifdef WOLFMQTT_V5
+        , props
+#endif
+        , now);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
     candidate_id = packet_id;
     do {
         if (candidate_id == 0) {
@@ -3034,7 +3505,6 @@ static int BrokerStaticOrphan_Enqueue(MqttBroker* broker,
         }
     } while (id_in_use);
     entry->packet_id = candidate_id;
-    entry->enq_time = now;
     orphan->out_q_count++;
     return MQTT_CODE_SUCCESS;
 }
@@ -3115,6 +3585,106 @@ static int BrokerStaticClient_TransportActive(const BrokerClient* bc)
     return bc->sock != BROKER_SOCKET_INVALID;
 }
 
+/* Encode a queued entry as a PUBLISH for bc into bc->tx_buf. The Message
+ * Expiry Interval goes out reduced by the time the entry waited, or, on a DUP
+ * retransmission, as first sent [MQTT-4.3.3-7]. Returns the encoded length,
+ * or a negative code (logged) when the entry cannot be sent. */
+static int BrokerStaticOutPub_Encode(MqttBroker* broker, BrokerClient* bc,
+    const BrokerStaticOutPub* entry, WOLFMQTT_BROKER_TIME_T now
+#ifdef WOLFMQTT_V5
+    , byte* wire_has_expiry, word32* wire_expiry_sec
+#endif
+    )
+{
+    MqttPublish pub;
+    int enc_rc;
+#ifdef WOLFMQTT_V5
+    int prop_rc = 0;
+    MqttProp* expiry_prop;
+
+    *wire_has_expiry = 0;
+    *wire_expiry_sec = 0;
+#endif
+
+    XMEMSET(&pub, 0, sizeof(pub));
+    pub.topic_name = (char*)entry->topic;
+    pub.qos = entry->qos;
+    pub.packet_id = entry->packet_id;
+    pub.retain = entry->retain;
+    pub.duplicate = entry->duplicate;
+    pub.buffer = (byte*)&entry->data[
+#ifdef WOLFMQTT_V5
+        entry->prop_len
+#else
+        0
+#endif
+        ];
+    pub.total_len = entry->payload_len;
+    pub.buffer_len = entry->payload_len;
+#ifdef WOLFMQTT_V5
+    pub.protocol_level = bc->protocol_level;
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+            entry->prop_len > 0) {
+        prop_rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &pub.props,
+            (byte*)entry->data, entry->prop_len, entry->prop_len);
+        if (prop_rc < 0 || (word32)prop_rc != entry->prop_len) {
+            if (pub.props != NULL) {
+                (void)MqttProps_Free(pub.props);
+            }
+            WBLOG_ERR(broker,
+                "broker: static queued property decode failed "
+                "sock=%d rc=%d", (int)bc->sock, prop_rc);
+            return (prop_rc < 0) ? prop_rc : MQTT_CODE_ERROR_PROPERTY;
+        }
+        expiry_prop = pub.props;
+        while (expiry_prop != NULL &&
+                expiry_prop->type != MQTT_PROP_MSG_EXPIRY_INTERVAL) {
+            expiry_prop = expiry_prop->next;
+        }
+        if (expiry_prop != NULL) {
+            *wire_has_expiry = 1;
+            if (entry->was_sent) {
+                /* A DUP retransmission continues the original delivery;
+                 * reuse the interval sent when onward delivery started
+                 * rather than extending or reapplying expiry
+                 * [MQTT-4.3.3-7]. */
+                expiry_prop->data_int = entry->expiry_sec;
+            }
+            else if (now >= entry->enq_time) {
+                expiry_prop->data_int = entry->expiry_sec -
+                    (word32)(now - entry->enq_time);
+            }
+            *wire_expiry_sec = expiry_prop->data_int;
+        }
+    }
+#else
+    (void)now;
+#endif
+    enc_rc = MqttEncode_Publish(bc->tx_buf,
+        BROKER_CLIENT_TX_SZ(bc), &pub, 0);
+#ifdef WOLFMQTT_V5
+    if (pub.props != NULL) {
+        (void)MqttProps_Free(pub.props);
+        pub.props = NULL;
+    }
+#endif
+    if (enc_rc <= 0) {
+        WBLOG_ERR(broker,
+            "broker: static queued publish encode failed sock=%d rc=%d",
+            (int)bc->sock, enc_rc);
+        BROKER_FORCE_ZERO(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc));
+        return (enc_rc < 0) ? enc_rc : MQTT_CODE_ERROR_OUT_OF_BUFFER;
+    }
+    if (pub.buffer_pos != pub.total_len) {
+        WBLOG_ERR(broker,
+            "broker: static queued publish exceeds tx buffer sock=%d",
+            (int)bc->sock);
+        BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
+        return MQTT_CODE_ERROR_OUT_OF_BUFFER;
+    }
+    return enc_rc;
+}
+
 static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
 {
     BrokerStaticOrphanSession* orphan;
@@ -3176,12 +3746,10 @@ static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
 
     while (orphan->out_q_count > 0) {
         BrokerStaticOutPub* entry = NULL;
-        MqttPublish pub;
         int enc_rc;
         int wr_rc;
         int i;
 #ifdef WOLFMQTT_V5
-        int prop_rc = 0;
         byte wire_has_expiry = 0;
         word32 wire_expiry_sec = 0;
 #endif
@@ -3198,9 +3766,7 @@ static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
             break;
         }
         now = WOLFMQTT_BROKER_GET_TIME_S();
-        if (!entry->was_sent && entry->has_expiry &&
-                now >= entry->enq_time &&
-                now - entry->enq_time >= entry->expiry_sec) {
+        if (BrokerStaticOutPub_Expired(entry, now)) {
             BrokerStaticOrphan_RemoveAt(orphan, i);
             continue;
         }
@@ -3212,81 +3778,12 @@ static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
             break;
         }
 
-        XMEMSET(&pub, 0, sizeof(pub));
-        pub.topic_name = entry->topic;
-        pub.qos = entry->qos;
-        pub.packet_id = entry->packet_id;
-        pub.retain = entry->retain;
-        pub.duplicate = entry->duplicate;
-        pub.buffer = &entry->data[
+        enc_rc = BrokerStaticOutPub_Encode(broker, bc, entry, now
 #ifdef WOLFMQTT_V5
-            entry->prop_len
-#else
-            0
+            , &wire_has_expiry, &wire_expiry_sec
 #endif
-            ];
-        pub.total_len = entry->payload_len;
-        pub.buffer_len = entry->payload_len;
-#ifdef WOLFMQTT_V5
-        pub.protocol_level = bc->protocol_level;
-        if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
-                entry->prop_len > 0) {
-            MqttProp* expiry_prop;
-            prop_rc = MqttDecode_Props(MQTT_PACKET_TYPE_PUBLISH, &pub.props,
-                entry->data, entry->prop_len, entry->prop_len);
-            if (prop_rc < 0 || (word32)prop_rc != entry->prop_len) {
-                if (pub.props != NULL) {
-                    (void)MqttProps_Free(pub.props);
-                }
-                WBLOG_ERR(broker,
-                    "broker: static orphan property decode failed "
-                    "sock=%d rc=%d", (int)bc->sock, prop_rc);
-                BrokerStaticOrphan_RemoveAt(orphan, i);
-                continue;
-            }
-            expiry_prop = pub.props;
-            while (expiry_prop != NULL &&
-                    expiry_prop->type != MQTT_PROP_MSG_EXPIRY_INTERVAL) {
-                expiry_prop = expiry_prop->next;
-            }
-            if (expiry_prop != NULL) {
-                wire_has_expiry = 1;
-                if (entry->was_sent) {
-                    /* A DUP retransmission continues the original delivery;
-                     * reuse the interval sent when onward delivery started
-                     * rather than extending or reapplying expiry
-                     * [MQTT-4.3.3-7]. */
-                    expiry_prop->data_int = entry->expiry_sec;
-                }
-                else if (now >= entry->enq_time) {
-                    expiry_prop->data_int = entry->expiry_sec -
-                        (word32)(now - entry->enq_time);
-                }
-                wire_expiry_sec = expiry_prop->data_int;
-            }
-        }
-#endif
-        enc_rc = MqttEncode_Publish(bc->tx_buf,
-            BROKER_CLIENT_TX_SZ(bc), &pub, 0);
-#ifdef WOLFMQTT_V5
-        if (pub.props != NULL) {
-            (void)MqttProps_Free(pub.props);
-            pub.props = NULL;
-        }
-#endif
+            );
         if (enc_rc <= 0) {
-            WBLOG_ERR(broker,
-                "broker: static orphan drain encode failed sock=%d rc=%d",
-                (int)bc->sock, enc_rc);
-            BROKER_FORCE_ZERO(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc));
-            BrokerStaticOrphan_RemoveAt(orphan, i);
-            continue;
-        }
-        if (pub.buffer_pos != pub.total_len) {
-            WBLOG_ERR(broker,
-                "broker: static orphan publish exceeds tx buffer sock=%d",
-                (int)bc->sock);
-            BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
             BrokerStaticOrphan_RemoveAt(orphan, i);
             continue;
         }
@@ -3297,8 +3794,10 @@ static void BrokerStaticOrphan_Drain(MqttBroker* broker, BrokerClient* bc)
             /* Static memory has no connection-owned staging buffer. Any
              * incomplete frame is abandoned and replayed with DUP after the
              * connection is orphaned; retaining it on this socket or
-             * scrubbing a TLS WANT_WRITE buffer would corrupt the stream. */
+             * scrubbing a TLS WANT_WRITE buffer would corrupt the stream.
+             * Once the connection is closed the frame can be scrubbed. */
             BrokerStaticClient_Close(broker, bc);
+            BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
             return;
         }
         BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
@@ -3456,6 +3955,83 @@ static BrokerOrphanSession* BrokerOrphan_Find(MqttBroker* broker,
     return NULL;
 }
 
+/* Persistent Sessions held by ClientIds other than client_id: saved offline
+ * Sessions plus established connections whose Session outlives them. A
+ * Session client_id already holds is excluded, since resuming or taking it
+ * over does not add one. */
+static int BrokerSession_CountOthers(MqttBroker* broker,
+    const char* client_id)
+{
+    BrokerOrphanSession* o;
+    BrokerClient* c;
+    int count = 0;
+
+    for (o = broker->orphan_sessions; o != NULL; o = o->next) {
+        if (o->client_id != NULL && XSTRCMP(o->client_id, client_id) != 0) {
+            count++;
+        }
+    }
+    for (c = broker->clients; c != NULL; c = c->next) {
+        if (c->session_established && c->session_expiry_sec != 0 &&
+                BROKER_STR_VALID(c->client_id) &&
+                XSTRCMP(c->client_id, client_id) != 0) {
+            count++;
+        }
+    }
+    return count;
+}
+
+/* Account for a write that reached the subscriber, whole or in part, after the
+ * hand-off moved the queue here. A QoS 0 entry is spent either way - MQTT 3.1.1
+ * section 4.3.1 allows no retry - so retire it rather than let the resume send
+ * it again. A QoS > 0 entry is still unacknowledged and stays, but its resume
+ * copy is a re-delivery and needs DUP [MQTT-3.3.1-1]. Found by walking the
+ * carrier, so an entry the hand-off dropped on its way in is simply absent. */
+static void BrokerOrphan_ReconcileSent(MqttBroker* broker,
+    const char* client_id, BrokerOutPub* sent)
+{
+    BrokerOrphanSession* o;
+    BrokerOutPub* prev = NULL;
+    BrokerOutPub* cur;
+
+    if (sent == NULL || !BROKER_STR_VALID(client_id)) {
+        return;
+    }
+    o = BrokerOrphan_Find(broker, client_id);
+    if (o == NULL) {
+        return;
+    }
+    for (cur = o->out_q_head; cur != NULL; prev = cur, cur = cur->next) {
+        if (cur != sent) {
+            continue;
+        }
+        if (cur->qos != MQTT_QOS_0) {
+            cur->retransmit_dup = 1;
+        #ifdef WOLFMQTT_BROKER_PERSIST
+            /* BrokerOrphan_Take shadow-wrote this entry before the write
+             * returned, so the stored copy still says it was never sent. */
+            (void)BrokerPersist_PutOutPub(broker, client_id, cur);
+        #endif
+            return;
+        }
+        if (prev == NULL) {
+            o->out_q_head = cur->next;
+        }
+        else {
+            prev->next = cur->next;
+        }
+        if (o->out_q_tail == cur) {
+            o->out_q_tail = prev;
+        }
+        o->out_q_count--;
+        WBLOG_DBG(broker,
+            "broker: retiring delivered qos0 topic=%s client_id=%s",
+            BrokerLog_Sanitize(cur->topic), BrokerLog_Sanitize(client_id));
+        BrokerOutPub_Free(cur);
+        return;
+    }
+}
+
 /* Free everything an orphan owns (queue entries + client_id) but do
  * NOT unlink from broker->orphan_sessions; the caller does that. */
 static void BrokerOrphan_FreeContents(BrokerOrphanSession* o)
@@ -3583,6 +4159,8 @@ WOLFMQTT_LOCAL void BrokerOrphan_DropFull(MqttBroker* broker,
                     WOLFMQTT_FREE(sp->filter);
                 }
                 if (sp->client_id) {
+                    BROKER_FORCE_ZERO(sp->client_id,
+                        XSTRLEN(sp->client_id) + 1);
                     WOLFMQTT_FREE(sp->client_id);
                 }
                 WOLFMQTT_FREE(sp);
@@ -3595,6 +4173,68 @@ WOLFMQTT_LOCAL void BrokerOrphan_DropFull(MqttBroker* broker,
         }
     }
     BrokerOrphan_Remove(broker, o);
+}
+
+/* MQTT 3.1.1 section 4.3.1: QoS 0 is not retried after a PUBLISH has
+ * started on a connection. The marker belongs to the queue entry, so a
+ * later direct write cannot hide it or implicate a different entry. */
+static void BrokerClient_DropPartialQos0(MqttBroker* broker, BrokerClient* bc)
+{
+    BrokerOutPub* cur = bc->out_q_head;
+    BrokerOutPub* prev = NULL;
+
+    while (cur != NULL) {
+        if (cur->qos == MQTT_QOS_0 && cur->partial_send) {
+            if (prev == NULL) {
+                bc->out_q_head = cur->next;
+            }
+            else {
+                prev->next = cur->next;
+            }
+            if (bc->out_q_tail == cur) {
+                bc->out_q_tail = prev;
+            }
+            bc->out_q_count--;
+            WBLOG_INFO(broker,
+                "broker: drop partial QoS0 client_id=%s",
+                BrokerLog_Sanitize(bc->client_id));
+            BrokerOutPub_Free(cur);
+            break;
+        }
+        prev = cur;
+        cur = cur->next;
+    }
+}
+
+/* [MQTT-4.4.0-1] Resume unacknowledged deliveries with their Packet
+ * Identifiers. PUBREL remains in flight while it awaits PUBCOMP. */
+static void BrokerClient_ResumeOutQueue(MqttBroker* broker, BrokerClient* bc)
+{
+    BrokerOutPub* e;
+    int retx = 0;
+
+    bc->out_q_inflight = 0;
+    for (e = bc->out_q_head; e != NULL; e = e->next) {
+#ifdef WOLFMQTT_V5
+        e->protocol_level = bc->protocol_level;
+#endif
+        if (e->state == BROKER_OUTQ_PUBLISH_SENT) {
+            e->state = BROKER_OUTQ_QUEUED;
+            e->retransmit_dup = 1;
+            retx++;
+        }
+#if WOLFMQTT_MAX_QOS >= 2
+        else if (e->state == BROKER_OUTQ_PUBREL_SENT) {
+            e->retransmit_dup = 1;
+            bc->out_q_inflight++;
+        }
+#endif
+    }
+    if (retx > 0) {
+        WBLOG_INFO(broker,
+            "broker: session resume queued retransmit=%d client_id=%s",
+            retx, BrokerLog_Sanitize(bc->client_id));
+    }
 }
 
 /* Allocate or recycle an orphan slot, then transfer the persistent
@@ -3626,7 +4266,8 @@ static BrokerOrphanSession* BrokerOrphan_Take(MqttBroker* broker,
     #endif
     }
 
-    /* Cap check; evict oldest if at limit. */
+    /* Backstop only: BrokerHandle_Connect refuses a new persistent Session at
+     * BROKER_MAX_PERSIST_SESSIONS, so the cap is not normally reached here. */
     while (broker->orphan_session_count >= BROKER_MAX_PERSIST_SESSIONS) {
         if (!BrokerOrphan_EvictOldest(broker)) {
             break;
@@ -3656,38 +4297,9 @@ static BrokerOrphanSession* BrokerOrphan_Take(MqttBroker* broker,
      * the Session and section 4.3.1 forbids a retry. Drop it here rather than
      * let it follow the orphan and be delivered a second time after reconnect.
      *
-     * client.write.pos is the offset into the entry the drain was writing,
-     * which is the first one still in BROKER_OUTQ_QUEUED - not necessarily
-     * out_q_head. BrokerClient_DrainOutQueue walks past entries in
-     * PUBLISH_SENT / PUBREL_SENT (QoS > 0 awaiting an acknowledgement), and
-     * those stay linked ahead of it. */
-    if (bc->client.write.pos > 0) {
-        BrokerOutPub* partial = bc->out_q_head;
-        BrokerOutPub* partial_prev = NULL;
-
-        while (partial != NULL && partial->state != BROKER_OUTQ_QUEUED) {
-            partial_prev = partial;
-            partial = partial->next;
-        }
-        if (partial != NULL && partial->qos == MQTT_QOS_0) {
-            if (partial_prev == NULL) {
-                bc->out_q_head = partial->next;
-            }
-            else {
-                partial_prev->next = partial->next;
-            }
-            if (bc->out_q_tail == partial) {
-                bc->out_q_tail = partial_prev;
-            }
-            bc->out_q_count--;
-            WBLOG_DBG(broker,
-                "broker: dropping partially sent qos0 topic=%s client_id=%s",
-                BrokerLog_Sanitize(partial->topic),
-                BrokerLog_Sanitize(bc->client_id));
-            BrokerOutPub_Free(partial);
-            bc->client.write.pos = 0;
-        }
-    }
+     * The per-entry marker is set by BrokerClient_DrainOutQueue. Shared
+     * client.write.pos may instead belong to a direct broker response. */
+    BrokerClient_DropPartialQos0(broker, bc);
 
     /* Move out_q ownership. bc->out_q_* must be cleared so
      * BrokerClient_FreeOutQueue (called from BrokerClient_Free)
@@ -3767,9 +4379,6 @@ static int BrokerOrphan_Reclaim(MqttBroker* broker, BrokerClient* new_bc)
     o->out_q_tail = NULL;
     o->out_q_count = 0;
     o->out_q_inflight = 0;
-    if (new_bc->session_expiry_sec == 0xFFFFFFFFu) {
-        new_bc->session_expiry_sec = o->session_expiry_sec;
-    }
 #if WOLFMQTT_MAX_QOS >= 2
     /* Move QoS 2 dedup state back before any new PUBLISH is processed. */
     new_bc->qos2_pending       = o->qos2_pending;
@@ -3777,39 +4386,7 @@ static int BrokerOrphan_Reclaim(MqttBroker* broker, BrokerClient* new_bc)
     o->qos2_pending       = NULL;
     o->qos2_pending_count = 0;
 #endif
-    /* MQTT-4.4.0-1: any message that was previously in-flight on the old
-     * session is re-sent on resume. PUBLISH_SENT -> QUEUED with
-     * retransmit_dup so the drain re-sends the PUBLISH with DUP=1.
-     * PUBREL_SENT stays PUBREL_SENT but is also flagged retransmit_dup so
-     * the drain re-sends a fresh PUBREL (same packet_id; PUBREL carries no
-     * DUP flag) - the subscriber will not re-send PUBREC, so the broker
-     * must drive the PUBREL/PUBCOMP completion itself. */
-    {
-        BrokerOutPub* e = new_bc->out_q_head;
-        int retx = 0;
-        while (e != NULL) {
-            if (e->state == BROKER_OUTQ_PUBLISH_SENT) {
-                e->state = BROKER_OUTQ_QUEUED;
-                e->retransmit_dup = 1;
-                retx++;
-            }
-            else if (e->state == BROKER_OUTQ_PUBREL_SENT) {
-                /* Still in flight by definition - the prior session was
-                 * awaiting PUBCOMP. Restore the inflight count (zeroed
-                 * above) so the Receive Maximum / BROKER_MAX_INFLIGHT_PER_SUB
-                 * cap stays accurate, and flag it so the drain re-sends the
-                 * PUBREL on resume. */
-                e->retransmit_dup = 1;
-                new_bc->out_q_inflight++;
-            }
-            e = e->next;
-        }
-        if (retx > 0) {
-            WBLOG_INFO(broker,
-                "broker: orphan reclaim queued retransmit=%d client_id=%s",
-                retx, BrokerLog_Sanitize(new_bc->client_id));
-        }
-    }
+    BrokerClient_ResumeOutQueue(broker, new_bc);
     WBLOG_INFO(broker,
         "broker: orphan reclaimed client_id=%s queued=%d",
         BrokerLog_Sanitize(new_bc->client_id), new_bc->out_q_count);
@@ -3823,8 +4400,10 @@ static int BrokerOrphan_Reclaim(MqttBroker* broker, BrokerClient* new_bc)
 /* Enqueue a fan-out target onto an orphan session's queue. Called from
  * BrokerHandle_Publish when sub->client is NULL but an orphan with the
  * matching client_id exists. QoS 0 is dropped per spec; only persistent
- * messages live in the offline queue. */
-static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
+ * messages live in the offline queue. Returns MQTT_CODE_ERROR_MEMORY when
+ * the message copy cannot be allocated, MQTT_CODE_ERROR_OUT_OF_BUFFER when it
+ * is too large to deliver, otherwise MQTT_CODE_SUCCESS. */
+static int BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
     const char* topic, const byte* payload, word32 payload_len,
     MqttQoS qos, byte retain
 #ifdef WOLFMQTT_V5
@@ -3835,7 +4414,21 @@ static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
     BrokerOutPub* e;
     if (broker == NULL || o == NULL || topic == NULL ||
             qos == MQTT_QOS_0) {
-        return;
+        return MQTT_CODE_SUCCESS;
+    }
+    /* A copy too large for the transmit buffer of the client that resumes
+     * this Session could never be delivered. Refuse it before evicting an
+     * older message to make room. */
+    if (!BrokerOutPub_FitsTx(topic, payload_len, qos, o->protocol_level
+        #ifdef WOLFMQTT_V5
+            , src_props
+        #endif
+            , BROKER_TX_BUF_SZ)) {
+        WBLOG_ERR(broker,
+            "broker: orphan enqueue too large client_id=%s",
+            BrokerLog_Sanitize(
+                BROKER_STR_VALID(o->client_id) ? o->client_id : "(null)"));
+        return MQTT_CODE_ERROR_OUT_OF_BUFFER;
     }
     /* Drop-oldest eviction when the per-session offline queue is full. */
     while (o->out_q_count >= BROKER_MAX_OFFLINE_MSGS_PER_SUB) {
@@ -3876,7 +4469,7 @@ static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
             "broker: orphan enqueue alloc failed client_id=%s",
             BrokerLog_Sanitize(
                 BROKER_STR_VALID(o->client_id) ? o->client_id : "(null)"));
-        return;
+        return MQTT_CODE_ERROR_MEMORY;
     }
     e->qos = qos;
     e->packet_id = BrokerNextPacketIdForQueue(broker, o->out_q_head);
@@ -3886,7 +4479,7 @@ static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
             BrokerLog_Sanitize(
                 BROKER_STR_VALID(o->client_id) ? o->client_id : "(null)"));
         BrokerOutPub_Free(e);
-        return;
+        return MQTT_CODE_SUCCESS;
     }
     e->retain = retain;
     e->state = BROKER_OUTQ_QUEUED;
@@ -3900,7 +4493,7 @@ static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
             BrokerLog_Sanitize(
                 BROKER_STR_VALID(o->client_id) ? o->client_id : "(null)"));
         BrokerOutPub_Free(e);
-        return;
+        return MQTT_CODE_SUCCESS;
     }
     else {
         e->enqueue_seq = o->out_q_tail->enqueue_seq + 1;
@@ -3923,6 +4516,7 @@ static void BrokerOrphan_Enqueue(MqttBroker* broker, BrokerOrphanSession* o,
         BrokerLog_Sanitize(
             BROKER_STR_VALID(o->client_id) ? o->client_id : "(null)"),
         BrokerLog_Sanitize(topic), (int)qos, o->out_q_count);
+    return MQTT_CODE_SUCCESS;
 }
 
 /* Free every orphan (used by MqttBroker_Free and by wipe paths). */
@@ -3960,10 +4554,13 @@ static void BrokerOrphan_ExpireSweep(MqttBroker* broker)
             /* Compare in WOLFMQTT_BROKER_TIME_T (may be wider than word32)
              * rather than narrowing the elapsed delta down to compare
              * against session_expiry_sec. */
+            /* [MQTT-3.1.2-23] On the whole-second clock the interval has
+             * passed for certain only once the elapsed count exceeds it. */
             if (cur->session_expiry_sec != 0xFFFFFFFFu &&
                     now >= cur->orphan_since &&
-                    (now - cur->orphan_since) >=
-                        (WOLFMQTT_BROKER_TIME_T)cur->session_expiry_sec) {
+                    (cur->session_expiry_sec == 0 ||
+                     (now - cur->orphan_since) >
+                        (WOLFMQTT_BROKER_TIME_T)cur->session_expiry_sec)) {
                 WBLOG_INFO(broker,
                     "broker: orphan session expired client_id=%s",
                     BrokerLog_Sanitize(BROKER_STR_VALID(cur->client_id)
@@ -4127,6 +4724,8 @@ static void BrokerSubs_RemoveClient(MqttBroker* broker, BrokerClient* bc)
                 WOLFMQTT_FREE(cur->filter);
             }
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
@@ -4141,7 +4740,7 @@ static void BrokerSubs_RemoveClient(MqttBroker* broker, BrokerClient* bc)
     bc->sub_count = 0;
 
 #ifdef WOLFMQTT_BROKER_PERSIST
-    if (bc != NULL && bc->session_established &&
+    if (bc->session_established &&
             bc->session_expiry_sec == 0 &&
             BROKER_STR_VALID(bc->client_id)) {
         (void)BrokerPersist_DelSubs(broker, bc->client_id);
@@ -4204,6 +4803,7 @@ static int BrokerClients_StillLinked(const MqttBroker* broker,
 typedef struct BrokerFanoutTarget {
     BrokerClient* client;
     MqttQoS       qos;      /* already narrowed against the subscription */
+    byte          retain;   /* RETAIN to forward (Retain As Published) */
 } BrokerFanoutTarget;
 
 /* Destinations a fan-out can hold without allocating. Sized for the common
@@ -4235,7 +4835,7 @@ static void BrokerFanout_Init(BrokerFanoutList* fl, BrokerFanoutTarget* stack,
 }
 
 static void BrokerFanout_Add(BrokerFanoutList* fl, BrokerClient* client,
-    MqttQoS qos)
+    MqttQoS qos, byte retain)
 {
     if (fl->truncated) {
         return;
@@ -4259,6 +4859,7 @@ static void BrokerFanout_Add(BrokerFanoutList* fl, BrokerClient* client,
     }
     fl->items[fl->count].client = client;
     fl->items[fl->count].qos = qos;
+    fl->items[fl->count].retain = retain;
     fl->count++;
 }
 
@@ -4274,8 +4875,54 @@ static void BrokerFanout_Free(BrokerFanoutList* fl)
 }
 #endif
 
+#ifdef WOLFMQTT_V5
+/* [MQTT-3.8.3-3] No Local: never forward an Application Message to a
+ * subscription owned by the ClientID that published it. */
+static int BrokerSub_NoLocalSkip(const BrokerSub* sub, const BrokerClient* pub)
+{
+    if ((sub->options & MQTT_SUBSCRIBE_NO_LOCAL) == 0 || pub == NULL) {
+        return 0;
+    }
+    if (sub->client == pub) {
+        return 1;
+    }
+    return (BROKER_STR_VALID(sub->client_id) &&
+            BROKER_STR_VALID(pub->client_id) &&
+            XSTRCMP(sub->client_id, pub->client_id) == 0);
+}
+
+/* [MQTT-3.8.3-3] No Local by the publishing ClientID alone, for a Will
+ * whose connection may already be gone. */
+static int BrokerSub_NoLocalSkipId(const BrokerSub* sub, const char* pub_id)
+{
+    return ((sub->options & MQTT_SUBSCRIBE_NO_LOCAL) != 0 &&
+            pub_id != NULL && pub_id[0] != '\0' &&
+            BROKER_STR_VALID(sub->client_id) &&
+            XSTRCMP(sub->client_id, pub_id) == 0);
+}
+
+/* Marks a queued delivery's RETAIN as coming from Retain As Published, as
+ * opposed to a retained message sent for a new subscription. Only RETAIN
+ * != 0 reaches the wire; the mark lets a v3.1.1 resume of the Session drop
+ * it (see BrokerSession_DropV5Options). */
+#define BROKER_RETAIN_FROM_RAP 0x02
+
+/* [MQTT-3.3.1-12] / [MQTT-3.3.1-13] RETAIN on a forwarded PUBLISH is 0 unless
+ * the subscription set Retain As Published. */
+static byte BrokerSub_FwdRetain(const BrokerSub* sub, byte retain)
+{
+    return ((sub->options & MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED) != 0 &&
+            retain != 0) ? (byte)(1 | BROKER_RETAIN_FROM_RAP) : 0;
+}
+#else
+/* v3.1.1 has no subscription options: forward everything with RETAIN 0. */
+#define BrokerSub_NoLocalSkip(sub, pub) 0
+#define BrokerSub_NoLocalSkipId(sub, pub_id) 0
+#define BrokerSub_FwdRetain(sub, retain) ((byte)0)
+#endif
+
 static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
-    const char* filter, word16 filter_len, MqttQoS qos)
+    const char* filter, word16 filter_len, MqttQoS qos, byte options)
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
     int i;
@@ -4292,6 +4939,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
             (word16)XSTRLEN(broker->subs[i].filter) == filter_len &&
             XMEMCMP(broker->subs[i].filter, filter, filter_len) == 0) {
             broker->subs[i].qos = qos;
+            broker->subs[i].options = options;
             WBLOG_INFO(broker, "broker: sub update sock=%d filter=%s qos=%d",
                 (int)bc->sock, BrokerLog_Sanitize(broker->subs[i].filter), qos);
             return MQTT_CODE_SUCCESS;
@@ -4303,6 +4951,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
             (word16)XSTRLEN(cur->filter) == filter_len &&
             XMEMCMP(cur->filter, filter, filter_len) == 0) {
             cur->qos = qos;
+            cur->options = options;
             WBLOG_INFO(broker, "broker: sub update sock=%d filter=%s qos=%d",
                 (int)bc->sock, BrokerLog_Sanitize(cur->filter), qos);
             return MQTT_CODE_SUCCESS;
@@ -4361,6 +5010,7 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
     if (rc == MQTT_CODE_SUCCESS) {
         sub->client = bc;
         sub->qos = qos;
+        sub->options = options;
         /* Store client_id for session persistence */
 #ifdef WOLFMQTT_STATIC_MEMORY
         if (BROKER_STR_VALID(bc->client_id)) {
@@ -4408,7 +5058,11 @@ static int BrokerSubs_Add(MqttBroker* broker, BrokerClient* bc,
     return rc;
 }
 
-static void BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
+/* Remove the subscription owned by 'bc' whose Topic Filter matches exactly.
+ * Returns 1 if a matching subscription was found and removed, 0 if this
+ * client had no matching subscription. Note this is a boolean result, not
+ * the MQTT_CODE_SUCCESS(0) / negative-error convention used elsewhere. */
+static int BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
     const char* filter, word16 filter_len)
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
@@ -4431,7 +5085,7 @@ static void BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
             if (bc->sub_count > 0) {
                 bc->sub_count--;
             }
-            return;
+            return 1;
         }
     }
 #else
@@ -4453,6 +5107,8 @@ static void BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
             BROKER_FORCE_ZERO(cur->filter, XSTRLEN(cur->filter) + 1);
             WOLFMQTT_FREE(cur->filter);
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
@@ -4460,12 +5116,13 @@ static void BrokerSubs_Remove(MqttBroker* broker, BrokerClient* bc,
             if (bc->sub_count > 0) {
                 bc->sub_count--;
             }
-            return;
+            return 1;
         }
         prev = cur;
         cur = next;
     }
 #endif
+    return 0;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -4569,6 +5226,171 @@ static word16 BrokerStaticOutId_Take(MqttBroker* broker, BrokerClient* bc,
     } while (candidate != first);
 
     return 0;
+}
+
+/* Live delivery queue for a connected Session without a persistent carrier.
+ * Once the publisher has been acknowledged the message is part of every
+ * matching Session [MQTT-4.5.0-1], so a delivery the in-flight window cannot
+ * take yet waits here, in order, instead of being dropped. */
+#define BROKER_STATIC_LIVE_SEND   0
+#define BROKER_STATIC_LIVE_QUEUED 1
+#define BROKER_STATIC_LIVE_FULL   2
+
+/* May another QoS 1/2 PUBLISH be sent to bc now? Bounded by the identifier
+ * table and by the v5 Receive Maximum [MQTT-3.3.4-9]. */
+static int BrokerStaticLive_WindowOpen(const BrokerClient* bc)
+{
+    int i;
+    int n = 0;
+
+    for (i = 0; i < BROKER_MAX_INFLIGHT_PER_SUB; i++) {
+        if (bc->out_inflight[i].packet_id != 0) {
+            n++;
+        }
+    }
+    if (n >= BROKER_MAX_INFLIGHT_PER_SUB) {
+        return 0;
+    }
+    if (bc->static_client_receive_max != 0 &&
+            n >= (int)bc->static_client_receive_max) {
+        return 0;
+    }
+    return 1;
+}
+
+static void BrokerStaticLive_RemoveAt(BrokerClient* bc, int index)
+{
+    int i;
+
+    if (index < 0 || index >= bc->live_q_count) {
+        return;
+    }
+    for (i = index; i + 1 < bc->live_q_count; i++) {
+        bc->live_q[i] = bc->live_q[i + 1];
+    }
+    bc->live_q_count--;
+    BROKER_FORCE_ZERO(&bc->live_q[bc->live_q_count], sizeof(bc->live_q[0]));
+}
+
+/* MQTT 5.0 section 3.3.2.3.3: a waiting copy whose Message Expiry Interval
+ * has passed is not delivered. */
+static void BrokerStaticLive_RemoveExpired(BrokerClient* bc,
+    WOLFMQTT_BROKER_TIME_T now)
+{
+    int i = 0;
+
+    while (i < bc->live_q_count) {
+        if (BrokerStaticOutPub_Expired(&bc->live_q[i], now)) {
+            BrokerStaticLive_RemoveAt(bc, i);
+        }
+        else {
+            i++;
+        }
+    }
+}
+
+/* Decide how a delivery to connected bc goes out. Returns
+ * BROKER_STATIC_LIVE_SEND with *packet_id set (0 for QoS 0) when it may be
+ * written now, BROKER_STATIC_LIVE_QUEUED when it was kept for the drain,
+ * BROKER_STATIC_LIVE_FULL when the queue has no free entry, or a negative
+ * code when this message cannot be held, such as one larger than an entry. */
+static int BrokerStaticLive_Admit(MqttBroker* broker, BrokerClient* bc,
+    const char* topic, const byte* payload, word32 payload_len, MqttQoS qos,
+    byte retain
+#ifdef WOLFMQTT_V5
+    , MqttProp* props
+#endif
+    , word16* packet_id)
+{
+    WOLFMQTT_BROKER_TIME_T now;
+    int rc;
+
+    *packet_id = 0;
+    if (qos == MQTT_QOS_0) {
+        return BROKER_STATIC_LIVE_SEND;
+    }
+    now = WOLFMQTT_BROKER_GET_TIME_S();
+    BrokerStaticLive_RemoveExpired(bc, now);
+    /* Anything already waiting goes first to keep the delivery order
+     * [MQTT-4.6.0-6]. */
+    if (bc->live_q_count == 0 && BrokerStaticLive_WindowOpen(bc)) {
+        *packet_id = BrokerStaticOutId_Take(broker, bc, qos);
+        if (*packet_id != 0) {
+            return BROKER_STATIC_LIVE_SEND;
+        }
+    }
+    if (bc->live_q_count >= BROKER_MAX_STATIC_LIVE_MSGS) {
+        return BROKER_STATIC_LIVE_FULL;
+    }
+    rc = BrokerStaticOutPub_Fill(&bc->live_q[bc->live_q_count], topic,
+        payload, payload_len, qos, retain
+#ifdef WOLFMQTT_V5
+        , props
+#endif
+        , now);
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    bc->live_q_count++;
+    return BROKER_STATIC_LIVE_QUEUED;
+}
+
+/* Send waiting deliveries while the in-flight window has room. */
+static void BrokerStaticLive_Drain(MqttBroker* broker, BrokerClient* bc)
+{
+    BrokerStaticOutPub* entry;
+    WOLFMQTT_BROKER_TIME_T now;
+    int enc_rc;
+    int wr_rc;
+    MqttQoS qos;
+#ifdef WOLFMQTT_V5
+    byte wire_has_expiry;
+    word32 wire_expiry_sec;
+#endif
+
+    while (bc->live_q_count > 0) {
+        if (!bc->connected || !BrokerStaticClient_TransportActive(bc) ||
+                bc->client.write.pos != 0) {
+            return;
+        }
+        entry = &bc->live_q[0];
+        now = WOLFMQTT_BROKER_GET_TIME_S();
+        if (BrokerStaticOutPub_Expired(entry, now)) {
+            BrokerStaticLive_RemoveAt(bc, 0);
+            continue;
+        }
+        if (!BrokerStaticLive_WindowOpen(bc)) {
+            return;
+        }
+        qos = entry->qos;
+        entry->packet_id = BrokerStaticOutId_Take(broker, bc, qos);
+        if (entry->packet_id == 0) {
+            return;
+        }
+        enc_rc = BrokerStaticOutPub_Encode(broker, bc, entry, now
+#ifdef WOLFMQTT_V5
+            , &wire_has_expiry, &wire_expiry_sec
+#endif
+            );
+        if (enc_rc <= 0) {
+            /* Never reached the wire, so no acknowledgement will free the
+             * identifier [MQTT-2.3.1-3]. */
+            BrokerStaticOutId_Release(bc, entry->packet_id, qos);
+            BrokerStaticLive_RemoveAt(bc, 0);
+            continue;
+        }
+        BrokerStaticLive_RemoveAt(bc, 0);
+        wr_rc = BrokerClient_WriteDirect(bc, enc_rc);
+        if (wr_rc != enc_rc) {
+            /* Same as the direct fan-out: a short write ends the connection,
+             * and with it this non-persistent Session. */
+            BrokerStaticClient_Close(broker, bc);
+        }
+        BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
+        if (wr_rc != enc_rc) {
+            return;
+        }
+    }
 }
 #else
 static int BrokerPacketIdInQueue(const BrokerOutPub* out_q, word16 packet_id)
@@ -4711,6 +5533,8 @@ static void BrokerSubs_RemoveByClientId(MqttBroker* broker,
                 WOLFMQTT_FREE(cur->filter);
             }
             if (cur->client_id) {
+                BROKER_FORCE_ZERO(cur->client_id,
+                    XSTRLEN(cur->client_id) + 1);
                 WOLFMQTT_FREE(cur->client_id);
             }
             WOLFMQTT_FREE(cur);
@@ -4787,6 +5611,74 @@ static int BrokerSubs_ReassociateClient(MqttBroker* broker,
     return count;
 }
 
+#ifdef WOLFMQTT_V5
+/* A v3.1.1 (or 3.1) CONNECT resumed a Session that may have been created
+ * under v5. Those protocols have no subscription options, and RETAIN must
+ * be 0 on a PUBLISH forwarded for an established subscription
+ * [MQTT-3.3.1-9]: clear No Local and Retain As Published from the resumed
+ * subscriptions, and drop a Retain As Published RETAIN from deliveries
+ * queued under them. A retained message queued for a new subscription keeps
+ * its RETAIN [MQTT-3.3.1-8]. */
+static void BrokerSession_DropV5Options(MqttBroker* broker, BrokerClient* bc)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+    BrokerStaticOrphanSession* orphan;
+#else
+    BrokerSub* s;
+    BrokerOutPub* e;
+#endif
+    int changed = 0;
+
+#ifdef WOLFMQTT_STATIC_MEMORY
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        BrokerSub* s = &broker->subs[i];
+        if (s->in_use && s->client == bc && s->options != 0) {
+            s->options = 0;
+            changed = 1;
+        }
+    }
+    orphan = BrokerStaticOrphan_Find(broker, bc->client_id);
+    if (orphan != NULL) {
+        for (i = 0; i < orphan->out_q_count; i++) {
+            if ((orphan->out_q[i].retain & BROKER_RETAIN_FROM_RAP) != 0) {
+                orphan->out_q[i].retain = 0;
+            }
+        }
+    }
+#else
+    for (s = broker->subs; s != NULL; s = s->next) {
+        if (s->client == bc && s->options != 0) {
+            s->options = 0;
+            changed = 1;
+        }
+    }
+    for (e = bc->out_q_head; e != NULL; e = e->next) {
+        if ((e->retain & BROKER_RETAIN_FROM_RAP) != 0) {
+            e->retain = 0;
+        #ifdef WOLFMQTT_BROKER_PERSIST
+            /* The stored copy is kept until the delivery's terminal
+             * acknowledgement. Rewrite it so a restart cannot restore the
+             * marker and send RETAIN through a subscription whose Retain As
+             * Published is now 0 [MQTT-3.3.1-12]. */
+            if (e->qos > MQTT_QOS_0 && BROKER_STR_VALID(bc->client_id)) {
+                (void)BrokerPersist_PutOutPub(broker, bc->client_id, e);
+            }
+        #endif
+        }
+    }
+#endif
+#ifdef WOLFMQTT_BROKER_PERSIST
+    if (changed && bc->session_expiry_sec != 0 &&
+            BROKER_STR_VALID(bc->client_id)) {
+        (void)BrokerPersist_PutSubs(broker, bc->client_id);
+    }
+#else
+    (void)changed;
+#endif
+}
+#endif /* WOLFMQTT_V5 */
+
 /* -------------------------------------------------------------------------- */
 /* Retained message management                                                 */
 /* -------------------------------------------------------------------------- */
@@ -4808,6 +5700,23 @@ static void BrokerRetained_PersistExpired(MqttBroker* broker,
         do { (void)(b); (void)(t); } while (0)
 #endif
 
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Release a dynamic retained message's Properties copy (none before v5). */
+static void BrokerRetained_FreeProps(BrokerRetainedMsg* msg)
+{
+#ifdef WOLFMQTT_V5
+    if (msg->props != NULL) {
+        BROKER_FORCE_ZERO(msg->props, msg->props_len);
+        WOLFMQTT_FREE(msg->props);
+        msg->props = NULL;
+    }
+    msg->props_len = 0;
+#else
+    (void)msg;
+#endif
+}
+#endif
+
 /* Free retained messages whose v5 Message Expiry Interval has elapsed so they
  * stop occupying a slot / the retained_count cap. Delivery also reaps expired
  * entries, but a publisher can hit the cap with only-expired entries before any
@@ -4823,7 +5732,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
          * clock step reads as "not expired" instead of wrapping huge. */
         if (rm->in_use && rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec) {
+            (now - rm->store_time) > rm->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(rm->topic));
             BrokerRetained_PersistExpired(broker, rm->topic);
@@ -4843,7 +5752,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
         BrokerRetainedMsg* next = cur->next;
         if (cur->expiry_sec > 0 &&
             now >= cur->store_time &&
-            (now - cur->store_time) >= cur->expiry_sec) {
+            (now - cur->store_time) > cur->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(cur->topic));
             BrokerRetained_PersistExpired(broker, cur->topic);
@@ -4861,6 +5770,7 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
                 BROKER_FORCE_ZERO(cur->payload, cur->payload_len);
                 WOLFMQTT_FREE(cur->payload);
             }
+            BrokerRetained_FreeProps(cur);
             WOLFMQTT_FREE(cur);
             if (broker->retained_count > 0) {
                 broker->retained_count--;
@@ -4874,8 +5784,25 @@ static void BrokerRetained_ReapExpired(MqttBroker* broker,
 #endif
 }
 
+#ifdef WOLFMQTT_STATIC_MEMORY
+static void BrokerRetained_Delete(MqttBroker* broker, const char* topic);
+#endif
+#ifdef WOLFMQTT_V5
+static int BrokerProps_EncodeForward(const MqttProp* props, byte* buf,
+    int skip_expiry);
+static int BrokerWill_DecodeProps(const byte* buf, word16 len,
+    MqttProp* nodes, int max_nodes);
+#ifdef WOLFMQTT_STATIC_MEMORY
+static int BrokerWill_CountProps(const MqttProp* props);
+#endif
+#endif
+
 static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
-    const byte* payload, word32 payload_len, MqttQoS qos, word32 expiry_sec)
+    const byte* payload, word32 payload_len, MqttQoS qos, word32 expiry_sec
+#ifdef WOLFMQTT_V5
+    , const MqttProp* props
+#endif
+    )
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
     int i;
@@ -4886,10 +5813,39 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
 #endif
     BrokerRetainedMsg* msg = NULL;
     int rc = MQTT_CODE_SUCCESS;
+#ifdef WOLFMQTT_V5
+    int props_len = 0;
+#ifndef WOLFMQTT_STATIC_MEMORY
+    byte* new_props = NULL;
+#endif
+#endif
 
     if (broker == NULL || topic == NULL) {
         return MQTT_CODE_ERROR_BAD_ARG;
     }
+
+#ifdef WOLFMQTT_V5
+    /* MQTT 5.0 section 1.2: the Properties are part of the retained
+     * Application Message and go out with it on every later delivery. */
+    props_len = BrokerProps_EncodeForward(props, NULL, 1);
+    if (props_len < 0 || props_len > 0xFFFF) {
+        return (props_len < 0) ? props_len :
+            MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+  #ifdef WOLFMQTT_STATIC_MEMORY
+    if (props_len > BROKER_MAX_WILL_PROPS_LEN ||
+            BrokerWill_CountProps(props) > BROKER_WILL_PROPS_STACK_ENTRIES) {
+        /* Retaining is best-effort; keeping the message without its
+         * Properties would forward a different one later. This message
+         * still replaces the one before it [MQTT-3.3.1-5], so that one must
+         * not be served in its place. */
+        WBLOG_ERR(broker, "broker: retained properties too large (max %d) "
+            "topic=%s", BROKER_MAX_WILL_PROPS_LEN, BrokerLog_Sanitize(topic));
+        BrokerRetained_Delete(broker, topic);
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+  #endif
+#endif
 
     /* Drop expired entries first so they do not hold the cap against a new
      * retained message. */
@@ -4925,6 +5881,11 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
             rc = MQTT_CODE_ERROR_OUT_OF_BUFFER;
         }
         else if (payload_len > BROKER_MAX_PAYLOAD_LEN) {
+            /* This message still replaces the one before it
+             * [MQTT-3.3.1-5], so that one must not be served in its place. */
+            WBLOG_ERR(broker, "broker: retained payload too large (max %d) "
+                "topic=%s", BROKER_MAX_PAYLOAD_LEN, BrokerLog_Sanitize(topic));
+            BrokerRetained_Delete(broker, topic);
             rc = MQTT_CODE_ERROR_OUT_OF_BUFFER;
         }
         if (rc == MQTT_CODE_SUCCESS) {
@@ -4936,6 +5897,12 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
                 XMEMCPY(msg->payload, payload, payload_len);
             }
             msg->payload_len = payload_len;
+        #ifdef WOLFMQTT_V5
+            if (props_len > 0) {
+                (void)BrokerProps_EncodeForward(props, msg->props, 1);
+            }
+            msg->props_len = (word16)props_len;
+        #endif
         }
     }
 #else
@@ -4991,12 +5958,36 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
             XMEMCPY(new_payload, payload, payload_len);
         }
     }
+#ifdef WOLFMQTT_V5
+    if (rc == MQTT_CODE_SUCCESS && props_len > 0) {
+        new_props = (byte*)WOLFMQTT_MALLOC((size_t)props_len);
+        if (new_props == NULL) {
+            rc = MQTT_CODE_ERROR_MEMORY;
+        }
+        else {
+            (void)BrokerProps_EncodeForward(props, new_props, 1);
+        }
+    }
+    if (rc != MQTT_CODE_SUCCESS && new_payload != NULL) {
+        BROKER_FORCE_ZERO(new_payload, payload_len);
+        WOLFMQTT_FREE(new_payload);
+        new_payload = NULL;
+    }
+#endif
     if (rc == MQTT_CODE_SUCCESS) {
         if (!is_new && msg->payload != NULL) {
             WOLFMQTT_FREE(msg->payload);
         }
         msg->payload = new_payload;
         msg->payload_len = payload_len;
+    #ifdef WOLFMQTT_V5
+        if (!is_new && msg->props != NULL) {
+            BROKER_FORCE_ZERO(msg->props, msg->props_len);
+            WOLFMQTT_FREE(msg->props);
+        }
+        msg->props = new_props;
+        msg->props_len = (word16)props_len;
+    #endif
         if (is_new) {
             msg->next = broker->retained;
             broker->retained = msg;
@@ -5005,6 +5996,7 @@ static int BrokerRetained_Store(MqttBroker* broker, const char* topic,
     }
     else if (is_new && msg != NULL) {
         if (msg->topic) {
+            BROKER_FORCE_ZERO(msg->topic, XSTRLEN(msg->topic) + 1);
             WOLFMQTT_FREE(msg->topic);
         }
         WOLFMQTT_FREE(msg);
@@ -5078,6 +6070,7 @@ static void BrokerRetained_Delete(MqttBroker* broker, const char* topic)
                 BROKER_FORCE_ZERO(cur->payload, cur->payload_len);
                 WOLFMQTT_FREE(cur->payload);
             }
+            BrokerRetained_FreeProps(cur);
             WOLFMQTT_FREE(cur);
             if (broker->retained_count > 0) {
                 broker->retained_count--;
@@ -5122,6 +6115,7 @@ static void BrokerRetained_FreeAll(MqttBroker* broker)
             BROKER_FORCE_ZERO(cur->payload, cur->payload_len);
             WOLFMQTT_FREE(cur->payload);
         }
+        BrokerRetained_FreeProps(cur);
         WOLFMQTT_FREE(cur);
         cur = next;
     }
@@ -5131,13 +6125,230 @@ static void BrokerRetained_FreeAll(MqttBroker* broker)
 }
 #endif /* WOLFMQTT_BROKER_RETAINED */
 
-/* Forward declaration - used by retained delivery, will publish, and PUBLISH handler */
-static int BrokerTopicMatch(const char* filter, const char* topic);
 
 /* -------------------------------------------------------------------------- */
 /* LWT (Last Will and Testament) helpers                                       */
 /* -------------------------------------------------------------------------- */
+#if defined(WOLFMQTT_V5) && \
+    (defined(WOLFMQTT_BROKER_WILL) || defined(WOLFMQTT_BROKER_RETAINED))
+/* Will Properties carried onto the Will PUBLISH. The Will Delay Interval only
+ * schedules it (MQTT 5.0 section 3.1.3.2). */
+static int BrokerWill_IsPublishProp(const MqttProp* prop)
+{
+    return (prop->type == MQTT_PROP_PAYLOAD_FORMAT_IND ||
+            prop->type == MQTT_PROP_MSG_EXPIRY_INTERVAL ||
+            prop->type == MQTT_PROP_CONTENT_TYPE ||
+            prop->type == MQTT_PROP_RESP_TOPIC ||
+            prop->type == MQTT_PROP_CORRELATION_DATA ||
+            prop->type == MQTT_PROP_USER_PROP);
+}
+
+/* Encode the properties a PUBLISH forwards to subscribers (MQTT 5.0 section
+ * 3.3.2.3), keeping their order [MQTT-3.1.3-10], into buf, or only size them
+ * when buf is NULL; skip_expiry leaves out the Message Expiry Interval.
+ * Returns the encoded length or a negative error. */
+static int BrokerProps_EncodeForward(const MqttProp* props, byte* buf,
+    int skip_expiry)
+{
+    MqttProp one;
+    int len = 0;
+    int rc = 0;
+
+    for (; props != NULL && rc >= 0; props = props->next) {
+        if (BrokerWill_IsPublishProp(props) && !(skip_expiry &&
+                props->type == MQTT_PROP_MSG_EXPIRY_INTERVAL)) {
+            one = *props;
+            one.next = NULL;
+            rc = MqttEncode_Props(MQTT_PACKET_TYPE_PUBLISH, &one,
+                (buf != NULL) ? &buf[len] : NULL);
+            if (rc >= 0) {
+                len += rc;
+            }
+        }
+    }
+    if (rc >= 0 && len > 0xFFFF) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+    return (rc < 0) ? rc : len;
+}
+
 #ifdef WOLFMQTT_BROKER_WILL
+/* The publishable Will Properties, see BrokerProps_EncodeForward. */
+static int BrokerWill_EncodeProps(const MqttProp* props, byte* buf)
+{
+    return BrokerProps_EncodeForward(props, buf, 0);
+}
+#endif
+
+#ifdef WOLFMQTT_STATIC_MEMORY
+/* Number of publishable Will Properties in props. */
+static int BrokerWill_CountProps(const MqttProp* props)
+{
+    int count = 0;
+
+    for (; props != NULL; props = props->next) {
+        if (BrokerWill_IsPublishProp(props)) {
+            count++;
+        }
+    }
+    return count;
+}
+#endif
+
+/* Take one 2-byte-length-prefixed field (MQTT 5.0 section 1.5.4/1.5.6) from
+ * buf at *pos. */
+static int BrokerWill_TakeField(const byte* buf, word16 len, word16* pos,
+    const byte** data, word16* data_len)
+{
+    if (len - *pos < 2) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    *data_len = (word16)(((word16)buf[*pos] << 8) | buf[*pos + 1]);
+    *pos = (word16)(*pos + 2);
+    if (len - *pos < *data_len) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    *data = &buf[*pos];
+    *pos = (word16)(*pos + *data_len);
+    return 0;
+}
+
+/* Rebuild Will Properties written by BrokerWill_EncodeProps as a list in
+ * nodes, without the shared property pool, so a Will can always be published
+ * with them. String and binary values point into buf, which must outlive the
+ * list. With nodes NULL the properties are only counted. Returns the count
+ * or a negative error. */
+static int BrokerWill_DecodeProps(const byte* buf, word16 len,
+    MqttProp* nodes, int max_nodes)
+{
+    MqttProp* prop = NULL;
+    const byte* data;
+    word16 data_len;
+    word16 pos = 0;
+    byte id;
+    int count = 0;
+    int rc = 0;
+
+    while (rc == 0 && pos < len) {
+        id = buf[pos++];
+        if (nodes != NULL) {
+            if (count >= max_nodes) {
+                rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+                break;
+            }
+            prop = &nodes[count];
+            XMEMSET(prop, 0, sizeof(*prop));
+            prop->type = (MqttPropertyType)id;
+            if (count > 0) {
+                nodes[count - 1].next = prop;
+            }
+        }
+        switch (id) {
+            case MQTT_PROP_PAYLOAD_FORMAT_IND:
+                if (len - pos < 1) {
+                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                    break;
+                }
+                if (prop != NULL) {
+                    prop->data_byte = buf[pos];
+                }
+                pos++;
+                break;
+            case MQTT_PROP_MSG_EXPIRY_INTERVAL:
+                if (len - pos < 4) {
+                    rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                    break;
+                }
+                if (prop != NULL) {
+                    prop->data_int = ((word32)buf[pos] << 24) |
+                        ((word32)buf[pos + 1] << 16) |
+                        ((word32)buf[pos + 2] << 8) | (word32)buf[pos + 3];
+                }
+                pos = (word16)(pos + 4);
+                break;
+            case MQTT_PROP_CONTENT_TYPE:
+            case MQTT_PROP_RESP_TOPIC:
+                rc = BrokerWill_TakeField(buf, len, &pos, &data, &data_len);
+                if (rc == 0 && prop != NULL) {
+                    /* The encoder only reads through these pointers. */
+                    prop->data_str.str = (char*)data;
+                    prop->data_str.len = data_len;
+                }
+                break;
+            case MQTT_PROP_CORRELATION_DATA:
+                rc = BrokerWill_TakeField(buf, len, &pos, &data, &data_len);
+                if (rc == 0 && prop != NULL) {
+                    prop->data_bin.data = (byte*)data;
+                    prop->data_bin.len = data_len;
+                }
+                break;
+            case MQTT_PROP_USER_PROP:
+                rc = BrokerWill_TakeField(buf, len, &pos, &data, &data_len);
+                if (rc == 0 && prop != NULL) {
+                    prop->data_str.str = (char*)data;
+                    prop->data_str.len = data_len;
+                }
+                if (rc == 0) {
+                    rc = BrokerWill_TakeField(buf, len, &pos, &data,
+                        &data_len);
+                }
+                if (rc == 0 && prop != NULL) {
+                    prop->data_str2.str = (char*)data;
+                    prop->data_str2.len = data_len;
+                }
+                break;
+            default:
+                /* Only publishable Will Properties are ever stored. */
+                rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                break;
+        }
+        if (rc == 0) {
+            count++;
+        }
+    }
+    return (rc < 0) ? rc : count;
+}
+#endif /* WOLFMQTT_V5 && (WILL || RETAINED) */
+
+#ifdef WOLFMQTT_BROKER_WILL
+#ifdef WOLFMQTT_V5
+/* Keep the publishable Will Properties until the Will is published. */
+static int BrokerClient_StoreWillProps(BrokerClient* bc,
+    const MqttProp* props)
+{
+    int len;
+    int rc = MQTT_CODE_SUCCESS;
+
+    len = BrokerWill_EncodeProps(props, NULL);
+    if (len < 0) {
+        rc = len;
+    }
+#ifdef WOLFMQTT_STATIC_MEMORY
+    else if (len > BROKER_MAX_WILL_PROPS_LEN) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+#else
+    else if (len > 0) {
+        bc->will_props = (byte*)WOLFMQTT_MALLOC((size_t)len);
+        if (bc->will_props == NULL) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MEMORY);
+        }
+    }
+#endif
+    if (rc == MQTT_CODE_SUCCESS && len > 0) {
+        rc = BrokerWill_EncodeProps(props, bc->will_props);
+        if (rc == len) {
+            bc->will_props_len = (word16)len;
+            rc = MQTT_CODE_SUCCESS;
+        }
+        else if (rc >= 0) {
+            rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
+        }
+    }
+    return rc;
+}
+#endif /* WOLFMQTT_V5 */
+
 static void BrokerClient_ClearWill(BrokerClient* bc)
 {
     if (bc == NULL) {
@@ -5147,6 +6358,19 @@ static void BrokerClient_ClearWill(BrokerClient* bc)
     bc->will_qos = MQTT_QOS_0;
     bc->will_retain = 0;
     bc->will_delay_sec = 0;
+#ifdef WOLFMQTT_V5
+#ifdef WOLFMQTT_STATIC_MEMORY
+    BROKER_FORCE_ZERO(bc->will_props, sizeof(bc->will_props));
+#else
+    if (bc->will_props != NULL) {
+        BROKER_FORCE_ZERO(bc->will_props, bc->will_props_len);
+        WOLFMQTT_FREE(bc->will_props);
+        bc->will_props = NULL;
+    }
+    BrokerClient_FreeWillRsv(bc);
+#endif
+    bc->will_props_len = 0;
+#endif
 #ifdef WOLFMQTT_STATIC_MEMORY
     BROKER_FORCE_ZERO(bc->will_topic, sizeof(bc->will_topic));
     BROKER_FORCE_ZERO(bc->will_payload, sizeof(bc->will_payload));
@@ -5170,6 +6394,113 @@ static void BrokerClient_ClearWill(BrokerClient* bc)
 /* Pending will management (v5 Will Delay Interval)                            */
 /* -------------------------------------------------------------------------- */
 
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Scrub and free a pending Will's stored properties. */
+static void BrokerPendingWill_FreeProps(BrokerPendingWill* pw)
+{
+#ifdef WOLFMQTT_V5
+    if (pw->props != NULL) {
+        BROKER_FORCE_ZERO(pw->props, pw->props_len);
+        WOLFMQTT_FREE(pw->props);
+        pw->props = NULL;
+    }
+    pw->props_len = 0;
+#else
+    (void)pw;
+#endif
+}
+#endif
+
+#ifdef WOLFMQTT_V5
+/* Pending-Will slots already claimed by other ClientIDs: Wills waiting in the
+ * pool plus connected clients whose delayed Will will need a slot when their
+ * connection ends (with Session Expiry 0 it is published at once instead).
+ * This ClientID's own entries are not counted, since its
+ * reconnect cancels them. */
+static int BrokerPendingWill_Reserved(MqttBroker* broker,
+    const BrokerClient* bc)
+{
+    int n = 0;
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        if (broker->pending_wills[i].in_use &&
+                XSTRCMP(broker->pending_wills[i].client_id,
+                    bc->client_id) != 0) {
+            n++;
+        }
+    }
+    for (i = 0; i < BROKER_MAX_CLIENTS; i++) {
+        const BrokerClient* c = &broker->clients[i];
+        if (c->in_use && c != bc && c->has_will && c->will_delay_sec > 0 &&
+                c->session_expiry_sec != 0 &&
+                XSTRCMP(c->client_id, bc->client_id) != 0) {
+            n++;
+        }
+    }
+#else
+    const BrokerPendingWill* pw;
+    const BrokerClient* c;
+
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        if (pw->client_id == NULL || bc->client_id == NULL ||
+                XSTRCMP(pw->client_id, bc->client_id) != 0) {
+            n++;
+        }
+    }
+    for (c = broker->clients; c != NULL; c = c->next) {
+        if (c != bc && c->has_will && c->will_delay_sec > 0 &&
+                c->session_expiry_sec != 0 &&
+                (c->client_id == NULL || bc->client_id == NULL ||
+                 XSTRCMP(c->client_id, bc->client_id) != 0)) {
+            n++;
+        }
+    }
+#endif
+    return n;
+}
+
+#ifndef WOLFMQTT_STATIC_MEMORY
+/* Allocate the pending-Will record (and its ClientId copy) a delayed Will
+ * needs when the connection ends [MQTT-3.1.2-8]. Reserved at CONNECT, so an
+ * allocation failure at disconnect cannot publish the Will before its Will
+ * Delay Interval; BrokerPendingWill_Add moves the Will into it. */
+static int BrokerPendingWill_Reserve(BrokerClient* bc)
+{
+    BrokerPendingWill* pw = NULL;
+    size_t id_len;
+    int rc = MQTT_CODE_SUCCESS;
+
+    if (bc->will_rsv == NULL) {
+        if (bc->client_id == NULL) {
+            rc = MQTT_CODE_ERROR_BAD_ARG;
+        }
+        if (rc == MQTT_CODE_SUCCESS) {
+            pw = (BrokerPendingWill*)WOLFMQTT_MALLOC(sizeof(BrokerPendingWill));
+            if (pw == NULL) {
+                rc = MQTT_CODE_ERROR_MEMORY;
+            }
+        }
+        if (rc == MQTT_CODE_SUCCESS) {
+            XMEMSET(pw, 0, sizeof(*pw));
+            id_len = XSTRLEN(bc->client_id);
+            pw->client_id = (char*)WOLFMQTT_MALLOC(id_len + 1);
+            if (pw->client_id == NULL) {
+                WOLFMQTT_FREE(pw);
+                rc = MQTT_CODE_ERROR_MEMORY;
+            }
+            else {
+                XMEMCPY(pw->client_id, bc->client_id, id_len + 1);
+                bc->will_rsv = pw;
+            }
+        }
+    }
+    return rc;
+}
+#endif
+#endif /* WOLFMQTT_V5 */
+
 /* Add a pending will to be published after delay expires */
 static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
 {
@@ -5178,6 +6509,7 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
 #else
     BrokerPendingWill* wcur;
     int wcount = 0;
+    int moved = 0;
 #endif
 
     BrokerPendingWill* pw = NULL;
@@ -5218,25 +6550,52 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
                     bc->will_payload_len);
                 pw->payload_len = bc->will_payload_len;
             }
+        #ifdef WOLFMQTT_V5
+            if (bc->will_props_len > 0) {
+                XMEMCPY(pw->props, bc->will_props, bc->will_props_len);
+                pw->props_len = bc->will_props_len;
+            }
+        #endif
         }
     }
 #else
+#ifdef WOLFMQTT_V5
+    /* A record reserved at CONNECT (and counted by the CONNECT quota check):
+     * move the Will into it, allocating nothing. */
+    if (bc->will_rsv != NULL) {
+        pw = bc->will_rsv;
+        bc->will_rsv = NULL;
+        pw->topic = bc->will_topic;
+        bc->will_topic = NULL;
+        pw->payload = bc->will_payload;
+        pw->payload_len = bc->will_payload_len;
+        bc->will_payload = NULL;
+        bc->will_payload_len = 0;
+        pw->props = bc->will_props;
+        pw->props_len = bc->will_props_len;
+        bc->will_props = NULL;
+        bc->will_props_len = 0;
+        moved = 1;
+    }
+#endif
     /* Bound the dynamic list: repeated abnormal closes with unique client IDs
      * must not grow pending_wills without limit. When full, fail so the caller
      * publishes the Will immediately instead of retaining it. */
-    for (wcur = broker->pending_wills; wcur != NULL; wcur = wcur->next) {
-        wcount++;
+    if (!moved) {
+        for (wcur = broker->pending_wills; wcur != NULL; wcur = wcur->next) {
+            wcount++;
+        }
+        if (wcount >= BROKER_MAX_PENDING_WILLS) {
+            rc = MQTT_CODE_ERROR_MEMORY;
+        }
     }
-    if (wcount >= BROKER_MAX_PENDING_WILLS) {
-        rc = MQTT_CODE_ERROR_MEMORY;
-    }
-    if (rc == MQTT_CODE_SUCCESS) {
+    if (rc == MQTT_CODE_SUCCESS && !moved) {
         pw = (BrokerPendingWill*)WOLFMQTT_MALLOC(sizeof(BrokerPendingWill));
         if (pw == NULL) {
             rc = MQTT_CODE_ERROR_MEMORY;
         }
     }
-    if (rc == MQTT_CODE_SUCCESS) {
+    if (rc == MQTT_CODE_SUCCESS && !moved) {
         int id_len = (int)XSTRLEN(bc->client_id);
         int t_len = (int)XSTRLEN(bc->will_topic);
         XMEMSET(pw, 0, sizeof(*pw));
@@ -5266,6 +6625,18 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
                 rc = MQTT_CODE_ERROR_MEMORY;
             }
         }
+    #ifdef WOLFMQTT_V5
+        if (rc == MQTT_CODE_SUCCESS && bc->will_props_len > 0) {
+            pw->props = (byte*)WOLFMQTT_MALLOC(bc->will_props_len);
+            if (pw->props != NULL) {
+                XMEMCPY(pw->props, bc->will_props, bc->will_props_len);
+                pw->props_len = bc->will_props_len;
+            }
+            else {
+                rc = MQTT_CODE_ERROR_MEMORY;
+            }
+        }
+    #endif
     }
     if (rc == MQTT_CODE_SUCCESS) {
         pw->next = broker->pending_wills;
@@ -5283,6 +6654,7 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
             BROKER_FORCE_ZERO(pw->payload, pw->payload_len);
             WOLFMQTT_FREE(pw->payload);
         }
+        BrokerPendingWill_FreeProps(pw);
         WOLFMQTT_FREE(pw);
     }
 #endif
@@ -5303,6 +6675,12 @@ static int BrokerPendingWill_Add(MqttBroker* broker, BrokerClient* bc)
             delay_sec = bc->session_expiry_sec;
         }
     #endif
+        /* [MQTT-3.1.2-8] The clock counts whole seconds and the connection
+         * ended somewhere within the current one, so a non-zero delay waits
+         * one extra tick: the Will is then never published early. */
+        if (delay_sec > 0 && delay_sec < 0xFFFFFFFFu) {
+            delay_sec++;
+        }
         /* Saturate rather than wrap: on a 32-bit WOLFMQTT_BROKER_TIME_T a
          * huge Will Delay could push now+delay below now and make the sweep
          * fire the Will immediately. */
@@ -5367,6 +6745,7 @@ static void BrokerPendingWill_Cancel(MqttBroker* broker,
                 BROKER_FORCE_ZERO(pw->payload, pw->payload_len);
                 WOLFMQTT_FREE(pw->payload);
             }
+            BrokerPendingWill_FreeProps(pw);
             WOLFMQTT_FREE(pw);
             return;
         }
@@ -5400,6 +6779,7 @@ static void BrokerPendingWill_FreeAll(MqttBroker* broker)
             BROKER_FORCE_ZERO(pw->payload, pw->payload_len);
             WOLFMQTT_FREE(pw->payload);
         }
+        BrokerPendingWill_FreeProps(pw);
         WOLFMQTT_FREE(pw);
         pw = next;
     }
@@ -5407,9 +6787,16 @@ static void BrokerPendingWill_FreeAll(MqttBroker* broker)
 #endif
 }
 
+#ifdef WOLFMQTT_V5
+static MqttProp* BrokerProps_Find(MqttProp* head, MqttPropertyType type);
+#endif
 static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
-    const char* topic, const byte* payload, word16 payload_len,
-    MqttQoS qos, byte retain);
+    const char* pub_id, const char* topic, const byte* payload,
+    word16 payload_len, MqttQoS qos, byte retain
+#ifdef WOLFMQTT_V5
+    , const byte* props_buf, word16 props_len
+#endif
+    );
 
 /* Process pending wills - publish any that have expired their delay */
 static int BrokerPendingWill_Process(MqttBroker* broker)
@@ -5438,8 +6825,13 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
                 "len=%u", BrokerLog_Sanitize(pw->client_id),
                 BrokerLog_Sanitize(pw->topic),
                 (unsigned)pw->payload_len);
-            BrokerClient_PublishWillImmediate(broker, pw->topic,
-                pw->payload, pw->payload_len, pw->qos, pw->retain);
+            BrokerClient_PublishWillImmediate(broker, pw->client_id,
+                pw->topic, pw->payload, pw->payload_len, pw->qos,
+                pw->retain
+            #ifdef WOLFMQTT_V5
+                , pw->props, pw->props_len
+            #endif
+                );
             BROKER_FORCE_ZERO(pw, sizeof(BrokerPendingWill));
             activity = 1;
         }
@@ -5453,8 +6845,13 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
                 "len=%u", BrokerLog_Sanitize(pw->client_id),
                 BrokerLog_Sanitize(pw->topic),
                 (unsigned)pw->payload_len);
-            BrokerClient_PublishWillImmediate(broker, pw->topic,
-                pw->payload, pw->payload_len, pw->qos, pw->retain);
+            BrokerClient_PublishWillImmediate(broker, pw->client_id,
+                pw->topic, pw->payload, pw->payload_len, pw->qos,
+                pw->retain
+            #ifdef WOLFMQTT_V5
+                , pw->props, pw->props_len
+            #endif
+                );
             if (prev) {
                 prev->next = next;
             }
@@ -5483,6 +6880,7 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
                 BROKER_FORCE_ZERO(pw->payload, pw->payload_len);
                 WOLFMQTT_FREE(pw->payload);
             }
+            BrokerPendingWill_FreeProps(pw);
             WOLFMQTT_FREE(pw);
             activity = 1;
         }
@@ -5494,6 +6892,43 @@ static int BrokerPendingWill_Process(MqttBroker* broker)
 #endif
 
     return activity;
+}
+
+/* A reconnect with Clean Start 1 ends client_id's old Session, so a Will
+ * still waiting on its Will Delay Interval is published now (MQTT 5.0
+ * section 3.1.3.2.2) instead of being discarded. */
+static void BrokerPendingWill_PublishNow(MqttBroker* broker,
+    const char* client_id)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+#else
+    BrokerPendingWill* pw;
+#endif
+    int found = 0;
+
+    if (broker == NULL || client_id == NULL) {
+        return;
+    }
+#ifdef WOLFMQTT_STATIC_MEMORY
+    for (i = 0; i < BROKER_MAX_PENDING_WILLS; i++) {
+        if (broker->pending_wills[i].in_use &&
+                XSTRCMP(broker->pending_wills[i].client_id, client_id) == 0) {
+            broker->pending_wills[i].publish_time = 0;
+            found = 1;
+        }
+    }
+#else
+    for (pw = broker->pending_wills; pw != NULL; pw = pw->next) {
+        if (pw->client_id != NULL && XSTRCMP(pw->client_id, client_id) == 0) {
+            pw->publish_time = 0;
+            found = 1;
+        }
+    }
+#endif
+    if (found) {
+        (void)BrokerPendingWill_Process(broker);
+    }
 }
 #endif /* WOLFMQTT_BROKER_WILL */
 
@@ -5521,6 +6956,46 @@ static void BrokerStaticClient_QuotaClose(MqttBroker* broker,
 #endif
 
 #ifdef WOLFMQTT_BROKER_RETAINED
+#ifdef WOLFMQTT_V5
+/* Rebuild a retained message's Properties for a delivery at now: the stored
+ * forwardable ones (MQTT 5.0 section 1.2) and the Message Expiry Interval
+ * reduced by the time it was held [MQTT-3.3.2-6]. nodes has room for
+ * max_nodes entries, one more than the stored properties need. Returns the
+ * list, or NULL when there is none. */
+static MqttProp* BrokerRetained_BuildProps(const BrokerRetainedMsg* rm,
+    WOLFMQTT_BROKER_TIME_T now, MqttProp* nodes, int max_nodes)
+{
+    MqttProp* head = NULL;
+    MqttProp* expiry;
+    int n = 0;
+
+    if (rm->props_len > 0 && max_nodes > 1) {
+        n = BrokerWill_DecodeProps(rm->props, rm->props_len, nodes,
+            max_nodes - 1);
+        if (n < 0) {
+            n = 0; /* encoded by the broker itself; not expected */
+        }
+        if (n > 0) {
+            head = nodes;
+        }
+    }
+    if (rm->expiry_sec > 0 && n < max_nodes) {
+        expiry = &nodes[n];
+        XMEMSET(expiry, 0, sizeof(*expiry));
+        expiry->type = MQTT_PROP_MSG_EXPIRY_INTERVAL;
+        expiry->data_int = rm->expiry_sec - ((now >= rm->store_time) ?
+            (word32)(now - rm->store_time) : 0);
+        if (n > 0) {
+            nodes[n - 1].next = expiry;
+        }
+        else {
+            head = expiry;
+        }
+    }
+    return head;
+}
+#endif
+
 static int BrokerRetained_DeliverToClient(MqttBroker* broker,
     BrokerClient* bc, const char* filter, MqttQoS sub_qos)
 {
@@ -5531,6 +7006,14 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
 #else
     BrokerRetainedMsg* rm;
     BrokerRetainedMsg* rm_prev = NULL;
+#endif
+#ifdef WOLFMQTT_V5
+    MqttProp stack_props[BROKER_WILL_PROPS_STACK_ENTRIES + 1];
+    MqttProp* props;
+#ifndef WOLFMQTT_STATIC_MEMORY
+    MqttProp* heap_props;
+    int node_count;
+#endif
 #endif
 
     if (broker == NULL || bc == NULL || filter == NULL) {
@@ -5554,7 +7037,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
         /* Skip expired messages (now >= store_time guards clock rollback) */
         if (rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec) {
+            (now - rm->store_time) > rm->expiry_sec) {
             WBLOG_DBG(broker, "broker: retained expired topic=%s",
                 BrokerLog_Sanitize(rm->topic));
             BrokerRetained_PersistExpired(broker, rm->topic);
@@ -5572,17 +7055,8 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                 if (orphan != NULL) {
                     int enqueue_rc;
 #ifdef WOLFMQTT_V5
-                    MqttProp expiry_prop;
-                    MqttProp* props = NULL;
-
-                    if (rm->expiry_sec > 0) {
-                        word32 elapsed = (now >= rm->store_time) ?
-                            (word32)(now - rm->store_time) : 0;
-                        XMEMSET(&expiry_prop, 0, sizeof(expiry_prop));
-                        expiry_prop.type = MQTT_PROP_MSG_EXPIRY_INTERVAL;
-                        expiry_prop.data_int = rm->expiry_sec - elapsed;
-                        props = &expiry_prop;
-                    }
+                    props = BrokerRetained_BuildProps(rm, now, stack_props,
+                        BROKER_WILL_PROPS_STACK_ENTRIES + 1);
 #endif
                     BrokerStaticOrphan_RemoveExpiredQueued(orphan, now);
                     if (orphan->out_q_count >=
@@ -5628,24 +7102,38 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
             out_pub.duplicate = 0;
             out_pub.buffer = (rm->payload_len > 0) ? rm->payload : NULL;
             out_pub.total_len = rm->payload_len;
-            if (eff_qos >= MQTT_QOS_1) {
-                out_pub.packet_id = BrokerStaticOutId_Take(broker, bc,
-                    eff_qos);
-                if (out_pub.packet_id == 0) {
-                    /* [MQTT-2.3.1-4] No identifier is free for this
-                     * subscriber because every one is still awaiting its
-                     * acknowledgement. Reusing one would make the pending
-                     * exchange ambiguous, so skip this delivery instead. */
-                    WBLOG_ERR(broker, "broker: static retained delivery "
-                        "dropped sock=%d (no free packet id)", (int)bc->sock);
-                    continue;
-                }
-            }
 #ifdef WOLFMQTT_V5
             out_pub.protocol_level = bc->protocol_level;
+            out_pub.props = BrokerRetained_BuildProps(rm, now, stack_props,
+                BROKER_WILL_PROPS_STACK_ENTRIES + 1);
 #endif
+            enc_rc = BrokerStaticLive_Admit(broker, bc, rm->topic,
+                (rm->payload_len > 0) ? rm->payload : NULL, rm->payload_len,
+                eff_qos, 1
+#ifdef WOLFMQTT_V5
+                , out_pub.props
+#endif
+                , &out_pub.packet_id);
+            if (enc_rc == BROKER_STATIC_LIVE_QUEUED) {
+                continue;
+            }
+            if (enc_rc != BROKER_STATIC_LIVE_SEND) {
+                /* No publisher was acknowledged for this copy, so skipping
+                 * it loses nothing the Session owns; failing would leave the
+                 * SUBSCRIBE without its SUBACK [MQTT-3.8.4-1]. */
+                WBLOG_ERR(broker, "broker: static retained delivery "
+                    "skipped sock=%d rc=%d (live queue cannot hold it)",
+                    (int)bc->sock, enc_rc);
+                continue;
+            }
             enc_rc = MqttEncode_Publish(bc->tx_buf,
                 BROKER_CLIENT_TX_SZ(bc), &out_pub, 0);
+            /* A payload clamped to tx_buf leaves Remaining Length declaring
+             * bytes the frame does not carry [MQTT 3.1.1 section 2.2.3]. */
+            if (enc_rc > 0 && out_pub.buffer_pos != out_pub.total_len) {
+                BROKER_FORCE_ZERO(bc->tx_buf, enc_rc);
+                enc_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
             if (enc_rc > 0) {
                 WBLOG_DBG(broker, "broker: retained deliver sock=%d topic=%s "
                     "len=%u qos=%d", (int)bc->sock,
@@ -5691,7 +7179,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
         if (rm->pending_delete ||
             (rm->expiry_sec > 0 &&
             now >= rm->store_time &&
-            (now - rm->store_time) >= rm->expiry_sec)) {
+            (now - rm->store_time) > rm->expiry_sec)) {
             /* A pending_delete node already had its record retired by
              * BrokerRetained_Delete; expiry has to retire its own. Done ahead
              * of the deferral below so the flag keeps that one meaning. */
@@ -5720,6 +7208,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                 BROKER_FORCE_ZERO(rm->payload, rm->payload_len);
                 WOLFMQTT_FREE(rm->payload);
             }
+            BrokerRetained_FreeProps(rm);
             WOLFMQTT_FREE(rm);
             if (broker->retained_count > 0) {
                 broker->retained_count--;
@@ -5742,18 +7231,53 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                     broker->net.close(broker->net.ctx, bc->sock);
                     bc->sock = BROKER_SOCKET_INVALID;
                 }
+                BrokerClient_MarkWsClose(bc);
                 bc->connected = 0;
                 deliver_rc = MQTT_CODE_ERROR_MEMORY;
                 break;
             }
             else {
-                BrokerOutPub* e = BrokerOutPub_Alloc(rm->topic,
+                BrokerOutPub* e;
+            #ifdef WOLFMQTT_V5
+                /* Stored Properties beyond the stack array get heap nodes */
+                heap_props = NULL;
+                props = NULL;
+                node_count = (rm->props_len > 0) ?
+                    BrokerWill_DecodeProps(rm->props, rm->props_len, NULL, 0)
+                    : 0;
+                if (node_count > BROKER_WILL_PROPS_STACK_ENTRIES) {
+                    heap_props = (MqttProp*)WOLFMQTT_MALLOC(sizeof(MqttProp) *
+                        ((size_t)node_count + 1));
+                    if (heap_props != NULL) {
+                        props = BrokerRetained_BuildProps(rm, now, heap_props,
+                            node_count + 1);
+                    }
+                }
+                else {
+                    props = BrokerRetained_BuildProps(rm, now, stack_props,
+                        BROKER_WILL_PROPS_STACK_ENTRIES + 1);
+                }
+                if (node_count > BROKER_WILL_PROPS_STACK_ENTRIES &&
+                        heap_props == NULL) {
+                    WBLOG_ERR(broker,
+                        "broker: retained props alloc failed sock=%d",
+                        (int)bc->sock);
+                    deliver_rc = MQTT_CODE_ERROR_MEMORY;
+                    break;
+                }
+            #endif
+                e = BrokerOutPub_Alloc(rm->topic,
                     (rm->payload_len > 0) ? rm->payload : NULL,
                     rm->payload_len
                 #ifdef WOLFMQTT_V5
-                    , NULL
+                    , props
                 #endif
                     );
+            #ifdef WOLFMQTT_V5
+                if (heap_props != NULL) {
+                    WOLFMQTT_FREE(heap_props); /* Alloc kept a clone */
+                }
+            #endif
                 if (e == NULL) {
                     WBLOG_ERR(broker,
                         "broker: retained alloc failed sock=%d topic=%s",
@@ -5771,7 +7295,10 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                                 "broker: retained packet IDs exhausted "
                                 "sock=%d", (int)bc->sock);
                             BrokerOutPub_Free(e);
-                            deliver_rc = MQTT_CODE_ERROR_PACKET_ID;
+                            /* A broker resource limit, not a fault in the
+                             * client's SUBSCRIBE, so it must not be reported
+                             * as a Malformed Packet. */
+                            deliver_rc = MQTT_CODE_ERROR_OUT_OF_BUFFER;
                             break;
                         }
                     }
@@ -5824,6 +7351,7 @@ static int BrokerRetained_DeliverToClient(MqttBroker* broker,
                     BROKER_FORCE_ZERO(p->payload, p->payload_len);
                     WOLFMQTT_FREE(p->payload);
                 }
+                BrokerRetained_FreeProps(p);
                 WOLFMQTT_FREE(p);
                 if (broker->retained_count > 0) {
                     broker->retained_count--;
@@ -5851,8 +7379,10 @@ static void BrokerClient_PublishWill(MqttBroker* broker, BrokerClient* bc)
         return;
     }
 
-    /* v5 Will Delay Interval: defer publication */
-    if (bc->will_delay_sec > 0) {
+    /* v5 Will Delay Interval: defer publication. A Session Expiry of 0 ends
+     * the Session now, which makes the Will due now as well (MQTT 5.0 section
+     * 3.1.3.2.2), so it is published without taking a pending-Will slot. */
+    if (bc->will_delay_sec > 0 && bc->session_expiry_sec != 0) {
         if (BrokerPendingWill_Add(broker, bc) == MQTT_CODE_SUCCESS) {
             BrokerClient_ClearWill(bc);
             return; /* will deferred, not published now */
@@ -5870,16 +7400,89 @@ static void BrokerClient_PublishWill(MqttBroker* broker, BrokerClient* bc)
         (int)bc->sock, BrokerLog_Sanitize(bc->will_topic),
         (unsigned)bc->will_payload_len);
 
-    BrokerClient_PublishWillImmediate(broker, bc->will_topic,
-        bc->will_payload, bc->will_payload_len, bc->will_qos,
-        bc->will_retain);
+    /* Claimed before fan-out, whose writes can service this client's close
+     * callback and re-enter here; that nested call then returns above. */
+    bc->has_will = 0;
+
+    BrokerClient_PublishWillImmediate(broker, bc->client_id,
+        bc->will_topic, bc->will_payload, bc->will_payload_len, bc->will_qos,
+        bc->will_retain
+    #ifdef WOLFMQTT_V5
+        , bc->will_props, bc->will_props_len
+    #endif
+        );
     BrokerClient_ClearWill(bc);
 }
 
-/* Publish a will message immediately (shared by direct and deferred paths) */
+/* A persistent subscription whose client is offline. */
+static int BrokerSub_IsOffline(const BrokerSub* sub)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    return (sub->in_use &&
+            (sub->client == NULL || !sub->client->connected) &&
+            BROKER_STR_VALID(sub->client_id));
+#else
+    return (sub->client == NULL && sub->client_id != NULL);
+#endif
+}
+
+/* An offline Session gets one queued copy at the highest QoS of all of its
+ * subscriptions matching topic [MQTT-3.3.4-2]; a copy per subscription could
+ * let its bounded queue evict the highest-QoS one. Subscriptions No Local
+ * excludes for pub_id do not count [MQTT-3.8.3-3]. Returns 1 when sub is the
+ * Session's first matching subscription, setting *eff_qos to that QoS capped
+ * at qos, or 0 when an earlier subscription already covers the Session. */
+static int BrokerSubs_OfflineFirstMatch(MqttBroker* broker,
+    const BrokerSub* sub, const char* pub_id, const char* topic, MqttQoS qos,
+    MqttQoS* eff_qos)
+{
+#ifdef WOLFMQTT_STATIC_MEMORY
+    int i;
+#endif
+    const BrokerSub* s;
+    MqttQoS max_qos = MQTT_QOS_0;
+    int first = -1;
+
+#ifndef WOLFMQTT_V5
+    (void)pub_id; /* no subscription options before v5 */
+#endif
+#ifdef WOLFMQTT_STATIC_MEMORY
+    for (i = 0; i < BROKER_MAX_SUBS; i++) {
+        s = &broker->subs[i];
+#else
+    for (s = broker->subs; s != NULL; s = s->next) {
+#endif
+        if (!BrokerSub_IsOffline(s) || !BROKER_STR_VALID(s->filter) ||
+                XSTRCMP(s->client_id, sub->client_id) != 0 ||
+                !BrokerTopicMatch(s->filter, topic) ||
+                BrokerSub_NoLocalSkipId(s, pub_id)) {
+            continue;
+        }
+        if (first < 0) {
+            first = (s == sub) ? 1 : 0;
+            if (first == 0) {
+                /* An earlier subscription queues this Session's copy. */
+                break;
+            }
+        }
+        if (s->qos > max_qos) {
+            max_qos = s->qos;
+        }
+    }
+    *eff_qos = (qos < max_qos) ? qos : max_qos;
+    return (first == 1);
+}
+
+/* Publish a will message immediately (shared by direct and deferred paths).
+ * pub_id is the ClientID the Will was published for, so subscriptions it
+ * owns with No Local are skipped [MQTT-3.8.3-3]. */
 static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
-    const char* topic, const byte* payload, word16 payload_len,
-    MqttQoS qos, byte retain)
+    const char* pub_id, const char* topic, const byte* payload,
+    word16 payload_len, MqttQoS qos, byte retain
+#ifdef WOLFMQTT_V5
+    , const byte* props_buf, word16 props_len
+#endif
+    )
 {
 #ifdef WOLFMQTT_STATIC_MEMORY
     int i;
@@ -5890,10 +7493,64 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
     word32 clients_gen_snapshot;
     int t;
 #endif
+#ifdef WOLFMQTT_V5
+    MqttProp stack_props[BROKER_WILL_PROPS_STACK_ENTRIES];
+    MqttProp* nodes = stack_props;
+    MqttProp* props = NULL;
+    MqttProp* expiry_prop;
+    word32 expiry = 0;
+    int node_count = BROKER_WILL_PROPS_STACK_ENTRIES;
+    int prop_rc;
+#endif
 
+#ifndef WOLFMQTT_V5
+    (void)pub_id; /* no subscription options before v5 */
+#endif
     if (broker == NULL || topic == NULL) {
         return;
     }
+
+#ifdef WOLFMQTT_V5
+    /* The Will Properties travel with the Will on every delivery path
+     * (MQTT 5.0 section 3.1.3.2). */
+    if (props_buf != NULL && props_len > 0) {
+        prop_rc = BrokerWill_DecodeProps(props_buf, props_len, NULL, 0);
+    #ifndef WOLFMQTT_STATIC_MEMORY
+        if (prop_rc > BROKER_WILL_PROPS_STACK_ENTRIES) {
+            nodes = (MqttProp*)WOLFMQTT_MALLOC(sizeof(MqttProp) *
+                (size_t)prop_rc);
+            if (nodes == NULL) {
+                nodes = stack_props;
+                prop_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MEMORY);
+            }
+            else {
+                node_count = prop_rc;
+            }
+        }
+    #endif
+        if (prop_rc > 0) {
+            prop_rc = BrokerWill_DecodeProps(props_buf, props_len, nodes,
+                node_count);
+        }
+        if (prop_rc > 0) {
+            props = nodes;
+        }
+        else if (prop_rc < 0) {
+            /* Not reachable for properties this broker encoded, except on
+             * heap exhaustion in a dynamic build. */
+            WBLOG_ERR(broker,
+                "broker: will properties rebuild failed rc=%d, publishing "
+                "without them topic=%s", prop_rc, BrokerLog_Sanitize(topic));
+        }
+        expiry_prop = BrokerProps_Find(props, MQTT_PROP_MSG_EXPIRY_INTERVAL);
+        if (expiry_prop != NULL) {
+            expiry = expiry_prop->data_int;
+        }
+    }
+    #ifndef WOLFMQTT_BROKER_RETAINED
+    (void)expiry; /* only the retained store uses it */
+    #endif
+#endif
 
     /* Handle retain flag on will message */
     if (retain) {
@@ -5902,7 +7559,13 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
         }
         else {
             int ret_rc = BrokerRetained_Store(broker, topic, payload,
-                payload_len, qos, 0);
+                payload_len, qos,
+            #ifdef WOLFMQTT_V5
+                expiry, props
+            #else
+                0
+            #endif
+                );
             if (ret_rc != MQTT_CODE_SUCCESS) {
                 WBLOG_ERR(broker, "Retained store failed: %s",
                     MqttClient_ReturnCodeToString(ret_rc));
@@ -5915,6 +7578,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
     for (i = 0; i < BROKER_MAX_SUBS; i++) {
         BrokerSub* sub = &broker->subs[i];
         if (!sub->in_use) continue;
+        if (BrokerSub_NoLocalSkipId(sub, pub_id)) continue;
         if (sub->client != NULL && sub->client->protocol_level != 0 &&
             sub->client->connected &&
             BROKER_STR_VALID(sub->filter) &&
@@ -5944,9 +7608,10 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         continue;
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
-                        orphan, topic, payload, payload_len, eff_qos, 0, 0
+                        orphan, topic, payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain), 0
                     #ifdef WOLFMQTT_V5
-                        , NULL
+                        , props
                     #endif
                         );
                     if (enqueue_rc != MQTT_CODE_SUCCESS) {
@@ -5964,28 +7629,51 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 XMEMSET(&out_pub, 0, sizeof(out_pub));
                 out_pub.topic_name = (char*)topic;
                 out_pub.qos = eff_qos;
-                out_pub.retain = 0;
+                out_pub.retain = BrokerSub_FwdRetain(sub, retain);
                 out_pub.duplicate = 0;
                 out_pub.buffer = (payload_len > 0) ? (byte*)payload : NULL;
                 out_pub.total_len = payload_len;
-                if (eff_qos >= MQTT_QOS_1) {
-                    out_pub.packet_id = BrokerStaticOutId_Take(broker, wc,
-                        eff_qos);
-                    if (out_pub.packet_id == 0) {
-                        /* [MQTT-2.3.1-4] No identifier is free for this
-                         * subscriber because every one is still awaiting its
-                         * acknowledgement. Reusing one would make the pending
-                         * exchange ambiguous, so skip this delivery. */
-                        WBLOG_ERR(broker, "broker: static delivery dropped "
-                            "sock=%d (no free packet id)", (int)wc->sock);
-                        continue;
-                    }
+                enc_rc = BrokerStaticLive_Admit(broker, wc, topic, payload,
+                    payload_len, eff_qos, out_pub.retain
+                #ifdef WOLFMQTT_V5
+                    , props
+                #endif
+                    , &out_pub.packet_id);
+                if (enc_rc == BROKER_STATIC_LIVE_QUEUED) {
+                    continue;
+                }
+                if (enc_rc == BROKER_STATIC_LIVE_FULL) {
+                    WBLOG_ERR(broker, "broker: static will queue full "
+                        "sock=%d", (int)wc->sock);
+                    BrokerStaticClient_QuotaClose(broker, wc);
+                    continue;
+                }
+                if (enc_rc != BROKER_STATIC_LIVE_SEND) {
+                    /* Too large for a queue entry while the in-flight
+                     * window is busy. Sending it now would exceed that
+                     * window [MQTT-3.3.4-9] or overtake queued deliveries
+                     * [MQTT-4.6.0-6], so drop this copy as the Session
+                     * queue does; the subscriber is not misbehaving. */
+                    WBLOG_ERR(broker, "broker: static will delivery dropped "
+                        "sock=%d rc=%d (too large for live queue)",
+                        (int)wc->sock, enc_rc);
+                    continue;
                 }
 #ifdef WOLFMQTT_V5
                 out_pub.protocol_level = wc->protocol_level;
+                if (wc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                    out_pub.props = props;
+                }
 #endif
                 enc_rc = MqttEncode_Publish(wc->tx_buf,
                     BROKER_CLIENT_TX_SZ(wc), &out_pub, 0);
+                /* A payload clamped to tx_buf leaves Remaining Length
+                 * declaring bytes the frame does not carry [MQTT 3.1.1
+                 * section 2.2.3]. */
+                if (enc_rc > 0 && out_pub.buffer_pos != out_pub.total_len) {
+                    BROKER_FORCE_ZERO(wc->tx_buf, enc_rc);
+                    enc_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+                }
                 if (enc_rc > 0) {
                     wr_rc = BrokerClient_WriteDirect(wc, enc_rc);
                     /* Scrub tx_buf unless still in-progress (CONTINUE). */
@@ -6012,15 +7700,17 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 BROKER_STR_VALID(sub->client_id) &&
                 BROKER_STR_VALID(sub->filter) &&
                 BrokerTopicMatch(sub->filter, topic)) {
-            MqttQoS eff_qos = (qos < sub->qos) ? qos : sub->qos;
-            if (eff_qos >= MQTT_QOS_1) {
+            MqttQoS eff_qos;
+            if (BrokerSubs_OfflineFirstMatch(broker, sub, pub_id, topic, qos,
+                    &eff_qos) && eff_qos >= MQTT_QOS_1) {
                 BrokerStaticOrphanSession* orphan =
                     BrokerStaticOrphan_Find(broker, sub->client_id);
                 if (orphan != NULL) {
                     int enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
-                        orphan, topic, payload, payload_len, eff_qos, 0, 0
+                        orphan, topic, payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain), 0
                     #ifdef WOLFMQTT_V5
-                        , NULL
+                        , props
                     #endif
                         );
                     if (enqueue_rc != MQTT_CODE_SUCCESS) {
@@ -6044,11 +7734,39 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
      * still-connected subscriber after it. */
     BrokerFanout_Init(&targets, stack_targets, BROKER_FANOUT_STACK_TARGETS);
     for (sub = broker->subs; sub != NULL; sub = sub->next) {
+        if (BrokerSub_NoLocalSkipId(sub, pub_id)) {
+            continue;
+        }
         if (sub->client != NULL && sub->client->protocol_level != 0 &&
+            sub->client->connected &&
             BROKER_STR_VALID(sub->filter) &&
             BrokerTopicMatch(sub->filter, topic)) {
             BrokerFanout_Add(&targets, sub->client,
-                (qos < sub->qos) ? qos : sub->qos);
+                (qos < sub->qos) ? qos : sub->qos,
+                BrokerSub_FwdRetain(sub, retain));
+        }
+        /* Offline persistent Session: queue QoS 1/2 for delivery on
+         * reconnect, as the PUBLISH fan-out does. */
+        else if (sub->client == NULL && sub->client_id != NULL &&
+                BROKER_STR_VALID(sub->filter) &&
+                BrokerTopicMatch(sub->filter, topic)) {
+            MqttQoS eff_qos;
+            if (BrokerSubs_OfflineFirstMatch(broker, sub, pub_id, topic, qos,
+                    &eff_qos) && eff_qos > MQTT_QOS_0) {
+                BrokerOrphanSession* o = BrokerOrphan_Find(broker,
+                    sub->client_id);
+                if (o != NULL && BrokerOrphan_Enqueue(broker, o, topic,
+                        payload, payload_len, eff_qos,
+                        BrokerSub_FwdRetain(sub, retain)
+                    #ifdef WOLFMQTT_V5
+                        , props
+                    #endif
+                        ) < 0) {
+                    WBLOG_ERR(broker,
+                        "broker: offline will queue failed client_id=%s",
+                        BrokerLog_Sanitize(sub->client_id));
+                }
+            }
         }
     }
     if (targets.truncated) {
@@ -6068,6 +7786,18 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
          * than deferred. Only rescan when the client list actually changed. */
         if (broker->clients_gen != clients_gen_snapshot &&
                 !BrokerClients_StillLinked(broker, wc)) {
+            continue;
+        }
+        /* A peer closed earlier in this broker step, or disconnected by a
+         * quota close earlier in this fan-out, is not delivered to, as in
+         * the PUBLISH fan-out. */
+        if (!wc->connected) {
+            continue;
+        }
+        /* A write started on a connection being taken over could leave its
+         * Session Taken Over DISCONNECT unsent. QoS 0 to it is dropped and
+         * QoS 1/2 is only queued, for the Session if it is resumed. */
+        if (wc->takeover_closing && eff_qos == MQTT_QOS_0) {
             continue;
         }
 
@@ -6095,6 +7825,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         broker->net.close(broker->net.ctx, wc->sock);
                         wc->sock = BROKER_SOCKET_INVALID;
                     }
+                    BrokerClient_MarkWsClose(wc);
                     wc->connected = 0;
                 }
             }
@@ -6102,7 +7833,7 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                 BrokerOutPub* e = BrokerOutPub_Alloc(topic,
                     (payload_len > 0) ? payload : NULL, payload_len
                 #ifdef WOLFMQTT_V5
-                    , NULL
+                    , props
                 #endif
                     );
                 if (e == NULL) {
@@ -6123,13 +7854,15 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
                         }
                     }
                     if (e != NULL) {
-                        e->retain = 0;
+                        e->retain = targets.items[t].retain;
                         e->state = BROKER_OUTQ_QUEUED;
                 #ifdef WOLFMQTT_V5
                         e->protocol_level = wc->protocol_level;
                 #endif
                         BrokerClient_EnqueueOutPub(wc, e);
-                        BrokerClient_DrainOutQueue(wc);
+                        if (!wc->takeover_closing) {
+                            BrokerClient_DrainOutQueue(wc);
+                        }
                     }
                 }
             }
@@ -6141,15 +7874,24 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
             XMEMSET(&out_pub, 0, sizeof(out_pub));
             out_pub.topic_name = (char*)topic;
             out_pub.qos = eff_qos;
-            out_pub.retain = 0;
+            out_pub.retain = targets.items[t].retain;
             out_pub.duplicate = 0;
             out_pub.buffer = (payload_len > 0) ? (byte*)payload : NULL;
             out_pub.total_len = payload_len;
         #ifdef WOLFMQTT_V5
             out_pub.protocol_level = wc->protocol_level;
+            if (wc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                out_pub.props = props;
+            }
         #endif
             enc_rc = MqttEncode_Publish(wc->tx_buf,
                 BROKER_CLIENT_TX_SZ(wc), &out_pub, 0);
+            /* A payload clamped to tx_buf leaves Remaining Length declaring
+             * bytes the frame does not carry [MQTT 3.1.1 section 2.2.3]. */
+            if (enc_rc > 0 && out_pub.buffer_pos != out_pub.total_len) {
+                BROKER_FORCE_ZERO(wc->tx_buf, enc_rc);
+                enc_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+            }
             if (enc_rc > 0) {
                 wr_rc = BrokerClient_WriteDirect(wc, enc_rc);
                 /* Scrub tx_buf unless still in-progress (CONTINUE). */
@@ -6161,6 +7903,12 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
     }
     BrokerFanout_Free(&targets);
 #endif
+#ifdef WOLFMQTT_V5
+    if (nodes != stack_props) {
+        BROKER_FORCE_ZERO(nodes, sizeof(MqttProp) * (size_t)node_count);
+        WOLFMQTT_FREE(nodes);
+    }
+#endif
 }
 #endif /* WOLFMQTT_BROKER_WILL */
 
@@ -6168,7 +7916,10 @@ static void BrokerClient_PublishWillImmediate(MqttBroker* broker,
 /* Topic matching                                                              */
 /* -------------------------------------------------------------------------- */
 #ifdef WOLFMQTT_BROKER_WILDCARDS
-static int BrokerTopicMatch(const char* filter, const char* topic)
+/* Match a Topic Name against a validated Topic Filter one level at a time
+ * (MQTT 3.1.1 section 4.7.1). '#' matches its parent level and any number of
+ * child levels; '+' matches exactly one level, which may be empty. */
+WOLFMQTT_LOCAL int BrokerTopicMatch(const char* filter, const char* topic)
 {
     const char* f = filter;
     const char* t = topic;
@@ -6182,47 +7933,45 @@ static int BrokerTopicMatch(const char* filter, const char* topic)
         return 0;
     }
 
-    while (*f && *t) {
-        if (*f == '#') {
+    for (;;) {
+        /* f and t are at the start of a level */
+        if (f[0] == '#') {
             return (f[1] == '\0');
         }
-        if (*f == '+') {
-            while (*t && *t != '/') {
+        if (f[0] == '+' && (f[1] == '/' || f[1] == '\0')) {
+            f++;
+            while (*t != '\0' && *t != '/') {
                 t++;
             }
-            f++;
         }
         else {
-            if (*f != *t) {
-                return 0;
+            while (*f != '\0' && *f != '/' && *t != '\0' && *t != '/') {
+                if (*f != *t) {
+                    return 0;
+                }
+                f++;
+                t++;
             }
-            f++;
-            t++;
-        }
-        if (*t == '/' && *f == '/') {
-            t++;
-            f++;
-        }
-        else if (*t == '/' || *f == '/') {
-            /* [MQTT-4.7.1.2] 'topic/#' must also match 'topic' itself */
-            if (*f == '/' && f[1] == '#' && f[2] == '\0' && *t == '\0') {
-                return 1;
+            if ((*f != '\0' && *f != '/') || (*t != '\0' && *t != '/')) {
+                return 0; /* levels differ in length */
             }
-            return 0;
         }
-    }
 
-    if (*f == '#') {
-        return (f[1] == '\0');
+        /* f and t are at the end of a level */
+        if (*f == '\0') {
+            return (*t == '\0');
+        }
+        if (*t == '\0') {
+            /* [MQTT-4.7.1.2] 'topic/#' also matches 'topic' itself */
+            return (f[0] == '/' && f[1] == '#' && f[2] == '\0');
+        }
+        f++;
+        t++;
     }
-    if (*f == '+' && f[1] == '\0' && *t == '\0') {
-        return 1;
-    }
-    return (*f == '\0' && *t == '\0');
 }
 #else
 /* Exact match only when wildcards are disabled */
-static int BrokerTopicMatch(const char* filter, const char* topic)
+WOLFMQTT_LOCAL int BrokerTopicMatch(const char* filter, const char* topic)
 {
     if (filter == NULL || topic == NULL) {
         return 0;
@@ -6245,16 +7994,42 @@ static int BrokerSend_PingResp(BrokerClient* bc)
     return BrokerClient_WriteResp(bc, 2);
 }
 
-int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
-    const byte* return_codes, int return_code_count)
+/* Can bc's transmit buffer hold an acknowledgement with this Remaining
+ * Length? The fixed header is the type byte plus a Variable Byte Integer of
+ * only as many bytes as remain_len needs (MQTT 5.0 section 2.1.4). */
+static int BrokerAck_Fits(const BrokerClient* bc, int remain_len)
+{
+    int vbi_len;
+
+    (void)bc; /* unused when the size is fixed (static memory) */
+    if (remain_len < 0) {
+        return 0;
+    }
+    vbi_len = MqttEncode_Vbi(NULL, (word32)remain_len);
+    if (vbi_len < 0) {
+        return 0;
+    }
+    return (1 + vbi_len + remain_len <= (int)BROKER_CLIENT_TX_SZ(bc));
+}
+
+/* Send a SUBACK with return_code_count codes followed by extra_count copies
+ * of extra_code, for filters past the MAX_MQTT_TOPICS this broker keeps. */
+static int BrokerSend_SubAckEx(BrokerClient* bc, word16 packet_id,
+    const byte* return_codes, int return_code_count, int extra_count,
+    byte extra_code)
 {
     int remain_len;
     int pos = 0;
     int i;
     int i_chk;
 
-    if (bc == NULL || return_codes == NULL || return_code_count <= 0) {
+    if (bc == NULL || return_codes == NULL || return_code_count <= 0 ||
+            extra_count < 0) {
         return MQTT_CODE_ERROR_BAD_ARG;
+    }
+    if (extra_count > 0 &&
+            !MqttPacket_SubAckReturnCodeValid(extra_code, bc->protocol_level)) {
+        return MQTT_CODE_ERROR_MALFORMED_DATA;
     }
 
     /* [MQTT-3.9.3-2] Refuse to serialize a reserved SUBACK return code.
@@ -6274,16 +8049,15 @@ int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
     }
 
     WBLOG_INFO(bc->broker, "broker: SUBACK sock=%d packet_id=%u topics=%d",
-        (int)bc->sock, packet_id, return_code_count);
-    remain_len = MQTT_DATA_LEN_SIZE + return_code_count;
+        (int)bc->sock, packet_id, return_code_count + extra_count);
+    remain_len = MQTT_DATA_LEN_SIZE + return_code_count + extra_count;
 #ifdef WOLFMQTT_V5
     if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
         remain_len += 1; /* property length (0) */
     }
 #endif
 
-    /* 1 (type) + 4 (max VBI) + remain_len */
-    if (1 + 4 + remain_len > (int)BROKER_CLIENT_TX_SZ(bc)) {
+    if (!BrokerAck_Fits(bc, remain_len)) {
         return MQTT_CODE_ERROR_OUT_OF_BUFFER;
     }
 
@@ -6298,8 +8072,18 @@ int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
     for (i = 0; i < return_code_count; i++) {
         bc->tx_buf[pos++] = return_codes[i];
     }
+    for (i = 0; i < extra_count; i++) {
+        bc->tx_buf[pos++] = extra_code;
+    }
 
     return BrokerClient_WriteResp(bc, pos);
+}
+
+int BrokerSend_SubAck(BrokerClient* bc, word16 packet_id,
+    const byte* return_codes, int return_code_count)
+{
+    return BrokerSend_SubAckEx(bc, packet_id, return_codes,
+        return_code_count, 0, 0);
 }
 
 #ifdef WOLFMQTT_V5
@@ -6325,6 +8109,15 @@ static int BrokerSend_Disconnect(BrokerClient* bc, byte reason_code)
         bc->protocol_level < MQTT_CONNECT_PROTOCOL_LEVEL_5) {
         return 0;
     }
+    /* MQTT 5.0 section 2.1.1: a new frame cannot continue another packet. */
+    if (bc->client.write.pos != 0
+#ifndef WOLFMQTT_STATIC_MEMORY
+            || bc->out_q_pending_len != 0 || bc->direct_pending_len != 0 ||
+            bc->connack_pending_len != 0
+#endif
+            ) {
+        return MQTT_CODE_ERROR_SYSTEM;
+    }
 
     XMEMSET(&disc, 0, sizeof(disc));
     disc.protocol_level = bc->protocol_level;
@@ -6335,6 +8128,9 @@ static int BrokerSend_Disconnect(BrokerClient* bc, byte reason_code)
         WBLOG_DBG(bc->broker, "broker: DISCONNECT send sock=%d reason=0x%02x",
             (int)bc->sock, reason_code);
         rc = BrokerClient_WriteDirect(bc, rc);
+        if (rc > 0 || rc == MQTT_CODE_CONTINUE) {
+            bc->disconnect_sent = 1;
+        }
     }
     return rc;
 }
@@ -6344,8 +8140,36 @@ static int BrokerSend_Disconnect(BrokerClient* bc, byte reason_code)
 /* Packet handlers                                                             */
 /* -------------------------------------------------------------------------- */
 
-/* Returns: > 0 success, 0 auth rejected (CONNACK sent with refused),
- *          < 0 error */
+/* Wipe the plaintext CONNECT in bc->rx_buf (the decoded username, password
+ * and v5 authentication data point into it) and the bc->username /
+ * bc->password copies. Nothing reads them once CONNECT is handled. */
+static void BrokerClient_ScrubConnect(BrokerClient* bc, int rx_len)
+{
+    BROKER_FORCE_ZERO(bc->rx_buf, (word32)rx_len);
+#ifdef WOLFMQTT_BROKER_AUTH
+#ifdef WOLFMQTT_STATIC_MEMORY
+    BROKER_FORCE_ZERO(bc->username, BROKER_MAX_USERNAME_LEN);
+    BROKER_FORCE_ZERO(bc->password, BROKER_MAX_PASSWORD_LEN);
+#else
+    if (bc->username != NULL) {
+        BROKER_FORCE_ZERO(bc->username, XSTRLEN(bc->username) + 1);
+    }
+    if (bc->password != NULL) {
+        BROKER_FORCE_ZERO(bc->password, (size_t)bc->password_len + 1);
+    }
+#endif
+    bc->password_len = 0;
+#endif
+}
+
+/* Returns: > 0 when an accepted CONNACK was fully written.
+ *          0 when the CONNECT was refused for any reason (authentication,
+ *            protocol level, ClientId, quota); the refusal CONNACK has been
+ *            sent, or is still pending when bc->connack_pending_len != 0.
+ *          MQTT_CODE_CONTINUE (dynamic memory builds) when an accepted
+ *            CONNACK is only partly written and bc->connack_pending_len is
+ *            set; the client is kept.
+ *          Any other value < 0 is an error. */
 static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
@@ -6357,23 +8181,23 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #ifdef WOLFMQTT_STATIC_MEMORY
     BrokerStaticOrphanSession* orphan = NULL;
     int had_static_session = 0;
-#else
-    int ack_len = 0;
 #endif
+    int ack_len = 0;
     /* [MQTT-3.2.2-2] Session Present is set when an accepted
-     * CleanSession=0 connection finds stored session state for the
-     * client_id. The MQTT spec defines Session state as more than
-     * subscriptions (in-flight QoS 1/2 PUBLISH, unacknowledged PUBREL,
-     * outstanding packet identifiers); this broker only persists
-     * subscriptions across disconnects today (BrokerSubs_OrphanClient
-     * keeps them, but per-message QoS 2 state in bc->qos2_in_flight is
-     * dropped). If broker session persistence ever widens to cover QoS
-     * state, the source of session_present needs to widen too - a
-     * BrokerSession_HasStoredState() helper is the natural extension
-     * point. */
+     * CleanSession=0 connection resumes stored Session state for the
+     * client_id. A resumed Session can carry subscriptions, queued and
+     * in-flight outbound QoS 1/2 messages, and inbound QoS 2 identifiers
+     * awaiting PUBREL, whether taken over from a still-connected client or
+     * reclaimed from an orphaned or restored Session. Each takeover and
+     * reclaim path below sets session_present when it carries any of that
+     * state over; a new kind of Session state must do the same. */
     int session_present = 0;
 #ifdef WOLFMQTT_V5
     int auto_assigned = 0;
+#endif
+#if defined(WOLFMQTT_BROKER_WILL) && defined(WOLFMQTT_STATIC_MEMORY) && \
+    (defined(WOLFMQTT_V5) || WOLFMQTT_MAX_QOS >= 1)
+    int will_props_len = 0;
 #endif
 
     XMEMSET(&mc, 0, sizeof(mc));
@@ -6387,7 +8211,18 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: CONNECT recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Connect(bc->rx_buf, rx_len, &mc);
-    if (rc < 0) {
+    /* The decoder records the Protocol Level once the Protocol Name checks
+     * out, before the rest of the packet, whose layout depends on that
+     * level. A CONNECT for a level this build does not support may then fail
+     * to decode, yet [MQTT-3.1.2-2] still calls for CONNACK 0x01: let it
+     * reach the unsupported-level refusal below. Level 0 means the decoder
+     * stopped before reading it. */
+    if (rc < 0 && (mc.protocol_level == 0 ||
+            mc.protocol_level == MQTT_CONNECT_PROTOCOL_LEVEL_4
+        #ifdef WOLFMQTT_V5
+            || mc.protocol_level == MQTT_CONNECT_PROTOCOL_LEVEL_5
+        #endif
+            )) {
         WBLOG_ERR(broker, "broker: CONNECT decode failed rc=%d", rc);
     #ifdef WOLFMQTT_V5
         if (mc.props) { (void)MqttProps_Free(mc.props); }
@@ -6760,6 +8595,9 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
                 BrokerLog_Sanitize((bc->username && bc->username[0])
                     ? bc->username : "(null)"));
             #endif
+        #ifndef WOLFMQTT_BROKER_NO_LOG
+            BrokerLog_SanitizeClear();
+        #endif
         #ifdef WOLFMQTT_V5
             if (mc.protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
                 ack.return_code = MQTT_REASON_BAD_USER_OR_PASS;
@@ -6817,6 +8655,27 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
             goto send_connack;
         }
     #endif
+    #ifndef BROKER_ALLOW_CLIENT_DOLLAR_TOPICS
+        /* MQTT 3.1.1 and 5.0 section 4.7.2: the Will Topic is a Topic Name
+         * from the client, so the rule refusing client PUBLISHes to '$'
+         * Topic Names applies to it too. */
+        if (mc.lwt_msg->topic_name != NULL &&
+                mc.lwt_msg->topic_name_len > 0 &&
+                mc.lwt_msg->topic_name[0] == '$') {
+            WBLOG_ERR(broker, "broker: LWT topic is a reserved $ topic "
+                "sock=%d", (int)bc->sock);
+        #ifdef WOLFMQTT_V5
+            if (mc.protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                ack.return_code = MQTT_REASON_TOPIC_NAME_INVALID;
+            }
+            else
+        #endif
+            {
+                ack.return_code = MQTT_CONNECT_ACK_CODE_REFUSED_UNAVAIL;
+            }
+            goto send_connack;
+        }
+    #endif
         if (mc.lwt_msg->total_len > BROKER_MAX_WILL_PAYLOAD_LEN) {
             WBLOG_ERR(broker,
                 "broker: LWT payload too large (%u > %d) sock=%d",
@@ -6833,6 +8692,42 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
             }
             goto send_connack;
         }
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_STATIC_MEMORY)
+        /* Will Properties are v5 only. Refuse rather than drop any. */
+        will_props_len = BrokerWill_EncodeProps(mc.lwt_msg->props, NULL);
+        if (will_props_len > BROKER_MAX_WILL_PROPS_LEN ||
+                BrokerWill_CountProps(mc.lwt_msg->props) >
+                    BROKER_WILL_PROPS_STACK_ENTRIES) {
+            WBLOG_ERR(broker,
+                "broker: LWT properties too large (max %d) sock=%d",
+                BROKER_MAX_WILL_PROPS_LEN, (int)bc->sock);
+            ack.return_code = MQTT_REASON_PACKET_TOO_LARGE;
+            goto send_connack;
+        }
+#endif
+#if defined(WOLFMQTT_STATIC_MEMORY) && WOLFMQTT_MAX_QOS >= 1
+        /* A Will at QoS 1/2 after the WOLFMQTT_MAX_QOS limit may be queued
+         * for an offline Session, so payload and properties must fit one
+         * offline slot together. */
+        if (mc.lwt_msg->qos > MQTT_QOS_0 &&
+                (word32)will_props_len + mc.lwt_msg->total_len >
+                    BROKER_MAX_STATIC_OFFLINE_DATA_LEN) {
+            WBLOG_ERR(broker,
+                "broker: LWT payload and properties too large (max %d) "
+                "sock=%d", BROKER_MAX_STATIC_OFFLINE_DATA_LEN,
+                (int)bc->sock);
+        #ifdef WOLFMQTT_V5
+            if (mc.protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                ack.return_code = MQTT_REASON_PACKET_TOO_LARGE;
+            }
+            else
+        #endif
+            {
+                ack.return_code = MQTT_CONNECT_ACK_CODE_REFUSED_UNAVAIL;
+            }
+            goto send_connack;
+        }
+#endif
 #ifdef WOLFMQTT_V5
         /* [MQTT-3.2.2-11] A v5 Server that caps Maximum QoS below the requested
          * Will QoS must refuse the connection, not silently downgrade the Will
@@ -6860,6 +8755,262 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #endif
 #endif
     }
+#endif
+
+    /* Store the Will and build the CONNACK properties that acceptance depends
+     * on before any existing Session is touched. A refusal from here on must
+     * leave a connected client with the same ClientId, and every stored
+     * Session, as they were. */
+    BrokerClient_ClearWill(bc);
+#ifdef WOLFMQTT_BROKER_WILL
+    if (mc.enable_lwt && mc.lwt_msg != NULL) {
+        int will_stored = 1;
+        if (mc.lwt_msg->topic_name != NULL &&
+            mc.lwt_msg->topic_name_len > 0) {
+            BROKER_STORE_STR(bc->will_topic, mc.lwt_msg->topic_name,
+                mc.lwt_msg->topic_name_len, BROKER_MAX_TOPIC_LEN);
+#ifndef WOLFMQTT_STATIC_MEMORY
+            if (bc->will_topic == NULL) {
+                will_stored = 0;
+            }
+#endif
+        }
+        if (will_stored && mc.lwt_msg->total_len > 0 &&
+                mc.lwt_msg->buffer != NULL) {
+            word16 wp_len;
+            wp_len = (word16)mc.lwt_msg->total_len;
+#ifdef WOLFMQTT_STATIC_MEMORY
+            XMEMCPY(bc->will_payload, mc.lwt_msg->buffer, wp_len);
+#else
+            bc->will_payload = (byte*)WOLFMQTT_MALLOC(wp_len);
+            if (bc->will_payload != NULL) {
+                XMEMCPY(bc->will_payload, mc.lwt_msg->buffer, wp_len);
+            }
+            else {
+                wp_len = 0;
+                will_stored = 0;
+            }
+#endif
+            bc->will_payload_len = wp_len;
+        }
+#ifdef WOLFMQTT_V5
+        if (will_stored && BrokerClient_StoreWillProps(bc,
+                mc.lwt_msg->props) != MQTT_CODE_SUCCESS) {
+            will_stored = 0;
+        }
+#endif
+        if (!will_stored) {
+            /* A Will missing its topic or payload would be dropped or
+             * published altered, so refuse the connection instead. */
+            WBLOG_ERR(broker, "broker: LWT alloc failed sock=%d",
+                (int)bc->sock);
+            BrokerClient_ClearWill(bc);
+        #ifdef WOLFMQTT_V5
+            if (mc.protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                ack.return_code = MQTT_REASON_SERVER_UNAVAILABLE;
+            }
+            else
+        #endif
+            {
+                ack.return_code = MQTT_CONNECT_ACK_CODE_REFUSED_UNAVAIL;
+            }
+            goto send_connack;
+        }
+        /* Clamp will QoS to this build's Maximum QoS. A v5 Will over the cap
+         * was already refused above, so this only downgrades v3.1.1, which has
+         * no Maximum QoS advertisement to reject against. */
+        bc->will_qos = (mc.lwt_msg->qos > WOLFMQTT_MAX_QOS) ?
+            (MqttQoS)WOLFMQTT_MAX_QOS : mc.lwt_msg->qos;
+        bc->will_retain = mc.lwt_msg->retain;
+        bc->will_delay_sec = 0;
+#ifdef WOLFMQTT_V5
+        if (mc.lwt_msg->props != NULL) {
+            MqttProp* prop = BrokerProps_Find(mc.lwt_msg->props,
+                MQTT_PROP_WILL_DELAY_INTERVAL);
+            if (prop != NULL) {
+                /* [MQTT-3.1.2.11.5] Honor the negotiated value, but clamp to a
+                 * sane maximum so a client advertising a huge delay cannot
+                 * hold a pending-will slot indefinitely. */
+                if (prop->data_int > BROKER_MAX_WILL_DELAY_SEC) {
+                    bc->will_delay_sec = BROKER_MAX_WILL_DELAY_SEC;
+                }
+                else {
+                    bc->will_delay_sec = prop->data_int;
+                }
+            }
+        }
+#endif
+        bc->has_will = 1;
+        WBLOG_DBG(broker, "broker: LWT stored sock=%d topic=%s qos=%d retain=%d "
+            "len=%u delay=%u", (int)bc->sock, BrokerLog_Sanitize(bc->will_topic),
+            bc->will_qos, bc->will_retain,
+            (unsigned)bc->will_payload_len,
+            (unsigned)bc->will_delay_sec);
+    }
+#endif /* WOLFMQTT_BROKER_WILL */
+
+#ifdef WOLFMQTT_V5
+    /* Release the decoded CONNECT and Will properties before building the
+     * CONNACK: they share the fixed property pool, and a CONNECT carrying many
+     * User Properties would otherwise exhaust it and drop the mandatory
+     * Assigned Client Identifier added below. */
+    if (mc.props != NULL) {
+        (void)MqttProps_Free(mc.props);
+        mc.props = NULL;
+    }
+    if (lwt.props != NULL) {
+        (void)MqttProps_Free(lwt.props);
+        lwt.props = NULL;
+    }
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        MqttProp* prop;
+        int adv_failed = 0;
+
+        /* [MQTT-3.1.3-6] Echo any server-assigned ClientId to v5 clients.
+         * Keyed off auto_assigned (set in the auto-id branch above) so this
+         * stays true to its name even if a future code path populates
+         * bc->client_id from another source (e.g., a TLS-cert identity). */
+        if (auto_assigned) {
+            prop = MqttProps_Add(&ack.props);
+            if (prop != NULL) {
+                prop->type = MQTT_PROP_ASSIGNED_CLIENT_ID;
+                prop->data_str.str = bc->client_id;
+                prop->data_str.len = (word16)XSTRLEN(bc->client_id);
+            }
+            else {
+                /* [MQTT-3.1.3-6] An empty-ClientId client must be told its
+                 * assigned id; refuse rather than accept an unusable connection
+                 * when the property pool cannot hold it. */
+                ack.return_code = MQTT_REASON_SERVER_UNAVAILABLE;
+                goto send_connack;
+            }
+        }
+
+        /* Advertise feature availability. An absent availability property
+         * means the feature is supported (MQTT 5.0 sections 3.2.2.3.11,
+         * 3.2.2.3.12 and 3.2.2.3.15), so failing to add one that reports an
+         * unsupported feature must refuse the connection. */
+        prop = MqttProps_Add(&ack.props);
+        if (prop != NULL) {
+            prop->type = MQTT_PROP_RETAIN_AVAIL;
+    #ifdef WOLFMQTT_BROKER_RETAINED
+            prop->data_byte = 1;
+    #else
+            prop->data_byte = 0;
+    #endif
+        }
+    #ifndef WOLFMQTT_BROKER_RETAINED
+        else {
+            adv_failed = 1;
+        }
+    #endif
+        prop = MqttProps_Add(&ack.props);
+        if (prop != NULL) {
+            prop->type = MQTT_PROP_WILDCARD_SUB_AVAIL;
+    #ifdef WOLFMQTT_BROKER_WILDCARDS
+            prop->data_byte = 1;
+    #else
+            prop->data_byte = 0;
+    #endif
+        }
+    #ifndef WOLFMQTT_BROKER_WILDCARDS
+        else {
+            adv_failed = 1;
+        }
+    #endif
+        /* Shared Subscriptions are not implemented. */
+        prop = MqttProps_Add(&ack.props);
+        if (prop != NULL) {
+            prop->type = MQTT_PROP_SHARED_SUBSCRIPTION_AVAIL;
+            prop->data_byte = 0;
+        }
+        else {
+            adv_failed = 1;
+        }
+        /* Subscription Identifiers are not implemented, and their absence
+         * would mean supported (MQTT 5.0 section 3.2.2.3.12). */
+        prop = MqttProps_Add(&ack.props);
+        if (prop != NULL) {
+            prop->type = MQTT_PROP_SUBSCRIPTION_ID_AVAIL;
+            prop->data_byte = 0;
+        }
+        else {
+            adv_failed = 1;
+        }
+        /* [MQTT-3.2.2.3.4] Maximum QoS property MUST be 0 or 1. Absence
+         * of the property signals server supports Maximum QoS 2. Emitting
+         * Maximum QoS = 2 is a Protocol Error and strict v5 clients (e.g.
+         * mosquitto) will disconnect on receipt. Emit the property only
+         * when this build caps below QoS 2 via WOLFMQTT_MAX_QOS, and
+         * refuse the connection when it cannot be added. */
+    #if WOLFMQTT_MAX_QOS < 2
+        prop = MqttProps_Add(&ack.props);
+        if (prop != NULL) {
+            prop->type = MQTT_PROP_MAX_QOS;
+            prop->data_byte = (byte)WOLFMQTT_MAX_QOS;
+        }
+        else {
+            adv_failed = 1;
+        }
+    #endif
+        /* [MQTT-3.2.2.3.3] Receive Maximum. Advertise the broker's
+         * per-client inbound QoS 1/2 cap so well-behaved publishers can
+         * pace themselves. We accept up to BROKER_MAX_INBOUND_QOS2
+         * concurrent QoS 2 PUBLISHes awaiting PUBREL ([MQTT-4.3.3]); use
+         * the same number as the wire value. Absence would mean 65535, so
+         * refuse the connection when it cannot be added. The property MUST
+         * NOT be 0 - we skip the emission entirely in that (unreachable)
+         * case so a future tunable down to 0 cannot send an illegal value.
+         * The cap applies in both dynamic and static memory modes. */
+        if (BROKER_MAX_INBOUND_QOS2 > 0) {
+            prop = MqttProps_Add(&ack.props);
+            if (prop != NULL) {
+                prop->type = MQTT_PROP_RECEIVE_MAX;
+                prop->data_short =
+                    (BROKER_MAX_INBOUND_QOS2 > 0xFFFF) ?
+                    (word16)0xFFFF :
+                    (word16)BROKER_MAX_INBOUND_QOS2;
+            }
+            else {
+                adv_failed = 1;
+            }
+        }
+        if (adv_failed) {
+            WBLOG_ERR(broker, "broker: CONNACK property alloc failed sock=%d",
+                (int)bc->sock);
+            ack.return_code = MQTT_REASON_SERVER_UNAVAILABLE;
+            goto send_connack;
+        }
+    }
+#endif
+
+#if defined(WOLFMQTT_V5) && defined(WOLFMQTT_BROKER_WILL)
+    /* [MQTT-3.1.2-8] A delayed Will may only be published after its delay
+     * or Session end, so it needs a pending-Will slot when the connection
+     * ends. Refuse the CONNECT (Quota exceeded, MQTT 5.0 section 3.2.2.2)
+     * when none can be reserved, instead of publishing the Will early.
+     * Checked before any Session storage is reserved or updated below, so
+     * the refusal leaves every Session as it was. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            bc->session_expiry_sec != 0 &&
+            BrokerPendingWill_Reserved(broker, bc) >=
+                BROKER_MAX_PENDING_WILLS) {
+        WBLOG_ERR(broker, "broker: pending-will quota exceeded sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        goto send_connack;
+    }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    /* Reserve its storage too, so deferring it at disconnect cannot fail. */
+    if (bc->has_will && bc->will_delay_sec > 0 &&
+            bc->session_expiry_sec != 0 &&
+            BrokerPendingWill_Reserve(bc) != MQTT_CODE_SUCCESS) {
+        WBLOG_ERR(broker, "broker: pending-will reserve failed sock=%d",
+            (int)bc->sock);
+        ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        goto send_connack;
+    }
+#endif
 #endif
 
 #ifdef WOLFMQTT_STATIC_MEMORY
@@ -6892,6 +9043,28 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
         orphan = BrokerStaticOrphan_Find(broker, bc->client_id);
         had_static_session = (orphan != NULL);
     }
+#else
+    /* Bound persistent Sessions the same way: at BROKER_MAX_PERSIST_SESSIONS
+     * a new one is refused here, rather than admitted and later made room for
+     * by evicting another client's saved Session when this one goes offline.
+     * Resuming or taking over this ClientId's own Session is not counted. */
+    if (bc->session_expiry_sec != 0 && BROKER_STR_VALID(bc->client_id) &&
+            BrokerSession_CountOthers(broker, bc->client_id) >=
+                BROKER_MAX_PERSIST_SESSIONS) {
+        WBLOG_ERR(broker,
+            "broker: persistent-session quota exceeded sock=%d",
+            (int)bc->sock);
+    #ifdef WOLFMQTT_V5
+        if (mc.protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+            ack.return_code = MQTT_REASON_QUOTA_EXCEEDED;
+        }
+        else
+    #endif
+        {
+            ack.return_code = MQTT_CONNECT_ACK_CODE_REFUSED_UNAVAIL;
+        }
+        goto send_connack;
+    }
 #endif
 
     bc->session_established = 1;
@@ -6899,14 +9072,24 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
     if (rc > 0 && BROKER_STR_VALID(bc->client_id)) {
         BrokerClient* old;
 
-        /* Cancel any pending will for this client_id (reconnect) */
-        BrokerPendingWill_Cancel(broker, bc->client_id);
+        /* A pending Will for this client_id is cancelled when its Session is
+         * resumed [MQTT-3.1.3-9], and published when Clean Start 1 ends that
+         * Session (MQTT 5.0 section 3.1.3.2.2), as on takeover. */
+        if (mc.clean_session) {
+            BrokerPendingWill_PublishNow(broker, bc->client_id);
+        }
+        else {
+            BrokerPendingWill_Cancel(broker, bc->client_id);
+        }
 
         old = BrokerClient_FindByClientId(broker, bc->client_id, bc);
         if (old != NULL) {
             WBLOG_INFO(broker, "broker: duplicate client_id=%s, disconnecting "
                 "old sock=%d", BrokerLog_Sanitize(bc->client_id),
                 (int)old->sock);
+#ifndef WOLFMQTT_STATIC_MEMORY
+            old->takeover_closing = 1;
+#endif
 #ifdef ENABLE_MQTT_WEBSOCKET
             /* Guard old across its takeover fan-out: a re-entrant
              * LWS_CALLBACK_CLOSED for old's dropped socket must take the
@@ -6922,9 +9105,23 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
                 BrokerClient_PublishWill(broker, old);
             }
             else {
+#ifdef WOLFMQTT_BROKER_WILL
+                /* MQTT 5.0 section 3.1.4: a resumed Session suppresses a
+                 * delayed Will [MQTT-3.1.3-9]; an ending Session or a zero
+                 * Will Delay publishes it now. Done before the DISCONNECT so
+                 * a copy for the old connection itself (subscribed to its
+                 * own Will topic) is not written after it [MQTT-3.14.4-1]. */
+                if (old->will_delay_sec > 0 && !mc.clean_session &&
+                        old->session_expiry_sec != 0) {
+                    BrokerClient_ClearWill(old);
+                }
+                else {
+                    old->will_delay_sec = 0;
+                    BrokerClient_PublishWill(broker, old);
+                }
+#endif
                 BrokerSend_Disconnect(old,
                     MQTT_REASON_SESSION_TAKEN_OVER);
-                BrokerClient_ClearWill(old);
             }
 #else
             BrokerClient_PublishWill(broker, old);
@@ -6940,11 +9137,36 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
              * and QoS2 state must not carry into the new client. Matches the
              * old_persists check the QoS2 takeover helper already applies. */
             if (!mc.clean_session && old->session_expiry_sec != 0) {
+                /* The old connection's persistent Session is being resumed,
+                 * even when it holds no subscriptions or queued messages:
+                 * that is still Session state (MQTT 3.1.1 section 3.1.2.4,
+                 * [MQTT-3.2.2-2]; MQTT 5.0 section 4.1, [MQTT-3.2.2-3]). */
+                if (old->session_established) {
+                    session_present = 1;
+                }
                 /* Reassociate old client's subs to new client */
                 if (BrokerSubs_ReassociateClient(broker, bc->client_id, bc)
                     > 0) {
                     session_present = 1;
                 }
+#ifndef WOLFMQTT_STATIC_MEMORY
+                /* [MQTT-4.4.0-1] Keep pending and in-flight deliveries in the
+                 * resumed Session before freeing the old connection. */
+                BrokerClient_DropPartialQos0(broker, old);
+                if (old->out_q_head != NULL) {
+                    bc->out_q_head = old->out_q_head;
+                    bc->out_q_tail = old->out_q_tail;
+                    bc->out_q_count = old->out_q_count;
+                    bc->out_q_inflight = 0;
+                    old->out_q_head = NULL;
+                    old->out_q_tail = NULL;
+                    old->out_q_count = 0;
+                    old->out_q_inflight = 0;
+
+                    BrokerClient_ResumeOutQueue(broker, bc);
+                    session_present = 1;
+                }
+#endif
             #if WOLFMQTT_MAX_QOS >= 2
                 /* Carry inbound QoS2 dedup state so a retransmit after the
                  * takeover is still recognized, but only from a surviving
@@ -7036,9 +9258,9 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #else
         else {
             /* Persistent session reconnect: pick up any queued messages
-             * left by the prior incarnation. Inherits session_expiry
-             * from the orphan when this CONNECT did not specify one.
-             * Drain is invoked further down, after CONNACK is sent. */
+             * left by the prior incarnation. The Session Expiry Interval
+             * comes from this CONNECT [MQTT-3.1.2.11.2]. Drain is invoked
+             * further down, after CONNACK is sent. */
             if (BrokerOrphan_Reclaim(broker, bc)) {
                 session_present = 1;
             }
@@ -7046,63 +9268,12 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
 #endif
     }
 
-    /* Store Last Will and Testament */
-    BrokerClient_ClearWill(bc);
-#ifdef WOLFMQTT_BROKER_WILL
-    if (mc.enable_lwt && mc.lwt_msg != NULL) {
-        if (mc.lwt_msg->topic_name != NULL &&
-            mc.lwt_msg->topic_name_len > 0) {
-            BROKER_STORE_STR(bc->will_topic, mc.lwt_msg->topic_name,
-                mc.lwt_msg->topic_name_len, BROKER_MAX_TOPIC_LEN);
-        }
-        if (mc.lwt_msg->total_len > 0 && mc.lwt_msg->buffer != NULL) {
-            word16 wp_len;
-            wp_len = (word16)mc.lwt_msg->total_len;
-#ifdef WOLFMQTT_STATIC_MEMORY
-            XMEMCPY(bc->will_payload, mc.lwt_msg->buffer, wp_len);
-#else
-            bc->will_payload = (byte*)WOLFMQTT_MALLOC(wp_len);
-            if (bc->will_payload != NULL) {
-                XMEMCPY(bc->will_payload, mc.lwt_msg->buffer, wp_len);
-            }
-            else {
-                wp_len = 0;
-            }
-#endif
-            bc->will_payload_len = wp_len;
-        }
-        /* Clamp will QoS to this build's Maximum QoS. A v5 Will over the cap
-         * was already refused above, so this only downgrades v3.1.1, which has
-         * no Maximum QoS advertisement to reject against. */
-        bc->will_qos = (mc.lwt_msg->qos > WOLFMQTT_MAX_QOS) ?
-            (MqttQoS)WOLFMQTT_MAX_QOS : mc.lwt_msg->qos;
-        bc->will_retain = mc.lwt_msg->retain;
-        bc->will_delay_sec = 0;
 #ifdef WOLFMQTT_V5
-        if (mc.lwt_msg->props != NULL) {
-            MqttProp* prop = BrokerProps_Find(mc.lwt_msg->props,
-                MQTT_PROP_WILL_DELAY_INTERVAL);
-            if (prop != NULL) {
-                /* [MQTT-3.1.2.11.5] Honor the negotiated value, but clamp to a
-                 * sane maximum so a client advertising a huge delay cannot
-                 * hold a pending-will slot indefinitely. */
-                if (prop->data_int > BROKER_MAX_WILL_DELAY_SEC) {
-                    bc->will_delay_sec = BROKER_MAX_WILL_DELAY_SEC;
-                }
-                else {
-                    bc->will_delay_sec = prop->data_int;
-                }
-            }
-        }
-#endif
-        bc->has_will = 1;
-        WBLOG_DBG(broker, "broker: LWT stored sock=%d topic=%s qos=%d retain=%d "
-            "len=%u delay=%u", (int)bc->sock, BrokerLog_Sanitize(bc->will_topic),
-            bc->will_qos, bc->will_retain,
-            (unsigned)bc->will_payload_len,
-            (unsigned)bc->will_delay_sec);
+    if (session_present &&
+            bc->protocol_level < MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        BrokerSession_DropV5Options(broker, bc);
     }
-#endif /* WOLFMQTT_BROKER_WILL */
+#endif
 
     /* Credentials were already validated above, before any session-state
      * mutation. [MQTT-3.2.2-2]: when the accepted CleanSession=0 connection
@@ -7112,104 +9283,6 @@ static int BrokerHandle_Connect(BrokerClient* bc, int rx_len,
      * Present=0 on a refused CONNACK. */
     ack.flags = session_present ? MQTT_CONNECT_ACK_FLAG_SESSION_PRESENT : 0;
     ack.return_code = MQTT_CONNECT_ACK_CODE_ACCEPTED;
-#ifdef WOLFMQTT_V5
-    ack.props = NULL;
-
-    /* Release the decoded CONNECT and Will properties before building the
-     * CONNACK: they share the fixed property pool, and a CONNECT carrying many
-     * User Properties would otherwise exhaust it and drop the mandatory
-     * Assigned Client Identifier added below. */
-    if (mc.props != NULL) {
-        (void)MqttProps_Free(mc.props);
-        mc.props = NULL;
-    }
-    if (lwt.props != NULL) {
-        (void)MqttProps_Free(lwt.props);
-        lwt.props = NULL;
-    }
-#endif
-
-#ifdef WOLFMQTT_V5
-    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
-        ack.return_code == MQTT_CONNECT_ACK_CODE_ACCEPTED) {
-        MqttProp* prop;
-
-        /* [MQTT-3.1.3-6] Echo any server-assigned ClientId to v5 clients.
-         * Keyed off auto_assigned (set in the auto-id branch above) so this
-         * stays true to its name even if a future code path populates
-         * bc->client_id from another source (e.g., a TLS-cert identity). */
-        if (auto_assigned) {
-            prop = MqttProps_Add(&ack.props);
-            if (prop != NULL) {
-                prop->type = MQTT_PROP_ASSIGNED_CLIENT_ID;
-                prop->data_str.str = bc->client_id;
-                prop->data_str.len = (word16)XSTRLEN(bc->client_id);
-            }
-            else {
-                /* [MQTT-3.1.3-6] An empty-ClientId client must be told its
-                 * assigned id; refuse rather than accept an unusable connection
-                 * when the property pool cannot hold it. Clear the effective
-                 * session expiry first so the refused connection tears its
-                 * tentative session down instead of orphaning an unreachable
-                 * one that could evict a valid session at capacity. */
-                bc->session_expiry_sec = 0;
-                ack.return_code = MQTT_REASON_SERVER_UNAVAILABLE;
-                goto send_connack;
-            }
-        }
-
-        /* Advertise feature availability */
-        prop = MqttProps_Add(&ack.props);
-        if (prop != NULL) {
-            prop->type = MQTT_PROP_RETAIN_AVAIL;
-    #ifdef WOLFMQTT_BROKER_RETAINED
-            prop->data_byte = 1;
-    #else
-            prop->data_byte = 0;
-    #endif
-        }
-        prop = MqttProps_Add(&ack.props);
-        if (prop != NULL) {
-            prop->type = MQTT_PROP_WILDCARD_SUB_AVAIL;
-    #ifdef WOLFMQTT_BROKER_WILDCARDS
-            prop->data_byte = 1;
-    #else
-            prop->data_byte = 0;
-    #endif
-        }
-        /* [MQTT-3.2.2.3.4] Maximum QoS property MUST be 0 or 1. Absence
-         * of the property signals server supports Maximum QoS 2. Emitting
-         * Maximum QoS = 2 is a Protocol Error and strict v5 clients (e.g.
-         * mosquitto) will disconnect on receipt. Emit the property only
-         * when this build caps below QoS 2 via WOLFMQTT_MAX_QOS. */
-    #if WOLFMQTT_MAX_QOS < 2
-        prop = MqttProps_Add(&ack.props);
-        if (prop != NULL) {
-            prop->type = MQTT_PROP_MAX_QOS;
-            prop->data_byte = (byte)WOLFMQTT_MAX_QOS;
-        }
-    #endif
-
-        /* [MQTT-3.2.2.3.3] Receive Maximum. Advertise the broker's
-         * per-client inbound QoS 1/2 cap so well-behaved publishers can
-         * pace themselves. We accept up to BROKER_MAX_INBOUND_QOS2
-         * concurrent QoS 2 PUBLISHes awaiting PUBREL ([MQTT-4.3.3]); use
-         * the same number as the wire value. The property MUST NOT be
-         * 0 - we skip the emission entirely in that (unreachable) case
-         * so a future tunable down to 0 cannot send an illegal value.
-         * The cap applies in both dynamic and static memory modes. */
-        if (BROKER_MAX_INBOUND_QOS2 > 0) {
-            prop = MqttProps_Add(&ack.props);
-            if (prop != NULL) {
-                prop->type = MQTT_PROP_RECEIVE_MAX;
-                prop->data_short =
-                    (BROKER_MAX_INBOUND_QOS2 > 0xFFFF) ?
-                    (word16)0xFFFF :
-                    (word16)BROKER_MAX_INBOUND_QOS2;
-            }
-        }
-    }
-#endif
 
 send_connack:
     /* [MQTT-3.2.2-4] A refused CONNACK MUST have Session Present = 0. The
@@ -7218,15 +9291,30 @@ send_connack:
      * return_code to a refusal after that point. */
     if (ack.return_code != MQTT_CONNECT_ACK_CODE_ACCEPTED) {
         ack.flags = 0;
+        /* [MQTT-3.1.2-8] A Will is stored only for an accepted connection,
+         * and one stored before a later refusal must not be published by any
+         * close path. */
+        BrokerClient_ClearWill(bc);
+    #ifdef WOLFMQTT_V5
+        /* The CONNACK properties built before a later refusal describe an
+         * accepted connection, including any Assigned Client Identifier
+         * (MQTT 5.0 section 3.2.2.3.7), so a refusal carries none. */
+        if (ack.props != NULL) {
+            (void)MqttProps_Free(ack.props);
+            ack.props = NULL;
+        }
+    #endif
     }
     rc = MqttEncode_ConnectAck(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc), &ack);
     if (rc > 0) {
-    #ifndef WOLFMQTT_STATIC_MEMORY
         ack_len = rc;
-    #endif
         WBLOG_INFO(broker, "broker: CONNACK send sock=%d code=%d", (int)bc->sock,
             ack.return_code);
         rc = MqttPacket_Write(&bc->client, bc->tx_buf, rc);
+        if (rc != MQTT_CODE_CONTINUE) {
+            /* A v5 CONNACK can carry the Assigned Client Identifier. */
+            BROKER_FORCE_ZERO(bc->tx_buf, (word32)ack_len);
+        }
     }
 
 #ifdef WOLFMQTT_V5
@@ -7241,7 +9329,7 @@ send_connack:
     }
 #endif
 
-    /* Return 0 if auth rejected so caller can disconnect */
+    /* Return 0 for any refused CONNECT so the caller can disconnect */
     if (ack.return_code != MQTT_CONNECT_ACK_CODE_ACCEPTED) {
 #ifndef WOLFMQTT_STATIC_MEMORY
         if (rc == MQTT_CODE_CONTINUE) {
@@ -7250,9 +9338,11 @@ send_connack:
              * Closing now would deliver only the bytes already written, so the
              * client could never read why it was refused. Keep the socket open
              * until BrokerClient_ResumeConnAck finishes the write; it then
-             * performs the close. */
+             * performs the close. The credentials are not needed for that,
+             * so wipe them now instead of when the client is freed. */
             bc->connack_pending_len = ack_len;
             bc->connack_refused = 1;
+            BrokerClient_ScrubConnect(bc, rx_len);
         }
 #endif
         return 0;
@@ -7324,24 +9414,156 @@ send_connack:
      * re-auth path. Scrub them all now so credentials reside in memory only
      * for the duration of CONNECT processing rather than the whole session.
      * Refused/failed CONNECTs return earlier and are wiped when the caller
-     * frees the client. Mirrors the client-side CLIENT_FORCE_ZERO hardening
-     * in mqtt_client.c. */
-    BROKER_FORCE_ZERO(bc->rx_buf, (word32)rx_len);
-#ifdef WOLFMQTT_BROKER_AUTH
-#ifdef WOLFMQTT_STATIC_MEMORY
-    BROKER_FORCE_ZERO(bc->username, BROKER_MAX_USERNAME_LEN);
-    BROKER_FORCE_ZERO(bc->password, BROKER_MAX_PASSWORD_LEN);
-#else
-    if (bc->username != NULL) {
-        BROKER_FORCE_ZERO(bc->username, XSTRLEN(bc->username) + 1);
+     * frees the client, or above if their CONNACK is deferred. Mirrors the
+     * client-side CLIENT_FORCE_ZERO hardening in mqtt_client.c. */
+    BrokerClient_ScrubConnect(bc, rx_len);
+
+    return rc;
+}
+
+/* A decoder reports a length field that runs past a fully received packet
+ * as OUT_OF_BUFFER; that is a Malformed Packet (MQTT 5.0 section 4.13.1).
+ * A packet cut short by the receive buffer, or one over the per-packet
+ * topic limit (at_topic_limit), is not, so those keep OUT_OF_BUFFER. */
+static int BrokerDecodeRc(const BrokerClient* bc, int rx_len, int rc,
+    int at_topic_limit)
+{
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER && !at_topic_limit &&
+            bc->client.packet.header_len + bc->client.packet.remain_len <=
+                rx_len) {
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
     }
-    if (bc->password != NULL) {
-        BROKER_FORCE_ZERO(bc->password, (size_t)bc->password_len + 1);
-    }
+    return rc;
+}
+
+/* MAX_MQTT_TOPICS bounds the filters one SUBSCRIBE or UNSUBSCRIBE decodes,
+ * but the spec sets no limit ([MQTT-3.8.4-4], [MQTT-3.10.4-6]). When the
+ * decoder stops there, check the rest of the fully received packet the way
+ * the decoder does (length, filter syntax, options byte) and return how many
+ * filters follow the last decoded one at p, or a negative code if the packet
+ * is malformed or was cut short by the receive buffer. For a v5 SUBSCRIBE,
+ * *unsup reports a filter using a feature advertised as unavailable. */
+static int BrokerFilters_CountExtra(BrokerClient* bc, int rx_len, byte* p,
+    int with_options, byte* unsup)
+{
+    byte* end;
+    const char* f;
+    word16 flen = 0;
+    byte options;
+    int extra = 0;
+    int n;
+    int header_len = bc->client.packet.header_len;
+    int remain_len = bc->client.packet.remain_len;
+
+#ifndef WOLFMQTT_V5
+    (void)unsup;
 #endif
-    bc->password_len = 0;
+    if (header_len <= 0 || remain_len <= 0 ||
+            header_len + remain_len > rx_len) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+    end = &bc->rx_buf[header_len + remain_len];
+    if (p < bc->rx_buf || p > end) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    while (p < end) {
+        /* Same string checks as the decoder: length within the packet,
+         * well-formed UTF-8, no U+0000 [MQTT-1.5.3-1], [MQTT-1.5.3-2]. */
+        n = MqttDecode_String(p, &f, &flen, (word32)(end - p));
+        if (n < 0) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+        p += n;
+        if (with_options && p >= end) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+    #ifdef WOLFMQTT_V5
+        if (!MqttPacket_TopicFilterValid_ex(f, flen, bc->protocol_level)) {
+    #else
+        if (!MqttPacket_TopicFilterValid(f, flen)) {
+    #endif
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        }
+        if (with_options) {
+            options = *p++;
+        #ifdef WOLFMQTT_V5
+            if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                /* MQTT 5.0 section 3.8.3.1 */
+                if ((options & 0xC0) != 0 || (options & 0x03) > MQTT_QOS_2 ||
+                        ((options >> 4) & 0x03) == 0x03) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+                if (unsup != NULL && *unsup == 0) {
+                    if (flen >= 7 && XMEMCMP(f, "$share/", 7) == 0) {
+                        *unsup = MQTT_REASON_SS_NOT_SUPPORTED;
+                    }
+                #ifndef WOLFMQTT_BROKER_WILDCARDS
+                    else if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
+                        *unsup = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
+                    }
+                #endif
+                }
+            }
+            else
+        #endif
+            {
+                /* MQTT 3.1.1 section 3.8.3.1 */
+                if ((options & 0xFC) != 0 || (options & 0x03) > MQTT_QOS_2) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+            }
+        }
+        extra++;
+    }
+    return extra;
+}
+
+/* The decoder stopped a SUBSCRIBE at MAX_MQTT_TOPICS filters. Check and count
+ * the rest, and decode the v5 Properties again, which the failed decode
+ * released. Returns the packet length, or a negative code. */
+static int BrokerSubscribe_OverLimit(BrokerClient* bc, int rx_len,
+    MqttSubscribe* sub, int* extra, byte* unsup)
+{
+    const char* last = sub->topics[MAX_MQTT_TOPICS - 1].topic_filter;
+    word16 flen = 0;
+    int rc;
+#ifdef WOLFMQTT_V5
+    byte* p;
+    byte* end;
+    word32 props_len = 0;
+    int n;
 #endif
 
+    if (last == NULL || MqttDecode_Num((byte*)last - MQTT_DATA_LEN_SIZE,
+            &flen, MQTT_DATA_LEN_SIZE) != MQTT_DATA_LEN_SIZE) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+    }
+    rc = BrokerFilters_CountExtra(bc, rx_len, (byte*)last + flen + 1, 1,
+        unsup);
+    if (rc < 0) {
+        return rc;
+    }
+    *extra = rc;
+    rc = bc->client.packet.header_len + bc->client.packet.remain_len;
+#ifdef WOLFMQTT_V5
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        /* Packet Identifier, then the Property Length and Properties */
+        p = &bc->rx_buf[bc->client.packet.header_len + MQTT_DATA_LEN_SIZE];
+        end = &bc->rx_buf[rc];
+        n = MqttDecode_Vbi(p, &props_len, (word32)(end - p));
+        if (n < 0) {
+            return n;
+        }
+        p += n;
+        if (props_len > 0) {
+            n = MqttDecode_Props(MQTT_PACKET_TYPE_SUBSCRIBE, &sub->props, p,
+                (word32)(end - p), props_len);
+            if (n < 0) {
+                return n;
+            }
+        }
+    }
+#endif
     return rc;
 }
 
@@ -7350,22 +9572,102 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
 {
     int rc;
     int i;
+#ifdef WOLFMQTT_BROKER_PERSIST
+    int subs_changed = 0;
+#endif
     MqttSubscribe sub;
     MqttTopic topic_buf[MAX_MQTT_TOPICS];
     byte return_codes[MAX_MQTT_TOPICS];
+    int extra = 0;
+    byte extra_unsup = 0;
 
     XMEMSET(&sub, 0, sizeof(sub));
 #ifdef WOLFMQTT_V5
     sub.protocol_level = bc->protocol_level;
 #endif
     XMEMSET(topic_buf, 0, sizeof(topic_buf));
+    XMEMSET(return_codes, 0, sizeof(return_codes));
     sub.topics = topic_buf;
 
     WBLOG_INFO(broker, "broker: SUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Subscribe(bc->rx_buf, rx_len, &sub);
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER &&
+            sub.topic_count >= MAX_MQTT_TOPICS) {
+        rc = BrokerSubscribe_OverLimit(bc, rx_len, &sub, &extra,
+            &extra_unsup);
+    }
+    rc = BrokerDecodeRc(bc, rx_len, rc,
+        sub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: SUBSCRIBE decode failed rc=%d", rc);
         return rc;
+    }
+
+#ifdef WOLFMQTT_V5
+    /* Advertised as unavailable in CONNACK, so a Subscription Identifier
+     * is a Protocol Error: DISCONNECT 0xA1 and close (MQTT 5.0 section
+     * 3.2.2.3.12, [MQTT-4.13.1-1]). */
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+            BrokerProps_Find(sub.props, MQTT_PROP_SUBSCRIPTION_ID) != NULL) {
+        WBLOG_ERR(broker, "broker: SUBSCRIBE with Subscription Identifier "
+            "sock=%d", (int)bc->sock);
+        (void)MqttProps_Free(sub.props);
+        sub.props = NULL;
+        (void)BrokerSend_Disconnect(bc, MQTT_REASON_SUB_ID_NOT_SUP);
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
+    }
+
+    /* Shared Subscriptions (and, without wildcard support, wildcards) are
+     * advertised as unavailable in CONNACK, so a filter using one is a
+     * Protocol Error: DISCONNECT 0x9E / 0xA2 and close (MQTT 5.0 sections
+     * 3.2.2.3.11, 3.2.2.3.13, [MQTT-4.13.1-1]). Checked before any filter
+     * is registered. */
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        byte unsup = extra_unsup;
+
+        for (i = 0; i < sub.topic_count && i < MAX_MQTT_TOPICS &&
+                unsup == 0; i++) {
+            const char* f = sub.topics[i].topic_filter;
+            word16 flen = 0;
+
+            if (f == NULL || MqttDecode_Num((byte*)f - MQTT_DATA_LEN_SIZE,
+                    &flen, MQTT_DATA_LEN_SIZE) != MQTT_DATA_LEN_SIZE) {
+                continue;
+            }
+            if (flen >= 7 && XMEMCMP(f, "$share/", 7) == 0) {
+                unsup = MQTT_REASON_SS_NOT_SUPPORTED;
+            }
+        #ifndef WOLFMQTT_BROKER_WILDCARDS
+            else if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
+                unsup = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
+            }
+        #endif
+        }
+        if (unsup != 0) {
+            WBLOG_ERR(broker, "broker: SUBSCRIBE uses unavailable feature "
+                "reason=0x%02X sock=%d", unsup, (int)bc->sock);
+            (void)MqttProps_Free(sub.props);
+            sub.props = NULL;
+            (void)BrokerSend_Disconnect(bc, unsup);
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_PROPERTY);
+        }
+    }
+#endif
+
+    /* [MQTT-3.8.4-4] A SUBACK must answer every filter. Refuse, before any
+     * filter is registered, one this client's tx_buf cannot hold. */
+    if (extra > 0 && !BrokerAck_Fits(bc, MQTT_DATA_LEN_SIZE +
+        #ifdef WOLFMQTT_V5
+            ((bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) ? 1 : 0) +
+        #endif
+            sub.topic_count + extra)) {
+        WBLOG_ERR(broker, "broker: SUBACK for %d filters too large sock=%d",
+            sub.topic_count + extra, (int)bc->sock);
+    #ifdef WOLFMQTT_V5
+        (void)MqttProps_Free(sub.props);
+        sub.props = NULL;
+    #endif
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
     }
 
     /* Register subscriptions and build return codes */
@@ -7389,27 +9691,32 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
         #ifndef WOLFMQTT_BROKER_WILDCARDS
             /* [MQTT-3.8.3-2] (v3.1.1 section 3.8.3): when the server does not
              * support wildcard subscriptions it MUST reject any
-             * Subscription request whose filter contains a wildcard.
-             * v5 section 3.2.2.3.20 advertises this via the Wildcard
-             * Subscription Available property and section 3.9.3 reserves
-             * reason code 0xA2 (Wildcard Subscriptions not supported)
-             * specifically for this case - use it on v5 connections so
-             * the client gets the actionable diagnostic the spec
-             * defines. The decoder already validated Topic Filter
-             * syntax via MqttPacket_TopicFilterValid, so any '#' or
-             * '+' byte here is necessarily a real wildcard. */
+             * Subscription request whose filter contains a wildcard. v5
+             * connections were already closed with DISCONNECT 0xA2 above.
+             * The decoder already validated Topic Filter syntax via
+             * MqttPacket_TopicFilterValid, so any '#' or '+' byte here is
+             * necessarily a real wildcard. */
             if (MqttPacket_TopicFilterIsWildcard(f, flen)) {
                 sub_rc = MQTT_CODE_ERROR_BAD_ARG;
-            #ifdef WOLFMQTT_V5
-                if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
-                    fail_code = MQTT_REASON_WILDCARD_SUB_NOT_SUP;
-                }
-            #endif
             }
             if (sub_rc == MQTT_CODE_SUCCESS)
         #endif
             {
-                sub_rc = BrokerSubs_Add(broker, bc, f, flen, topic_qos);
+                byte options = 0;
+            #ifdef WOLFMQTT_V5
+                if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                    options = (byte)(sub.topics[i].sub_options &
+                        (MQTT_SUBSCRIBE_NO_LOCAL |
+                         MQTT_SUBSCRIBE_RETAIN_AS_PUBLISHED));
+                }
+            #endif
+                sub_rc = BrokerSubs_Add(broker, bc, f, flen, topic_qos,
+                    options);
+            #ifdef WOLFMQTT_BROKER_PERSIST
+                if (sub_rc >= 0) {
+                    subs_changed = 1;
+                }
+            #endif
             }
             if (sub_rc < 0) {
                 granted_qos = (MqttQoS)fail_code;
@@ -7491,20 +9798,29 @@ static int BrokerHandle_Subscribe(BrokerClient* bc, int rx_len,
 
     /* Use i (capped at MAX_MQTT_TOPICS) instead of sub.topic_count to
      * avoid reading past the end of the return_codes array */
-    rc = BrokerSend_SubAck(bc, sub.packet_id, return_codes, i);
-
-#ifdef WOLFMQTT_BROKER_PERSIST
-    /* Shadow-write the full subscription list for this client. Only
-     * meaningful for clean_session=0 sessions; the persist layer no-ops
-     * when no hooks are installed. */
-    if (rc > 0 && bc->session_expiry_sec != 0 &&
-            BROKER_STR_VALID(bc->client_id)) {
-        (void)BrokerPersist_PutSubs(broker, bc->client_id);
-    }
-#endif
+    /* Filters past MAX_MQTT_TOPICS are refused one by one [MQTT-3.8.4-5];
+     * v5 reports Quota exceeded (MQTT 5.0 section 3.9.3). */
+    rc = BrokerSend_SubAckEx(bc, sub.packet_id, return_codes, i, extra,
+    #ifdef WOLFMQTT_V5
+        (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) ?
+            (byte)MQTT_REASON_QUOTA_EXCEEDED :
+    #endif
+            (byte)MQTT_SUBSCRIBE_ACK_CODE_FAILURE);
 
 #ifdef WOLFMQTT_BROKER_RETAINED
 subscribe_cleanup:
+#endif
+#ifdef WOLFMQTT_BROKER_PERSIST
+    /* Shadow-write the full subscription list for this client. Only
+     * meaningful for clean_session=0 sessions; the persist layer no-ops
+     * when no hooks are installed. Keyed on the in-memory list having
+     * changed, not on the SUBACK write: a deferred or failed SUBACK, or a
+     * retained delivery that failed after some filters were added, leaves
+     * those subscriptions in the Session all the same. */
+    if (subs_changed && bc->session_expiry_sec != 0 &&
+            BROKER_STR_VALID(bc->client_id)) {
+        (void)BrokerPersist_PutSubs(broker, bc->client_id);
+    }
 #endif
 #ifdef WOLFMQTT_V5
     if (sub.props) {
@@ -7514,17 +9830,83 @@ subscribe_cleanup:
     return rc;
 }
 
+/* Remove the extra_count filters past MAX_MQTT_TOPICS starting at p (already
+ * checked by BrokerFilters_CountExtra) and encode into bc->tx_buf an UNSUBACK
+ * that also carries, in v5, a Reason Code for each of them (MQTT 5.0 section
+ * 3.11.3). ack holds the codes for the decoded filters. Returns the length. */
+static int BrokerSend_UnsubAckExtra(MqttBroker* broker, BrokerClient* bc,
+    const MqttUnsubscribeAck* ack, byte* p, int extra_count
+#ifdef WOLFMQTT_BROKER_PERSIST
+    , int* subs_changed
+#endif
+    )
+{
+    int remain_len = MQTT_DATA_LEN_SIZE;
+    int pos = 0;
+    int i;
+    int removed;
+    word16 flen = 0;
+    int codes = 0;
+
+#ifdef WOLFMQTT_V5
+    if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+        codes = 1;
+        remain_len += 1 + ack->reason_code_count + extra_count;
+    }
+#endif
+    if (!BrokerAck_Fits(bc, remain_len)) {
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+    bc->tx_buf[pos++] = MQTT_PACKET_TYPE_SET(MQTT_PACKET_TYPE_UNSUBSCRIBE_ACK);
+    pos += MqttEncode_Vbi(&bc->tx_buf[pos], (word32)remain_len);
+    pos += MqttEncode_Num(&bc->tx_buf[pos], ack->packet_id);
+#ifdef WOLFMQTT_V5
+    if (codes) {
+        bc->tx_buf[pos++] = 0; /* Property Length */
+        for (i = 0; i < ack->reason_code_count; i++) {
+            bc->tx_buf[pos++] = ack->reason_codes[i];
+        }
+    }
+#endif
+    for (i = 0; i < extra_count; i++) {
+        (void)MqttDecode_Num(p, &flen, MQTT_DATA_LEN_SIZE);
+        p += MQTT_DATA_LEN_SIZE;
+        removed = BrokerSubs_Remove(broker, bc, (const char*)p, flen);
+        p += flen;
+    #ifdef WOLFMQTT_BROKER_PERSIST
+        if (removed) {
+            *subs_changed = 1;
+        }
+    #endif
+        if (codes) {
+        #ifdef WOLFMQTT_V5
+            bc->tx_buf[pos++] = removed ? MQTT_REASON_SUCCESS :
+                MQTT_REASON_NO_SUB_EXIST;
+        #endif
+        }
+        else {
+            (void)removed;
+        }
+    }
+    return pos;
+}
+
 static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
     MqttBroker* broker)
 {
     int rc;
     int i;
+#ifdef WOLFMQTT_BROKER_PERSIST
+    int subs_changed = 0;
+#endif
     MqttUnsubscribe unsub;
     MqttUnsubscribeAck ack;
     MqttTopic topic_buf[MAX_MQTT_TOPICS];
 #ifdef WOLFMQTT_V5
     byte reasons[MAX_MQTT_TOPICS];
 #endif
+    int extra = 0;
+    byte* extra_p = NULL;
 
     XMEMSET(&unsub, 0, sizeof(unsub));
 #ifdef WOLFMQTT_V5
@@ -7535,22 +9917,71 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
 
     WBLOG_INFO(broker, "broker: UNSUBSCRIBE recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Unsubscribe(bc->rx_buf, rx_len, &unsub);
+    if (rc == MQTT_CODE_ERROR_OUT_OF_BUFFER &&
+            unsub.topic_count >= MAX_MQTT_TOPICS) {
+        /* More filters than the decoder keeps: each is still removed below,
+         * since a v3.1.1 UNSUBACK cannot report a refusal. */
+        const char* last = unsub.topics[MAX_MQTT_TOPICS - 1].topic_filter;
+        word16 last_len = 0;
+
+        if (last != NULL && MqttDecode_Num((byte*)last - MQTT_DATA_LEN_SIZE,
+                &last_len, MQTT_DATA_LEN_SIZE) == MQTT_DATA_LEN_SIZE) {
+            extra_p = (byte*)last + last_len;
+            rc = BrokerFilters_CountExtra(bc, rx_len, extra_p, 0, NULL);
+            if (rc >= 0) {
+                extra = rc;
+                rc = bc->client.packet.header_len +
+                    bc->client.packet.remain_len;
+            }
+        }
+    }
+    rc = BrokerDecodeRc(bc, rx_len, rc,
+        unsub.topic_count >= MAX_MQTT_TOPICS);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: UNSUBSCRIBE decode failed rc=%d", rc);
         return rc;
     }
 
+#ifdef WOLFMQTT_V5
+    /* [MQTT-3.11.3-1] A v5 UNSUBACK carries a Reason Code per filter.
+     * Refuse, before any filter is removed, one this client's tx_buf cannot
+     * hold, so no filter is left half applied. */
+    if (extra > 0 && bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5 &&
+            !BrokerAck_Fits(bc, MQTT_DATA_LEN_SIZE + 1 + unsub.topic_count +
+                extra)) {
+        WBLOG_ERR(broker, "broker: UNSUBACK for %d filters too large sock=%d",
+            unsub.topic_count + extra, (int)bc->sock);
+        if (unsub.props != NULL) {
+            (void)MqttProps_Free(unsub.props);
+            unsub.props = NULL;
+        }
+        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+    }
+#endif
+
     /* Remove subscriptions and populate reason codes */
     for (i = 0; i < unsub.topic_count && i < MAX_MQTT_TOPICS; i++) {
         const char* f = unsub.topics[i].topic_filter;
         word16 flen = 0;
+#ifdef WOLFMQTT_V5
+        reasons[i] = MQTT_REASON_UNSPECIFIED_ERR;
+#endif
         if (f && MqttDecode_Num((byte*)f - MQTT_DATA_LEN_SIZE,
                 &flen, MQTT_DATA_LEN_SIZE) == MQTT_DATA_LEN_SIZE) {
-            BrokerSubs_Remove(broker, bc, f, flen);
+            if (BrokerSubs_Remove(broker, bc, f, flen)) {
+            #ifdef WOLFMQTT_V5
+                reasons[i] = MQTT_REASON_SUCCESS;
+            #endif
+            #ifdef WOLFMQTT_BROKER_PERSIST
+                subs_changed = 1;
+            #endif
+            }
+        #ifdef WOLFMQTT_V5
+            else {
+                reasons[i] = MQTT_REASON_NO_SUB_EXIST;
+            }
+        #endif
         }
-#ifdef WOLFMQTT_V5
-        reasons[i] = MQTT_REASON_SUCCESS;
-#endif
     }
 
     XMEMSET(&ack, 0, sizeof(ack));
@@ -7567,8 +9998,17 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
         ack.reason_code_count = 0;
     }
 #endif
-    rc = MqttEncode_UnsubscribeAck(bc->tx_buf,
-            BROKER_CLIENT_TX_SZ(bc), &ack);
+    if (extra > 0) {
+        rc = BrokerSend_UnsubAckExtra(broker, bc, &ack, extra_p, extra
+        #ifdef WOLFMQTT_BROKER_PERSIST
+            , &subs_changed
+        #endif
+            );
+    }
+    else {
+        rc = MqttEncode_UnsubscribeAck(bc->tx_buf,
+                BROKER_CLIENT_TX_SZ(bc), &ack);
+    }
     if (rc > 0) {
         WBLOG_INFO(broker, "broker: UNSUBACK send sock=%d packet_id=%u",
             (int)bc->sock, ack.packet_id);
@@ -7576,8 +10016,9 @@ static int BrokerHandle_Unsubscribe(BrokerClient* bc, int rx_len,
     }
 
 #ifdef WOLFMQTT_BROKER_PERSIST
-    /* Re-snapshot subs (PutSubs converts count=0 into a DelSubs). */
-    if (rc > 0 && bc->session_expiry_sec != 0 &&
+    /* Re-snapshot subs (PutSubs converts count=0 into a DelSubs) whenever a
+     * subscription was removed, whatever the UNSUBACK write returned. */
+    if (subs_changed && bc->session_expiry_sec != 0 &&
             BROKER_STR_VALID(bc->client_id)) {
         (void)BrokerPersist_PutSubs(broker, bc->client_id);
     }
@@ -7600,6 +10041,8 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
     byte* payload = NULL;
     char* topic = NULL;
     MqttQoS eff_qos;
+    int fanout_failed = 0;
+    int retained_failed = 0;
 #if WOLFMQTT_MAX_QOS >= 2
     int qos2_duplicate = 0;
 #endif
@@ -7614,12 +10057,17 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
     int wr;
 #endif
 
+#if defined(WOLFMQTT_V5) && !defined(BROKER_ALLOW_CLIENT_DOLLAR_TOPICS)
+    MqttPublishResp dollar_resp;
+#endif
+
     XMEMSET(&pub, 0, sizeof(pub));
 #ifdef WOLFMQTT_V5
     pub.protocol_level = bc->protocol_level;
 #endif
     WBLOG_DBG(broker, "broker: PUBLISH recv sock=%d len=%d", (int)bc->sock, rx_len);
     rc = MqttDecode_Publish(bc->rx_buf, rx_len, &pub);
+    rc = BrokerDecodeRc(bc, rx_len, rc, 0);
     if (rc < 0) {
         WBLOG_ERR(broker, "broker: PUBLISH decode failed rc=%d", rc);
         return rc;
@@ -7693,6 +10141,42 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
     }
 #endif /* WOLFMQTT_MAX_QOS < 2 */
 
+#ifndef BROKER_ALLOW_CLIENT_DOLLAR_TOPICS
+    /* MQTT 3.1.1 and 5.0 section 4.7.2: Topic Names beginning with '$' are
+     * reserved for the Server, which SHOULD stop Clients exchanging messages
+     * on them. Checked before any QoS 2 state is recorded. Build with
+     * BROKER_ALLOW_CLIENT_DOLLAR_TOPICS to forward them as before. */
+    if (pub.topic_name != NULL && pub.topic_name_len > 0 &&
+            pub.topic_name[0] == '$') {
+        WBLOG_ERR(broker, "broker: client PUBLISH to reserved $ topic "
+            "sock=%d", (int)bc->sock);
+    #ifdef WOLFMQTT_V5
+        if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+            rc = MQTT_CODE_SUCCESS; /* QoS 0: dropped, nothing to answer */
+            if (pub.qos > MQTT_QOS_0) {
+                /* A failure ack: PUBREC >= 0x80 also ends a QoS 2 exchange
+                 * (MQTT 5.0 section 4.3.3). */
+                XMEMSET(&dollar_resp, 0, sizeof(dollar_resp));
+                dollar_resp.packet_id = pub.packet_id;
+                dollar_resp.protocol_level = bc->protocol_level;
+                dollar_resp.reason_code = MQTT_REASON_TOPIC_NAME_INVALID;
+                rc = MqttEncode_PublishResp(bc->tx_buf,
+                    BROKER_CLIENT_TX_SZ(bc), (pub.qos == MQTT_QOS_1) ?
+                    MQTT_PACKET_TYPE_PUBLISH_ACK :
+                    MQTT_PACKET_TYPE_PUBLISH_REC, &dollar_resp);
+                if (rc > 0) {
+                    rc = BrokerClient_WriteResp(bc, rc);
+                }
+            }
+            goto publish_cleanup;
+        }
+    #endif
+        /* v3.1.1 has no failure acknowledgement: close (section 3.3.5) */
+        rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+        goto publish_cleanup;
+    }
+#endif
+
 #if WOLFMQTT_MAX_QOS >= 2
     /* [MQTT-4.3.3] QoS 2 duplicate detection. If we already PUBREC'd this
      * packet_id and are still waiting for PUBREL, treat the inbound PUBLISH
@@ -7721,8 +10205,10 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     "rc=%d", (int)bc->sock, pub.packet_id, add_rc);
             #ifdef WOLFMQTT_V5
                 if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                    /* The cap is the Receive Maximum the CONNACK advertised,
+                     * so exceeding it is 0x93 (MQTT 5.0 section 3.3.4). */
                     byte reason = (add_rc == MQTT_CODE_ERROR_OUT_OF_BUFFER)
-                        ? MQTT_REASON_QUOTA_EXCEEDED
+                        ? MQTT_REASON_RX_MAX_EXCEEDED
                         : MQTT_REASON_SERVER_BUSY;
                     (void)BrokerSend_Disconnect(bc, reason);
                 }
@@ -7760,6 +10246,13 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
              * delivered. */
             WBLOG_ERR(broker, "broker: PUBLISH topic alloc failed sock=%d",
                 (int)bc->sock);
+        #if WOLFMQTT_MAX_QOS >= 2
+            /* Nothing was delivered, so the retransmission must not be
+             * treated as a duplicate [MQTT-4.3.3-2]. */
+            if (pub.qos == MQTT_QOS_2 && !qos2_duplicate) {
+                BrokerInboundQos2_Remove(bc, pub.packet_id);
+            }
+        #endif
             rc = MQTT_CODE_ERROR_MEMORY;
             goto publish_cleanup;
         }
@@ -7796,14 +10289,20 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
 #endif
             {
                 int ret_rc = BrokerRetained_Store(broker, topic, payload,
-                    pub.total_len, pub.qos, expiry);
+                    pub.total_len, pub.qos, expiry
+                #ifdef WOLFMQTT_V5
+                    , pub.props
+                #endif
+                    );
                 if (ret_rc != MQTT_CODE_SUCCESS) {
-                    /* Retaining is best-effort: a store failure (table full,
-                     * oversized payload, transient alloc) does not reject the
-                     * PUBLISH. The message is still delivered live and
-                     * acknowledged; only the retained copy is not kept. */
+                    /* A store failure (table full, oversized payload,
+                     * transient alloc) does not reject the PUBLISH: it is
+                     * still delivered live. A v5 publisher is told the
+                     * retained copy was not kept (Quota exceeded below);
+                     * v3.1.1 has no failure acknowledgement. */
                     WBLOG_ERR(broker, "Retained store failed: %s",
                         MqttClient_ReturnCodeToString(ret_rc));
+                    retained_failed = 1;
                 }
             }
         }
@@ -7829,6 +10328,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         for (i = 0; i < BROKER_MAX_SUBS; i++) {
             sub = &broker->subs[i];
             if (!sub->in_use) continue;
+            if (BrokerSub_NoLocalSkip(sub, bc)) continue;
             if (sub->client != NULL &&
                 sub->client->protocol_level != 0 &&
                 sub->client->connected &&
@@ -7853,7 +10353,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
                         queued_session, topic, payload, pub.total_len,
-                        eff_qos, 0, 0
+                        eff_qos, BrokerSub_FwdRetain(sub, pub.retain), 0
                     #ifdef WOLFMQTT_V5
                         , pub.props
                     #endif
@@ -7867,27 +10367,43 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                         enqueue_rc);
                     continue;
                 }
-                /* Static-memory mode keeps the legacy synchronous
-                 * fan-out: no per-subscriber queue, no inflight cap.
-                 * Sub-encoder failure is logged but not propagated. */
+                /* A Session without a carrier writes directly while its
+                 * in-flight window has room and otherwise waits in its
+                 * bounded live queue. Sub-encoder failure is logged but not
+                 * propagated. */
                 XMEMSET(&out_pub, 0, sizeof(out_pub));
                 out_pub.topic_name = topic;
                 out_pub.qos = eff_qos;
-                if (eff_qos >= MQTT_QOS_1) {
-                    out_pub.packet_id = BrokerStaticOutId_Take(broker,
-                        sub->client, eff_qos);
-                    if (out_pub.packet_id == 0) {
-                        /* [MQTT-2.3.1-4] No identifier is free for this
-                         * subscriber because every one is still awaiting its
-                         * acknowledgement. Reusing one would make the pending
-                         * exchange ambiguous, so skip this delivery. */
-                        WBLOG_ERR(broker, "broker: static live delivery "
-                            "dropped sock=%d (no free packet id)",
-                            (int)sub->client->sock);
-                        continue;
-                    }
+                enqueue_rc = BrokerStaticLive_Admit(broker, sub->client,
+                    topic, payload, pub.total_len, eff_qos,
+                    BrokerSub_FwdRetain(sub, pub.retain)
+                #ifdef WOLFMQTT_V5
+                    , pub.props
+                #endif
+                    , &out_pub.packet_id);
+                if (enqueue_rc == BROKER_STATIC_LIVE_QUEUED) {
+                    continue;
                 }
-                out_pub.retain = 0;
+                if (enqueue_rc == BROKER_STATIC_LIVE_FULL) {
+                    WBLOG_ERR(broker,
+                        "broker: static live queue full sock=%d",
+                        (int)sub->client->sock);
+                    BrokerStaticClient_QuotaClose(broker, sub->client);
+                    continue;
+                }
+                if (enqueue_rc != BROKER_STATIC_LIVE_SEND) {
+                    /* Too large for a queue entry while the in-flight
+                     * window is busy. Sending it now would exceed that
+                     * window [MQTT-3.3.4-9] or overtake queued deliveries
+                     * [MQTT-4.6.0-6], so drop this copy as the Session
+                     * queue does; the subscriber is not misbehaving. */
+                    WBLOG_ERR(broker,
+                        "broker: static live delivery dropped sock=%d rc=%d "
+                        "(too large for live queue)",
+                        (int)sub->client->sock, enqueue_rc);
+                    continue;
+                }
+                out_pub.retain = BrokerSub_FwdRetain(sub, pub.retain);
                 out_pub.duplicate = 0;
                 out_pub.buffer = payload;
                 out_pub.total_len = pub.total_len;
@@ -7901,6 +10417,13 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                 #endif
                 sub_rc = MqttEncode_Publish(sub->client->tx_buf,
                     BROKER_CLIENT_TX_SZ(sub->client), &out_pub, 0);
+                /* A payload clamped to tx_buf leaves Remaining Length
+                 * declaring bytes the frame does not carry [MQTT 3.1.1
+                 * section 2.2.3]. */
+                if (sub_rc > 0 && out_pub.buffer_pos != out_pub.total_len) {
+                    BROKER_FORCE_ZERO(sub->client->tx_buf, sub_rc);
+                    sub_rc = MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+                }
                 if (sub_rc > 0) {
                     WBLOG_DBG(broker,
                         "broker: PUBLISH fwd sock=%d -> sock=%d "
@@ -7949,7 +10472,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     }
                     enqueue_rc = BrokerStaticOrphan_Enqueue(broker,
                         queued_session, topic, payload, pub.total_len,
-                        eff_qos, 0, 0
+                        eff_qos, BrokerSub_FwdRetain(sub, pub.retain), 0
                     #ifdef WOLFMQTT_V5
                         , pub.props
                     #endif
@@ -7976,13 +10499,17 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         BrokerFanout_Init(&targets, stack_targets,
             BROKER_FANOUT_STACK_TARGETS);
         for (sub = broker->subs; sub != NULL; sub = sub->next) {
+            if (BrokerSub_NoLocalSkip(sub, bc)) {
+                continue;
+            }
             if (sub->client != NULL &&
                 sub->client->protocol_level != 0 &&
                 sub->client->connected &&
                 BROKER_STR_VALID(sub->filter) &&
                 BrokerTopicMatch(sub->filter, topic)) {
                 BrokerFanout_Add(&targets, sub->client,
-                    (pub.qos < sub->qos) ? pub.qos : sub->qos);
+                    (pub.qos < sub->qos) ? pub.qos : sub->qos,
+                    BrokerSub_FwdRetain(sub, pub.retain));
             }
             /* Orphaned persistent session: subscriber is currently
              * disconnected. Queue QoS 1/2 messages on the orphan slot for
@@ -7995,13 +10522,16 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                 if (eff_qos > MQTT_QOS_0) {
                     BrokerOrphanSession* o =
                         BrokerOrphan_Find(broker, sub->client_id);
-                    if (o != NULL) {
-                        BrokerOrphan_Enqueue(broker, o, topic, payload,
-                            pub.total_len, eff_qos, 0
-                        #ifdef WOLFMQTT_V5
-                            , pub.props
-                        #endif
-                            );
+                    if (o != NULL &&
+                            BrokerOrphan_Enqueue(broker, o, topic, payload,
+                                pub.total_len, eff_qos,
+                                BrokerSub_FwdRetain(sub, pub.retain)
+                            #ifdef WOLFMQTT_V5
+                                , pub.props
+                            #endif
+                                ) < 0) {
+                        /* The offline copy was not queued either. */
+                        fanout_failed = 1;
                     }
                 }
             }
@@ -8011,6 +10541,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                 "broker: fan-out list alloc failed after %d destination(s), "
                 "remaining subscribers not served sock=%d topic=%s",
                 targets.count, (int)bc->sock, BrokerLog_Sanitize(topic));
+            fanout_failed = 1;
         }
 
         clients_gen_snapshot = broker->clients_gen;
@@ -8067,7 +10598,23 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     broker->net.close(broker->net.ctx, wc->sock);
                     wc->sock = BROKER_SOCKET_INVALID;
                 }
+                BrokerClient_MarkWsClose(wc);
                 wc->connected = 0;
+            }
+            else if (!BrokerOutPub_FitsTx(topic, pub.total_len, eff_qos,
+                    wc->protocol_level
+                #ifdef WOLFMQTT_V5
+                    , pub.props
+                #endif
+                    , BROKER_CLIENT_TX_SZ(wc))) {
+                WBLOG_ERR(broker,
+                    "broker: PUBLISH too large for subscriber "
+                    "sock=%d -> sock=%d topic=%s",
+                    (int)bc->sock, (int)wc->sock, BrokerLog_Sanitize(topic));
+                /* QoS 0 delivery may be dropped; QoS 1/2 may not. */
+                if (eff_qos >= MQTT_QOS_1) {
+                    fanout_failed = 1;
+                }
             }
             else {
                 BrokerOutPub* e = BrokerOutPub_Alloc(topic, payload,
@@ -8080,6 +10627,10 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                     WBLOG_ERR(broker,
                         "broker: PUBLISH fwd alloc failed sock=%d "
                         "-> sock=%d", (int)bc->sock, (int)wc->sock);
+                    /* QoS 0 delivery may be dropped; QoS 1/2 may not. */
+                    if (eff_qos >= MQTT_QOS_1) {
+                        fanout_failed = 1;
+                    }
                 }
                 else {
                     e->qos = eff_qos;
@@ -8095,7 +10646,7 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
                         }
                     }
                     if (e != NULL) {
-                        e->retain = 0;
+                        e->retain = targets.items[t].retain;
                         e->state = BROKER_OUTQ_QUEUED;
                 #ifdef WOLFMQTT_V5
                         e->protocol_level = wc->protocol_level;
@@ -8129,6 +10680,54 @@ static int BrokerHandle_Publish(BrokerClient* bc, int rx_len,
         resp.reason_code = MQTT_REASON_SUCCESS;
         resp.props = NULL;
 #endif
+        /* A subscriber's QoS 1/2 copy could not be queued, so the PUBLISH
+         * must not be acknowledged as accepted. */
+    #ifdef WOLFMQTT_V5
+        /* [MQTT-3.3.1-5] The retained copy could not be stored: report it
+         * with Quota exceeded (MQTT 5.0 section 3.4.2.1). A failure PUBREC
+         * ends the QoS 2 exchange (section 4.3.3), so no PUBREL follows. */
+        if (retained_failed && !fanout_failed &&
+                bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+            resp.reason_code = MQTT_REASON_QUOTA_EXCEEDED;
+        #if WOLFMQTT_MAX_QOS >= 2
+            if (pub.qos == MQTT_QOS_2) {
+                BrokerInboundQos2_Remove(bc, pub.packet_id);
+            }
+        #endif
+        }
+    #else
+        (void)retained_failed;
+    #endif
+        if (fanout_failed) {
+        #ifdef WOLFMQTT_V5
+            if (bc->protocol_level >= MQTT_CONNECT_PROTOCOL_LEVEL_5) {
+                resp.reason_code = MQTT_REASON_UNSPECIFIED_ERR;
+            #if WOLFMQTT_MAX_QOS >= 2
+                /* A failure PUBREC ends the QoS 2 exchange (MQTT 5.0
+                 * section 4.3.3), so no PUBREL will follow. */
+                if (pub.qos == MQTT_QOS_2) {
+                    BrokerInboundQos2_Remove(bc, pub.packet_id);
+                }
+            #endif
+            }
+            else
+        #endif
+            {
+                /* v3.1.1 has no failure acknowledgement; close instead.
+                 * No PUBREC was sent, so ownership was never accepted
+                 * (MQTT 3.1.1 section 4.3.3): release the QoS 2 Packet
+                 * Identifier so the retransmission on a resumed Session
+                 * [MQTT-4.4.0-1] is routed, as the v5 path does. A
+                 * subscriber already served may then receive it twice. */
+            #if WOLFMQTT_MAX_QOS >= 2
+                if (pub.qos == MQTT_QOS_2 && !qos2_duplicate) {
+                    BrokerInboundQos2_Remove(bc, pub.packet_id);
+                }
+            #endif
+                rc = MQTT_CODE_ERROR_MEMORY;
+                goto publish_cleanup;
+            }
+        }
         rc = MqttEncode_PublishResp(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc),
                 (pub.qos == MQTT_QOS_1) ? MQTT_PACKET_TYPE_PUBLISH_ACK :
                 MQTT_PACKET_TYPE_PUBLISH_REC, &resp);
@@ -8145,10 +10744,15 @@ publish_cleanup:
         (void)MqttProps_Free(pub.props);
     }
 #endif
+    /* Wipe the temporary topic copy, as other temporary topic storage is */
 #ifndef WOLFMQTT_STATIC_MEMORY
     if (topic) {
+        /* By length: a topic with an embedded NUL ends early for XSTRLEN */
+        BROKER_FORCE_ZERO(topic, (word32)pub.topic_name_len + 1);
         WOLFMQTT_FREE(topic);
     }
+#else
+    BROKER_FORCE_ZERO(topic_buf, sizeof(topic_buf));
 #endif
 
     return rc;
@@ -8172,7 +10776,7 @@ static int BrokerHandle_PublishRel(BrokerClient* bc, int rx_len)
             MQTT_PACKET_TYPE_PUBLISH_REL, &resp);
     if (rc < 0) {
         WBLOG_ERR(bc->broker, "broker: PUBLISH_REL decode failed rc=%d", rc);
-        return rc;
+        return BrokerDecodeRc(bc, rx_len, rc, 0);
     }
 
 #ifdef WOLFMQTT_V5
@@ -8211,8 +10815,8 @@ static int BrokerHandle_PublishRec(BrokerClient* bc, int rx_len)
 #ifdef WOLFMQTT_V5
     byte reason_code;
 #endif
-#ifdef WOLFMQTT_STATIC_MEMORY
     int tracked;
+#ifdef WOLFMQTT_STATIC_MEMORY
     int enc_len;
 #endif
 
@@ -8225,7 +10829,7 @@ static int BrokerHandle_PublishRec(BrokerClient* bc, int rx_len)
             MQTT_PACKET_TYPE_PUBLISH_REC, &resp);
     if (rc < 0) {
         WBLOG_ERR(bc->broker, "broker: PUBLISH_REC decode failed rc=%d", rc);
-        return rc;
+        return BrokerDecodeRc(bc, rx_len, rc, 0);
     }
 
 #ifdef WOLFMQTT_V5
@@ -8256,12 +10860,32 @@ static int BrokerHandle_PublishRec(BrokerClient* bc, int rx_len)
      * entry) still gets a PUBREL response for idempotency, just no
      * queue state change. A negative return means a QoS 1 target, a Protocol
      * Error [MQTT-4.13.1-1]: no PUBREL, and the fatal code closes the peer. */
-    if (BrokerClient_OnPubRec(bc, resp.packet_id) < 0) {
+    tracked = BrokerClient_OnPubRec(bc, resp.packet_id);
+    if (tracked < 0) {
         return MQTT_CODE_ERROR_PACKET_TYPE;
+    }
+    if (tracked == 0) {
+        BrokerOutPub* prev = NULL;
+        /* A retransmitted PUBREC for an exchange already at PUBREL_SENT is
+         * still a known identifier. */
+        tracked = (BrokerClient_FindOutPub(bc, resp.packet_id,
+            BROKER_OUTQ_PUBREL_SENT, &prev) != NULL);
     }
 #endif
 #ifdef WOLFMQTT_STATIC_MEMORY
     tracked = BrokerStaticOrphan_OnPubRec(bc->broker, bc, resp.packet_id);
+#endif
+#ifdef WOLFMQTT_V5
+    /* MQTT 5.0 section 3.6.2.1: answer a PUBREC whose Packet Identifier is
+     * not in this Session State with 0x92, as BrokerHandle_PublishRel does
+     * for an unknown PUBREL. */
+    if (!tracked
+    #ifdef WOLFMQTT_STATIC_MEMORY
+            && !BrokerStaticOutId_InUse(bc, resp.packet_id)
+    #endif
+        ) {
+        resp.reason_code = MQTT_REASON_PACKET_ID_NOT_FOUND;
+    }
 #endif
     rc = MqttEncode_PublishResp(bc->tx_buf, BROKER_CLIENT_TX_SZ(bc),
             MQTT_PACKET_TYPE_PUBLISH_REL, &resp);
@@ -8291,6 +10915,17 @@ static int BrokerHandle_PublishRec(BrokerClient* bc, int rx_len)
  * path: publish will, honor session persistence, then remove the client. */
 static void BrokerClient_AbnormalClose(MqttBroker* broker, BrokerClient* bc)
 {
+#ifdef ENABLE_MQTT_WEBSOCKET
+    /* A peer close dispatched inside this client's own write (the lws_service
+     * spin in BrokerWsNetWrite) already published the Will and orphaned or
+     * ended the Session, deferring only the free. Doing that again would
+     * orphan the Session a second time, and the second BrokerOrphan_Take
+     * discards the queued QoS 1/2 messages the first one saved. */
+    if (bc->ws_ctx != NULL && ((BrokerWsCtx*)bc->ws_ctx)->pending_remove) {
+        BrokerClient_Remove(broker, bc);
+        return;
+    }
+#endif
     BrokerClient_PublishWill(broker, bc);
     if (bc->session_expiry_sec == 0) {
         BrokerSubs_EndClientSession(broker, bc);
@@ -8371,6 +11006,7 @@ static int BrokerClient_ResumeConnAck(MqttBroker* broker, BrokerClient* bc)
     if (rc == MQTT_CODE_CONTINUE) {
         return rc;
     }
+    BROKER_FORCE_ZERO(bc->tx_buf, (word32)bc->connack_pending_len);
     if (rc != bc->connack_pending_len) {
         WBLOG_ERR(broker, "broker: CONNACK write failed sock=%d rc=%d",
             (int)bc->sock, rc);
@@ -8429,6 +11065,199 @@ static int BrokerClient_ResumeDirect(MqttBroker* broker, BrokerClient* bc)
 /* -------------------------------------------------------------------------- */
 /* Per-client processing (called from Step)                                    */
 /* -------------------------------------------------------------------------- */
+#ifdef WOLFMQTT_V5
+/* A handler already sent a reason-coded DISCONNECT. Returns 1 when part of
+ * it is still staged for BrokerClient_ResumeDirect, after arranging for the
+ * close to follow it; closing now would leave a truncated packet on the wire
+ * (MQTT 5.0 section 2.1.1) and lose the reason (section 4.13.1). Static
+ * clients have no staged write to wait for. */
+static int BrokerClient_DeferCloseForDisconnect(BrokerClient* bc)
+{
+#ifndef WOLFMQTT_STATIC_MEMORY
+    if (bc->disconnect_sent && bc->direct_pending_len != 0) {
+        bc->close_after_direct = 1;
+        return 1;
+    }
+#else
+    (void)bc;
+#endif
+    return 0;
+}
+#endif
+
+/* MQTT 5.0 section 4.13.1: after a Malformed Packet (malformed != 0) or a
+ * Protocol Error in a packet other than CONNECT, a v5 Server SHOULD send
+ * DISCONNECT with the Reason Code before closing the Network Connection.
+ * BrokerSend_Disconnect sends nothing below v5, so this then only closes. */
+static void BrokerClient_ErrorClose(MqttBroker* broker, BrokerClient* bc,
+    int malformed)
+{
+#ifdef WOLFMQTT_V5
+    byte reason = (byte)(malformed ? MQTT_REASON_MALFORMED_PACKET :
+        MQTT_REASON_PROTOCOL_ERR);
+
+    if (bc->disconnect_sent) {
+        /* The handler already told the peer why; one DISCONNECT only. */
+        if (!BrokerClient_DeferCloseForDisconnect(bc)) {
+            BrokerClient_AbnormalClose(broker, bc);
+        }
+        return;
+    }
+  #ifndef WOLFMQTT_STATIC_MEMORY
+    /* The rejected packet is no longer needed, but the client (and its
+     * rx_buf) stays allocated while a deferred DISCONNECT is written, so
+     * wipe it now rather than at BrokerClient_Free. */
+    BROKER_FORCE_ZERO(bc->rx_buf, BROKER_CLIENT_RX_SZ(bc));
+    if (BrokerSend_Disconnect(bc, reason) == MQTT_CODE_CONTINUE) {
+        /* Finish writing the DISCONNECT on a later step before closing. */
+        bc->close_after_direct = 1;
+        return;
+    }
+  #elif defined(WOLFMQTT_NONBLOCK)
+    /* Static clients cannot resume a deferred write, and closing part way
+     * through one would leave a truncated DISCONNECT on the wire, so close
+     * without it. The DISCONNECT is a SHOULD, not a MUST. */
+    (void)reason;
+  #else
+    (void)BrokerSend_Disconnect(bc, reason);
+  #endif
+#else
+    (void)malformed;
+#endif
+    BrokerClient_AbnormalClose(broker, bc);
+}
+
+/* Close after a fatal result from a packet handler. A decode or protocol
+ * failure in a packet other than CONNECT gets a reason-coded DISCONNECT first
+ * (MQTT 5.0 section 4.13.1); network and resource failures just close. */
+static void BrokerClient_FatalClose(MqttBroker* broker, BrokerClient* bc,
+    int rc)
+{
+    if (rc == MQTT_CODE_ERROR_MALFORMED_DATA ||
+            rc == MQTT_CODE_ERROR_PACKET_ID) {
+        BrokerClient_ErrorClose(broker, bc, 1);
+    }
+    else if (rc == MQTT_CODE_ERROR_PACKET_TYPE ||
+            rc == MQTT_CODE_ERROR_PROPERTY ||
+            rc == MQTT_CODE_ERROR_PROPERTY_MISMATCH) {
+        BrokerClient_ErrorClose(broker, bc, 0);
+    }
+#ifdef WOLFMQTT_V5
+    else if (BrokerClient_DeferCloseForDisconnect(bc)) {
+        /* e.g. DISCONNECT 0x93 for an inbound QoS 2 overflow: let it finish */
+    }
+#endif
+    else {
+        BrokerClient_AbnormalClose(broker, bc);
+    }
+}
+
+#ifdef WOLFMQTT_V5
+/* Is the v5 DISCONNECT in bc->rx_buf (rx_len bytes) well formed, its
+ * Properties having failed to decode only for capacity: more than
+ * MQTT_MAX_PROPS (over_count set), or a property pool that ran out partway
+ * (over_count 0)? The decoder stops at the count limit with the same code it
+ * uses for an invalid Property, so walk the Property block here and decode
+ * each Property on its own, needing one pool entry at a time: only Properties
+ * a Client may send in DISCONNECT (MQTT 5.0 section 3.14.2.2), singletons
+ * once. On a match, *has_expiry and *expiry report its Session Expiry
+ * Interval. */
+static int BrokerDisconnect_PropsWalk(BrokerClient* bc, int rx_len,
+    int over_count, word32* expiry, int* has_expiry)
+{
+    int header_len = bc->client.packet.header_len;
+    int remain_len = bc->client.packet.remain_len;
+    byte* p;
+    byte* q;
+    byte* end;
+    word32 props_len = 0;
+    word32 id = 0;
+    word16 len = 0;
+    MqttProp* one = NULL;
+    int n;
+    int strings;
+    int count = 0;
+    int seen_expiry = 0;
+    int seen_reason = 0;
+    int ok = 1;
+    word32 expiry_val = 0;
+
+    if (header_len <= 0 || remain_len < 2 ||
+            header_len + remain_len > rx_len) {
+        return 0;
+    }
+    p = &bc->rx_buf[header_len + 1]; /* past the Reason Code */
+    end = &bc->rx_buf[header_len + remain_len];
+    n = MqttDecode_Vbi(p, &props_len, (word32)(end - p));
+    if (n < 0) {
+        return 0;
+    }
+    p += n;
+    if (props_len != (word32)(end - p)) {
+        return 0;
+    }
+    while (ok && p < end) {
+        /* Find where this Property ends from its Identifier's type. */
+        n = MqttDecode_Vbi(p, &id, (word32)(end - p));
+        if (n < 0) {
+            break;
+        }
+        q = p + n;
+        strings = 0;
+        if (id == MQTT_PROP_SESSION_EXPIRY_INTERVAL && seen_expiry++ == 0) {
+            /* Check the room before advancing so q never passes end. */
+            if ((end - q) < MQTT_DATA_INT_SIZE) {
+                ok = 0;
+            }
+            else {
+                q += MQTT_DATA_INT_SIZE;
+            }
+        }
+        else if (id == MQTT_PROP_REASON_STR && seen_reason++ == 0) {
+            strings = 1;
+        }
+        else if (id == MQTT_PROP_USER_PROP) {
+            strings = 2;
+        }
+        else {
+            ok = 0;
+        }
+        while (ok && strings-- > 0) {
+            if (MqttDecode_Num(q, &len, (word32)(end - q)) !=
+                    MQTT_DATA_LEN_SIZE ||
+                    (word32)(end - q) - MQTT_DATA_LEN_SIZE < (word32)len) {
+                ok = 0;
+            }
+            else {
+                q += MQTT_DATA_LEN_SIZE + len;
+            }
+        }
+        /* The decoder checks the Property itself (type, UTF-8). */
+        if (ok && (MqttDecode_Props(MQTT_PACKET_TYPE_DISCONNECT,
+                &one, p, (word32)(q - p), (word32)(q - p)) !=
+                (int)(q - p))) {
+            ok = 0;
+        }
+        if (ok && one != NULL &&
+                id == MQTT_PROP_SESSION_EXPIRY_INTERVAL) {
+            expiry_val = one->data_int;
+        }
+        if (one != NULL) {
+            (void)MqttProps_Free(one);
+            one = NULL;
+        }
+        p = q;
+        count++;
+    }
+    if (!(ok && p == end && (!over_count || count > MQTT_MAX_PROPS))) {
+        return 0;
+    }
+    *expiry = expiry_val;
+    *has_expiry = (seen_expiry != 0);
+    return 1;
+}
+#endif
+
 static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
 {
     int rc;
@@ -8445,14 +11274,27 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
         BrokerClient_Remove(broker, bc);
         return 0;
     }
+#ifndef WOLFMQTT_STATIC_MEMORY
+    /* A WebSocket client the broker disconnected (BrokerClient_MarkWsClose)
+     * is closed now, keeping its Session, rather than serviced further. */
+    if (bc->ws_ctx != NULL && !bc->connected &&
+            ((BrokerWsCtx*)bc->ws_ctx)->pending_close) {
+        BrokerClient_AbnormalClose(broker, bc);
+        return 0;
+    }
+#endif
 #endif
 
 #ifdef ENABLE_MQTT_TLS
     /* Complete TLS handshake before processing MQTT packets */
     if (!bc->tls_handshake_done) {
         int ret;
-        bc->client.tls.timeout_ms_read = BROKER_TIMEOUT_MS;
-        bc->client.tls.timeout_ms_write = BROKER_TIMEOUT_MS;
+        /* Poll the socket: every client shares this loop, so a peer that
+         * stalls its handshake must not block the others. The handshake is
+         * still bounded by the pre-CONNECT idle timeout below, measured
+         * from accept since last_rx is not refreshed until a packet. */
+        bc->client.tls.timeout_ms_read = 0;
+        bc->client.tls.timeout_ms_write = 0;
         ret = wolfSSL_accept(bc->client.tls.ssl);
         if (ret == WOLFSSL_SUCCESS) {
             bc->tls_handshake_done = 1;
@@ -8499,6 +11341,11 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             goto check_timeouts;
         }
         if (rc != MQTT_CODE_SUCCESS) {
+            return 0;
+        }
+        if (bc->close_after_direct) {
+            /* The DISCONNECT that announced this close is fully written. */
+            BrokerClient_AbnormalClose(broker, bc);
             return 0;
         }
         activity = 1;
@@ -8572,12 +11419,22 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                 "sock=%d [MQTT-2.2.2-2]",
                 type, bc->rx_buf[0], (int)bc->sock);
             if (bc->connected) {
-                BrokerClient_AbnormalClose(broker, bc);
+                BrokerClient_ErrorClose(broker, bc, 1);
             }
             else {
                 BrokerSubs_RemoveClient(broker, bc);
                 BrokerClient_Remove(broker, bc);
             }
+            return 0;
+        }
+        /* A client the broker already disconnected after its Session was
+         * established (e.g. a queue-full DISCONNECT on a WebSocket whose
+         * transport is still open) is not a pre-CONNECT client: end it as an
+         * abnormal close so its Session is kept and its Will published. */
+        if (!bc->connected && bc->session_established) {
+            WBLOG_ERR(broker, "broker: packet type %u after broker "
+                "disconnect sock=%d", type, (int)bc->sock);
+            BrokerClient_AbnormalClose(broker, bc);
             return 0;
         }
         /* [MQTT-3.1.0-1] First packet must be CONNECT */
@@ -8594,7 +11451,10 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             WBLOG_ERR(broker,
                 "broker: second CONNECT on sock=%d [MQTT-3.1.0-2]",
                 (int)bc->sock);
-            BrokerClient_AbnormalClose(broker, bc);
+            /* Its User Name and Password are in rx_buf, which stays
+             * allocated while a deferred DISCONNECT is written. */
+            BROKER_FORCE_ZERO(bc->rx_buf, (word32)rc);
+            BrokerClient_ErrorClose(broker, bc, 0);
             return 0;
         }
         switch (type) {
@@ -8624,7 +11484,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             {
                 int p_rc = BrokerHandle_Publish(bc, rc, broker);
                 if (BrokerRcIsFatal(p_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, p_rc);
                     return 0;
                 }
                 break;
@@ -8642,6 +11502,9 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             #endif
                 ack_rc = MqttDecode_PublishResp(bc->rx_buf, rc,
                         MQTT_PACKET_TYPE_PUBLISH_ACK, &ack_resp);
+                /* A length past the packet is Malformed (MQTT 5.0 section
+                 * 1.5.4), as for every other non-CONNECT packet. */
+                ack_rc = BrokerDecodeRc(bc, rc, ack_rc, 0);
                 if (ack_rc >= 0) {
                 #ifdef WOLFMQTT_STATIC_MEMORY
                     /* [MQTT-2.3.1-3] PUBACK completes the QoS 1 exchange, so
@@ -8660,7 +11523,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                 }
             #endif
                 if (BrokerRcIsFatal(ack_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, ack_rc);
                     return 0;
                 }
             }
@@ -8672,7 +11535,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                  * responds with PUBREL */
                 int p_rc = BrokerHandle_PublishRec(bc, rc);
                 if (BrokerRcIsFatal(p_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, p_rc);
                     return 0;
                 }
                 break;
@@ -8683,7 +11546,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                  * responds with PUBCOMP */
                 int p_rc = BrokerHandle_PublishRel(bc, rc);
                 if (BrokerRcIsFatal(p_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, p_rc);
                     return 0;
                 }
                 break;
@@ -8701,6 +11564,9 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             #endif
                 comp_rc = MqttDecode_PublishResp(bc->rx_buf, rc,
                         MQTT_PACKET_TYPE_PUBLISH_COMP, &comp_resp);
+                /* A length past the packet is Malformed (MQTT 5.0 section
+                 * 1.5.4), as for every other non-CONNECT packet. */
+                comp_rc = BrokerDecodeRc(bc, rc, comp_rc, 0);
                 if (comp_rc >= 0) {
                 #ifdef WOLFMQTT_STATIC_MEMORY
                     /* [MQTT-2.3.1-3] PUBCOMP completes the QoS 2 exchange. */
@@ -8718,7 +11584,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                 }
             #endif
                 if (BrokerRcIsFatal(comp_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, comp_rc);
                     return 0;
                 }
             }
@@ -8728,7 +11594,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             {
                 int s_rc = BrokerHandle_Subscribe(bc, rc, broker);
                 if (BrokerRcIsFatal(s_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, s_rc);
                     return 0;
                 }
                 break;
@@ -8737,7 +11603,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
             {
                 int u_rc = BrokerHandle_Unsubscribe(bc, rc, broker);
                 if (BrokerRcIsFatal(u_rc)) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_FatalClose(broker, bc, u_rc);
                     return 0;
                 }
                 break;
@@ -8747,7 +11613,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                  * only - Remaining Length MUST be 0. Reject malformed
                  * PINGREQ before sending PINGRESP. */
                 if (bc->client.packet.remain_len != 0) {
-                    BrokerClient_AbnormalClose(broker, bc);
+                    BrokerClient_ErrorClose(broker, bc, 1);
                     return 0;
                 }
                 /* A failed PINGRESP write is an I/O error like any other
@@ -8781,18 +11647,50 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                         bc->client.packet.remain_len > 0) {
                     MqttDisconnect disc;
                     int disc_rc;
+                    int recovered = 0;
+                    int has_se = 0;
+                    word32 se_val = 0;
                     XMEMSET(&disc, 0, sizeof(disc));
                     disc.protocol_level = bc->protocol_level;
                     disc_rc = MqttDecode_Disconnect(bc->rx_buf, rc, &disc);
-                    if (disc_rc >= 0) {
+                    if (disc_rc == MQTT_CODE_ERROR_PROPERTY ||
+                            disc_rc == MQTT_CODE_ERROR_MEMORY) {
+                        /* Release the partial list first: the check below
+                         * decodes each Property again, one at a time. */
+                        if (disc.props != NULL) {
+                            (void)MqttProps_Free(disc.props);
+                            disc.props = NULL;
+                        }
+                        recovered = BrokerDisconnect_PropsWalk(bc, rc,
+                            disc_rc == MQTT_CODE_ERROR_PROPERTY, &se_val,
+                            &has_se);
+                    }
+                    else if (disc_rc >= 0 && disc.props != NULL) {
+                        MqttProp* se_prop = BrokerProps_Find(disc.props,
+                            MQTT_PROP_SESSION_EXPIRY_INTERVAL);
+                        if (se_prop != NULL) {
+                            has_se = 1;
+                            se_val = se_prop->data_int;
+                        }
+                    }
+                    if (disc_rc >= 0 || disc_rc == MQTT_CODE_ERROR_MEMORY ||
+                            recovered) {
+                        if (disc_rc < 0) {
+                            /* The packet is well formed but its Properties
+                             * did not fit in the property pool or exceed
+                             * MQTT_MAX_PROPS. The Reason Code is decoded
+                             * before them, so honor it [MQTT-3.14.4-3]. The
+                             * Session Expiry Interval was recovered above,
+                             * unless the pool could not hold even one
+                             * Property; then it keeps its CONNECT value. */
+                            WBLOG_ERR(broker,
+                                "broker: DISCONNECT properties dropped "
+                                "rc=%d sock=%d", disc_rc, (int)bc->sock);
+                        }
                         /* [MQTT-3.14.2-1] 0-to-nonzero here is a Protocol
                          * Error; any other change is permitted. */
-                        MqttProp* se_prop = (disc.props != NULL) ?
-                            BrokerProps_Find(disc.props,
-                                MQTT_PROP_SESSION_EXPIRY_INTERVAL) : NULL;
-                        if (se_prop != NULL) {
-                            if (bc->session_expiry_sec == 0 &&
-                                    se_prop->data_int != 0) {
+                        if (has_se) {
+                            if (bc->session_expiry_sec == 0 && se_val != 0) {
                                 WBLOG_ERR(broker,
                                     "broker: DISCONNECT Session Expiry "
                                     "0->nonzero is a Protocol Error sock=%d "
@@ -8800,27 +11698,46 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                                 if (disc.props != NULL) {
                                     (void)MqttProps_Free(disc.props);
                                 }
+                                /* MQTT 5.0 section 3.14.2.2.2 */
+                            #ifndef WOLFMQTT_STATIC_MEMORY
+                                if (BrokerSend_Disconnect(bc,
+                                        MQTT_REASON_PROTOCOL_ERR) ==
+                                        MQTT_CODE_CONTINUE) {
+                                    /* Finish writing the DISCONNECT on a
+                                     * later step before closing. */
+                                    bc->close_after_direct = 1;
+                                    return 0;
+                                }
+                            #else
+                                (void)BrokerSend_Disconnect(bc,
+                                    MQTT_REASON_PROTOCOL_ERR);
+                            #endif
                                 BrokerClient_AbnormalClose(broker, bc);
                                 return 0;
                             }
-                            bc->session_expiry_sec = se_prop->data_int;
+                            bc->session_expiry_sec = se_val;
                         }
                 #ifdef WOLFMQTT_BROKER_WILL
-                        /* [MQTT-3.14.4-3] Reason 0x04 requests Will publish. */
-                        if (disc.reason_code ==
-                                MQTT_REASON_DISCONNECT_W_WILL_MSG) {
-                            BrokerClient_PublishWill(broker, bc);
-                        }
-                        else {
+                        /* [MQTT-3.14.4-3] Only Reason 0x00 discards the
+                         * Will; any other code publishes it (MQTT 5.0
+                         * section 3.1.2.5). */
+                        if (disc.reason_code == MQTT_REASON_SUCCESS) {
                             BrokerClient_ClearWill(bc);
                         }
+                        else {
+                            BrokerClient_PublishWill(broker, bc);
+                        }
                 #endif
                     }
-                #ifdef WOLFMQTT_BROKER_WILL
                     else {
-                        BrokerClient_ClearWill(bc);
+                        /* A Malformed Packet is not a normal disconnect, so
+                         * the Will is published (MQTT 5.0 section 3.1.2.5). */
+                        if (disc.props != NULL) {
+                            (void)MqttProps_Free(disc.props);
+                        }
+                        BrokerClient_AbnormalClose(broker, bc);
+                        return 0;
                     }
-                #endif
                     /* Free any decoded v5 DISCONNECT properties. */
                     if (disc.props != NULL) {
                         (void)MqttProps_Free(disc.props);
@@ -8850,7 +11767,7 @@ static int BrokerClient_Process(MqttBroker* broker, BrokerClient* bc)
                 WBLOG_ERR(broker,
                     "broker: unhandled packet type %u sock=%d",
                     type, (int)bc->sock);
-                BrokerClient_AbnormalClose(broker, bc);
+                BrokerClient_ErrorClose(broker, bc, 0);
                 return 0;
         }
 #ifdef ENABLE_MQTT_WEBSOCKET
@@ -8901,6 +11818,7 @@ check_timeouts:
                 (WOLFMQTT_BROKER_TIME_T)BROKER_CONNECT_TIMEOUT_SEC) {
             WBLOG_ERR(broker, "broker: CONNACK write timeout sock=%d",
                 (int)bc->sock);
+            BROKER_FORCE_ZERO(bc->tx_buf, (word32)bc->connack_pending_len);
             bc->connack_pending_len = 0;
             if (bc->connack_refused) {
                 bc->connack_refused = 0;
@@ -8919,9 +11837,11 @@ check_timeouts:
         WOLFMQTT_BROKER_TIME_T deadline = (WOLFMQTT_BROKER_TIME_T)
             (((word32)bc->keep_alive_sec * 3u + 1u) / 2u);
 
-        /* Enforce the first whole-second tick at or past 1.5x
-         * [MQTT-3.1.2-24] and MQTT v5 [MQTT-3.1.2-22]. */
-        if (now >= bc->last_rx && (now - bc->last_rx) >= deadline) {
+        /* [MQTT-3.1.2-24] (MQTT v5 [MQTT-3.1.2-22]): close after 1.5x Keep
+         * Alive with no packet. last_rx is truncated to its whole second, so
+         * the full 1.5x has passed for certain only once the elapsed count
+         * exceeds the deadline. */
+        if (now >= bc->last_rx && (now - bc->last_rx) > deadline) {
             WBLOG_ERR(broker, "broker: keepalive timeout sock=%d", (int)bc->sock);
         #ifdef WOLFMQTT_V5
         #ifndef WOLFMQTT_STATIC_MEMORY
@@ -8971,10 +11891,23 @@ check_timeouts:
 /* -------------------------------------------------------------------------- */
 int MqttBroker_Init(MqttBroker* broker, MqttBrokerNet* net)
 {
+#ifdef WOLFMQTT_V5
+    int rc;
+#endif
+
     if (broker == NULL || net == NULL) {
         return MQTT_CODE_ERROR_BAD_ARG;
     }
     XMEMSET(broker, 0, sizeof(*broker));
+#ifdef WOLFMQTT_V5
+    /* Restored queue properties are decoded with the shared property pool,
+     * also before the first and after the last client holds a reference. */
+    rc = MqttProps_Init();
+    if (rc != MQTT_CODE_SUCCESS) {
+        return rc;
+    }
+    broker->props_ref = 1;
+#endif
     XMEMCPY(&broker->net, net, sizeof(MqttBrokerNet));
     broker->listen_sock = BROKER_SOCKET_INVALID;
     broker->port = MQTT_DEFAULT_PORT;
@@ -9014,6 +11947,11 @@ int MqttBroker_Init(MqttBroker* broker, MqttBrokerNet* net)
     }
 #endif
 
+#if defined(WOLFMQTT_WOLFIP)
+    if (broker->net.ctx == &broker_wolfip_ctx) {
+        broker_wolfip_log = broker;
+    }
+#endif
 #if !defined(WOLFMQTT_WOLFIP) && !defined(WOLFMQTT_BROKER_CUSTOM_NET)
     /* For the default POSIX backend, the net callbacks expect ctx to be a
      * MqttBroker* for logging via WBLOG_*. If no context was provided,
@@ -9026,10 +11964,20 @@ int MqttBroker_Init(MqttBroker* broker, MqttBrokerNet* net)
     return MQTT_CODE_SUCCESS;
 }
 
+/* An accept callback returns MQTT_CODE_CONTINUE or MQTT_CODE_ERROR_TIMEOUT
+ * when no connection is pending; any other negative result means the
+ * listener itself has failed. */
+static int BrokerAccept_IsFailure(int rc)
+{
+    return (rc < 0 && rc != MQTT_CODE_CONTINUE &&
+            rc != MQTT_CODE_ERROR_TIMEOUT) ? 1 : 0;
+}
+
 int MqttBroker_Step(MqttBroker* broker)
 {
     int activity = 0;
     int rc;
+    int accept_rc = MQTT_CODE_SUCCESS;
 
     if (broker == NULL) {
         return MQTT_CODE_ERROR_BAD_ARG;
@@ -9059,6 +12007,10 @@ int MqttBroker_Step(MqttBroker* broker)
         BROKER_SOCKET_T new_sock = BROKER_SOCKET_INVALID;
         rc = broker->net.accept(broker->net.ctx, broker->listen_sock,
             &new_sock);
+        if (BrokerAccept_IsFailure(rc)) {
+            WBLOG_ERR(broker, "broker: accept failed (plain) rc=%d", rc);
+            accept_rc = rc;
+        }
         if (rc == MQTT_CODE_SUCCESS && new_sock != BROKER_SOCKET_INVALID) {
         #ifdef WOLFMQTT_POSIX_SOCKET
             /* Reject socket if >= FD_SETSIZE (would overflow fd_set) */
@@ -9090,6 +12042,10 @@ int MqttBroker_Step(MqttBroker* broker)
         BROKER_SOCKET_T new_sock = BROKER_SOCKET_INVALID;
         rc = broker->net.accept(broker->net.ctx, broker->listen_sock_tls,
             &new_sock);
+        if (BrokerAccept_IsFailure(rc)) {
+            WBLOG_ERR(broker, "broker: accept failed (TLS) rc=%d", rc);
+            accept_rc = rc;
+        }
         if (rc == MQTT_CODE_SUCCESS && new_sock != BROKER_SOCKET_INVALID) {
         #ifdef WOLFMQTT_POSIX_SOCKET
             /* Reject socket if >= FD_SETSIZE (would overflow fd_set) */
@@ -9156,6 +12112,9 @@ int MqttBroker_Step(MqttBroker* broker)
                  * nonblocking write. The carrier remains until its queue is
                  * fully sent, while the live client owns the socket. */
                 BrokerStaticOrphan_Drain(broker, bc);
+                /* Then deliveries waiting for the in-flight window, which
+                 * a PUBACK or PUBCOMP may have opened. */
+                BrokerStaticLive_Drain(broker, bc);
             }
         }
     }
@@ -9190,6 +12149,11 @@ int MqttBroker_Step(MqttBroker* broker)
         activity = 1;
     }
 
+    /* Report a failed listener only after this step has serviced the
+     * connected clients. */
+    if (accept_rc != MQTT_CODE_SUCCESS) {
+        return accept_rc;
+    }
     return activity ? MQTT_CODE_SUCCESS : MQTT_CODE_CONTINUE;
 }
 
@@ -9269,6 +12233,25 @@ int MqttBroker_Start(MqttBroker* broker)
         }
     #endif
     #endif
+    }
+#endif
+
+#ifdef ENABLE_MQTT_WEBSOCKET
+    /* The WSS server certificate and key are a pair: with only one set, the
+     * WebSocket listener would silently run in plaintext and ignore it. */
+    if (broker->use_websocket &&
+            ((broker->ws_tls_cert == NULL) != (broker->ws_tls_key == NULL))) {
+        WBLOG_ERR(broker, "broker: ws_tls_cert and ws_tls_key must be set "
+            "together");
+        return MQTT_CODE_ERROR_BAD_ARG;
+    }
+    /* A WSS client CA without the server cert and key would silently run a
+     * plaintext WebSocket listener with no client authentication. */
+    if (broker->use_websocket && broker->ws_tls_ca != NULL &&
+            broker->ws_tls_cert == NULL) {
+        WBLOG_ERR(broker, "broker: ws_tls_ca requires ws_tls_cert and "
+            "ws_tls_key");
+        return MQTT_CODE_ERROR_BAD_ARG;
     }
 #endif
 
@@ -9375,6 +12358,9 @@ int MqttBroker_Start(MqttBroker* broker)
     }
 #endif
 
+    /* New listeners start with no accept failure reported. */
+    broker->accept_log_err = 0;
+    broker->accept_log_err_tls = 0;
     broker->running = 1;
     return MQTT_CODE_SUCCESS;
 
@@ -9465,10 +12451,19 @@ WOLFMQTT_LOCAL void BrokerPersist_RestoreRollback(MqttBroker* broker)
 
 int MqttBroker_Free(MqttBroker* broker)
 {
+#if !defined(WOLFMQTT_STATIC_MEMORY) && defined(WOLFMQTT_BROKER_PERSIST)
+    BrokerClient* bc;
+#endif
+
     if (broker == NULL) {
         return MQTT_CODE_ERROR_BAD_ARG;
     }
     broker->running = 0;
+#if defined(WOLFMQTT_WOLFIP)
+    if (broker_wolfip_log == broker) {
+        broker_wolfip_log = NULL;
+    }
+#endif
 
     /* Disconnect and free all clients and subscriptions */
 #ifdef WOLFMQTT_STATIC_MEMORY
@@ -9499,6 +12494,18 @@ int MqttBroker_Free(MqttBroker* broker)
     }
 #else
     while (broker->clients) {
+#ifdef WOLFMQTT_BROKER_PERSIST
+        bc = broker->clients;
+        if (bc->session_established && bc->session_expiry_sec != 0 &&
+                BROKER_STR_VALID(bc->client_id)) {
+            /* Graceful broker shutdown closes the network connection, so
+             * finite Session Expiry starts now (MQTT 5.0 section
+             * 3.1.2.11.2), as in the static-memory branch above. */
+            (void)BrokerPersist_PutOrphanSession(broker, bc->client_id,
+                bc->protocol_level, bc->session_expiry_sec,
+                WOLFMQTT_BROKER_GET_TIME_S());
+        }
+#endif
         BrokerSubs_RemoveClient(broker, broker->clients);
         BrokerClient_Remove(broker, broker->clients);
     }
@@ -9563,6 +12570,14 @@ int MqttBroker_Free(MqttBroker* broker)
         sizeof(broker->persist_key_cache));
     broker->persist_key_loaded = 0;
 #endif
+#ifdef WOLFMQTT_V5
+    if (broker->props_ref) {
+        broker->props_ref = 0;
+        if (MqttProps_ShutDown() != MQTT_CODE_SUCCESS) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_SYSTEM);
+        }
+    }
+#endif
 
     return MQTT_CODE_SUCCESS;
 }
@@ -9581,7 +12596,7 @@ static void BrokerUsage(const char* prog)
            " [-t] [-s port] [-V ver] [-c cert] [-K key] [-A ca]"
 #endif
 #ifdef ENABLE_MQTT_WEBSOCKET
-           " [-w port]"
+           " [-w port] [-wc cert] [-wK key] [-wA ca]"
 #endif
            , prog);
     PRINTF("  -p <port>   Plain port (default: %d)", MQTT_DEFAULT_PORT);
@@ -9596,6 +12611,9 @@ static void BrokerUsage(const char* prog)
 #endif
 #ifdef ENABLE_MQTT_WEBSOCKET
     PRINTF("  -w <port>   WebSocket listen port (enables WebSocket)");
+    PRINTF("  -wc <file>  WSS server certificate file (PEM, enables WSS)");
+    PRINTF("  -wK <file>  WSS server private key file (PEM)");
+    PRINTF("  -wA <file>  CA certificate for WSS mutual TLS (PEM)");
 #endif
 #ifdef WOLFMQTT_BROKER_PERSIST
     PRINTF("  -D <dir>    Persistent storage directory (enables persistence)");
@@ -9782,6 +12800,7 @@ int wolfmqtt_broker(int argc, char** argv)
             rc = wolfmqtt_broker_set_auth_pass(&broker, argv[++i],
                 auth_pass_buf, (word32)sizeof(auth_pass_buf));
             if (rc != MQTT_CODE_SUCCESS) {
+                (void)MqttBroker_Free(&broker);
                 return rc;
             }
         }
@@ -9811,6 +12830,15 @@ int wolfmqtt_broker(int argc, char** argv)
             broker.ws_port = (word16)XATOI(argv[++i]);
             broker.use_websocket = 1;
         }
+        else if (XSTRCMP(argv[i], "-wc") == 0 && i + 1 < argc) {
+            broker.ws_tls_cert = argv[++i];
+        }
+        else if (XSTRCMP(argv[i], "-wK") == 0 && i + 1 < argc) {
+            broker.ws_tls_key = argv[++i];
+        }
+        else if (XSTRCMP(argv[i], "-wA") == 0 && i + 1 < argc) {
+            broker.ws_tls_ca = argv[++i];
+        }
 #endif
 #ifdef WOLFMQTT_BROKER_PERSIST
         else if (XSTRCMP(argv[i], "-D") == 0 && i + 1 < argc) {
@@ -9832,11 +12860,13 @@ int wolfmqtt_broker(int argc, char** argv)
 #endif
         else if (XSTRCMP(argv[i], "-h") == 0) {
             BrokerUsage(argv[0]);
+            (void)MqttBroker_Free(&broker);
             BROKER_WIPE_AUTH_PASS();
             return 0;
         }
         else {
             BrokerUsage(argv[0]);
+            (void)MqttBroker_Free(&broker);
             BROKER_WIPE_AUTH_PASS();
             return MQTT_CODE_ERROR_BAD_ARG;
         }
@@ -9859,12 +12889,14 @@ int wolfmqtt_broker(int argc, char** argv)
             PRINTF("broker: ERROR persist+encrypt build needs -E <source> "
                 "(only \"dev\" is recognized; production deployments "
                 "must install MqttBrokerPersistHooks.derive_key)");
+            (void)MqttBroker_Free(&broker);
             BROKER_WIPE_AUTH_PASS();
             return MQTT_CODE_ERROR_BAD_ARG;
         }
         if (XSTRCMP(encrypt_key_source, "dev") != 0) {
             PRINTF("broker: ERROR unknown -E source \"%s\" "
                 "(only \"dev\" is recognized)", encrypt_key_source);
+            (void)MqttBroker_Free(&broker);
             BROKER_WIPE_AUTH_PASS();
             return MQTT_CODE_ERROR_BAD_ARG;
         }
@@ -9875,6 +12907,7 @@ int wolfmqtt_broker(int argc, char** argv)
         PRINTF("broker: ERROR persist+encrypt build has no built-in key "
             "source (rebuild with --enable-broker-persist-encrypt-dev-key "
             "for testing, or install MqttBrokerPersistHooks.derive_key)");
+        (void)MqttBroker_Free(&broker);
         BROKER_WIPE_AUTH_PASS();
         return MQTT_CODE_ERROR_BAD_ARG;
         #endif
@@ -9889,6 +12922,7 @@ int wolfmqtt_broker(int argc, char** argv)
                 "subdirectories must be owned by this user, must not be "
                 "group- or other-writable (mode 0700), and no path "
                 "component may be a symlink");
+            (void)MqttBroker_Free(&broker);
             BROKER_WIPE_AUTH_PASS();
             return rc;
         }

@@ -59,12 +59,9 @@
 #endif
 
 /* WOLFMQTT_NO_UTF8_VALIDATION
- *   Define to disable RFC 3629 UTF-8 well-formedness validation on the
- *   encode side (MqttEncode_Utf8Ok). Decode-side validation in
- *   MqttDecode_String is mandatory per [MQTT-1.5.3-1] and cannot be
- *   disabled. The independent embedded-NUL check ([MQTT-1.5.3-2]) also
- *   remains active either way because it also guards downstream
- *   C-string handling. */
+ *   No longer has any effect. [MQTT-1.5.3-1] requires every MQTT UTF-8
+ *   Encoded String to be well-formed, so RFC 3629 validation is always
+ *   applied on both the encode and decode sides. */
 
 #ifdef WOLFMQTT_V5
 
@@ -204,9 +201,10 @@ typedef enum _MqttQoS {
 } MqttQoS;
 
 /* Maximum QoS supported by this build. Legal values: 0, 1, 2. Default 2.
- * Define in user_settings.h to compile a QoS-capped client/broker. Wired
- * into broker CONNACK Maximum QoS property emission today; broader code
- * gating lives on the mqtt_qos_max branch. */
+ * Define in user_settings.h to compile a QoS-capped client/broker. Sets the
+ * client's max_qos and the broker's CONNACK Maximum QoS, clamps granted
+ * subscription and Will QoS, rejects inbound PUBLISH above the cap, and
+ * compiles out the QoS 2 state when below 2. */
 #ifndef WOLFMQTT_MAX_QOS
     #define WOLFMQTT_MAX_QOS 2
 #endif
@@ -369,6 +367,12 @@ typedef struct _MqttMsgStat {
     byte   ackReasonCode;
     byte   ackProtocolLevel;
 #endif
+#ifndef WOLFMQTT_NO_SESSION_REPLAY
+    /* Session replay order of a staged PUBREL, taken while its PUBREC was
+     * read so PUBRELs replay in PUBREC order (MQTT 3.1.1 and 5.0 section
+     * 4.6) even when two threads send them in the other order. 0 = none. */
+    word32 ackSeq;
+#endif
 } MqttMsgStat;
 
 #ifdef WOLFMQTT_MULTITHREAD
@@ -499,7 +503,10 @@ typedef struct _MqttConnect {
     byte        clean_session;
     const char *client_id;
 
-    /* Protocol version: 4=v3.1.1 (default), 5=v5.0 */
+    /* Protocol version: 4=v3.1.1, 5=v5.0. 0 selects the build default
+     * (MQTT_CONNECT_PROTOCOL_LEVEL: 5 with WOLFMQTT_V5, otherwise 4). In
+     * WOLFMQTT_V5 builds MqttClient_Connect overwrites this field with
+     * client->protocol_level; set client->protocol_level instead. */
     byte protocol_level;
 
     /* Optional Last will and testament */
@@ -655,6 +662,9 @@ typedef struct _MqttUnsubscribeAck {
     byte*     reason_codes;
     word16    reason_code_count;
     byte protocol_level;
+    /* Decoded reason codes (the first MAX_MQTT_TOPICS); reason_codes points
+     * here after a decode so they do not depend on the receive buffer. */
+    byte      reason_codes_buf[MAX_MQTT_TOPICS];
 #endif
 } MqttUnsubscribeAck;
 
@@ -831,7 +841,11 @@ WOLFMQTT_API int MqttEncode_Num(byte *buf, word16 len);
 WOLFMQTT_LOCAL int MqttDecode_Int(byte* buf, word32* len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_Int(byte* buf, word32 len);
 
-WOLFMQTT_LOCAL int MqttDecode_String(byte *buf, const char **pstr,
+/* Decode an MQTT UTF-8 Encoded String at buf (2-byte length, then the
+ * bytes), rejecting ill-formed UTF-8 and U+0000 [MQTT-1.5.3-1]/[MQTT-1.5.3-2].
+ * Returns the bytes consumed or a negative MQTT_CODE_ERROR_*. Exported so the
+ * broker can validate strings the packet decoders do not keep. */
+WOLFMQTT_API int MqttDecode_String(byte *buf, const char **pstr,
     word16 *pstr_len, word32 buf_len);
 WOLFMQTT_LOCAL int MqttEncode_String(byte *buf, const char *str);
 
@@ -844,6 +858,11 @@ WOLFMQTT_API int MqttEncode_Vbi(byte *buf, word32 x);
 /* Packet Encoders/Decoders */
 WOLFMQTT_API int MqttEncode_Connect(byte *tx_buf, int tx_buf_len,
     MqttConnect *connect);
+/* Decode a CONNACK. In v5 builds set connect_ack->protocol_level first: it
+ * selects the v5 form (Properties after the return code) and which return
+ * codes are valid. A code outside the MQTT 3.1.1 section 3.2.2.3 table, or
+ * the MQTT 5.0 section 3.2.2.2 table at level 5, is rejected with
+ * MQTT_CODE_ERROR_MALFORMED_DATA. */
 WOLFMQTT_API int MqttDecode_ConnectAck(byte *rx_buf, int rx_buf_len,
     MqttConnectAck *connect_ack);
 WOLFMQTT_API int MqttEncode_Publish(byte *tx_buf, int tx_buf_len,
@@ -899,19 +918,32 @@ WOLFMQTT_API int MqttDecode_Auth(byte *rx_buf, int rx_buf_len,
     MqttAuth *auth);
 WOLFMQTT_API int MqttEncode_Auth(byte *tx_buf, int tx_buf_len,
     MqttAuth *auth);
+/* Encode or decode a v5 property list. packet selects the allow-list the
+ * properties are checked against (MQTT 5.0 section 2.2.2.2). Will Properties
+ * have their own list (section 3.1.3.2), selected with
+ * MQTT_PACKET_TYPE_RESERVED; MQTT_PACKET_TYPE_CONNECT covers only the CONNECT
+ * Properties, so Will Delay Interval and Message Expiry Interval are rejected
+ * there. */
 WOLFMQTT_API int MqttEncode_Props(MqttPacketType packet, MqttProp* props,
     byte* buf);
 WOLFMQTT_API int MqttDecode_Props(MqttPacketType packet, MqttProp** props,
     byte* buf, word32 buf_len, word32 prop_len);
-/* Must be called once from a single thread before any concurrent access
- * to MQTTv5 property functions. Not thread-safe if called concurrently. */
+/* Reference counted: each call must be paired with one MqttProps_ShutDown
+ * call. MqttClient_Init and MqttClient_DeInit already make one pair per v5
+ * client. Calls must not run concurrently with each other. */
 WOLFMQTT_API int MqttProps_Init(void);
-/* Must be called once from a single thread after all concurrent access
- * to MQTTv5 property functions has ceased. Not thread-safe if called
- * concurrently. */
+/* Releases one MqttProps_Init reference. The shared property lock is freed
+ * when the last reference is released, so call it only after property
+ * functions are no longer in use through that reference. Calls must not run
+ * concurrently with each other. */
 WOLFMQTT_API int MqttProps_ShutDown(void);
+/* Append a cleared property to the end of the list at *head and return it,
+ * or NULL if no property can be allocated. */
 WOLFMQTT_API MqttProp* MqttProps_Add(MqttProp **head);
+/* Release every property in the list starting at head. */
 WOLFMQTT_API int MqttProps_Free(MqttProp *head);
+/* Return the first property in the list starting at head whose type is
+ * type, or NULL if the list is empty or holds none. */
 WOLFMQTT_API MqttProp* MqttProps_FindType(MqttProp *head,
     MqttPropertyType type);
 #endif

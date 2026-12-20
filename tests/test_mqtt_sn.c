@@ -865,6 +865,70 @@ TEST(sn_connack_long_len_rejected)
     ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, rc);
 }
 
+/* MQTT-SN 1.2 sections 5.4.11, 5.4.13 and 5.4.16 fix the REGACK and PUBACK
+ * Length at 7 and SUBACK at 8, with the ReturnCode last. A frame of any other
+ * Length must be rejected before ReturnCode is read. Buffers are sized to the
+ * declared Length so an over-read is also visible to ASan. */
+TEST(sn_suback_wrong_len_rejected)
+{
+    /* Length 7: Length, MsgType, Flags, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[7] = { 0x07, SN_MSG_TYPE_SUBACK, 0x00, 0x00, 0x01,
+                          0x00, 0x01 };
+    /* Length 9: the standard 8 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[9] = { 0x09, SN_MSG_TYPE_SUBACK, 0x00, 0x00, 0x01,
+                         0x00, 0x01, SN_RC_ACCEPTED, 0x00 };
+    SN_SubAck ack;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_SubscribeAck(short_buf, (int)sizeof(short_buf), &ack));
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_SubscribeAck(long_buf, (int)sizeof(long_buf), &ack));
+}
+
+TEST(sn_regack_wrong_len_rejected)
+{
+    /* Length 6: Length, MsgType, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[6] = { 0x06, SN_MSG_TYPE_REGACK, 0x00, 0x01, 0x00, 0x01 };
+    /* Length 8: the standard 7 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[8] = { 0x08, SN_MSG_TYPE_REGACK, 0x00, 0x01, 0x00, 0x01,
+                         SN_RC_ACCEPTED, 0x00 };
+    SN_RegAck ack;
+
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_RegAck(short_buf, (int)sizeof(short_buf), &ack));
+    XMEMSET(&ack, 0, sizeof(ack));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_RegAck(long_buf, (int)sizeof(long_buf), &ack));
+}
+
+TEST(sn_puback_wrong_len_rejected)
+{
+    /* Length 6: Length, MsgType, TopicId(2), MsgId(2); no ReturnCode */
+    byte short_buf[6] = { 0x06, SN_MSG_TYPE_PUBACK, 0x00, 0x01, 0x00, 0x01 };
+    /* Length 8: the standard 7 bytes (ReturnCode ACCEPTED) and one extra */
+    byte long_buf[8] = { 0x08, SN_MSG_TYPE_PUBACK, 0x00, 0x01, 0x00, 0x01,
+                         SN_RC_ACCEPTED, 0x00 };
+    /* MQTT-SN 1.2 section 5.4.14: PUBREC is Length 4; Length 5 is wrong */
+    byte pubrec_buf[5] = { 0x05, SN_MSG_TYPE_PUBREC, 0x00, 0x01, 0x00 };
+    SN_PublishResp resp;
+
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(short_buf, (int)sizeof(short_buf),
+            SN_MSG_TYPE_PUBACK, &resp));
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(long_buf, (int)sizeof(long_buf),
+            SN_MSG_TYPE_PUBACK, &resp));
+    XMEMSET(&resp, 0, sizeof(resp));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA,
+        SN_Decode_PublishResp(pubrec_buf, (int)sizeof(pubrec_buf),
+            SN_MSG_TYPE_PUBREC, &resp));
+}
+
 TEST(sn_connack_total_len_exceeds_buffer_rejected)
 {
     /* Declared length 3 but only 2 bytes are actually available. Must be
@@ -933,6 +997,87 @@ TEST(sn_typedesc_unknown_type)
 #endif /* !WOLFMQTT_NO_ERROR_STRINGS */
 
 /* ============================================================================
+ * MQTT-SN ClientId length
+ *
+ * MQTT-SN 1.2 section 5.3.1: the ClientId is a 1 to 23 character string.
+ * Encoding a longer one by truncating it would let distinct identities that
+ * share a 23-byte prefix reach the gateway as the same client, so the
+ * encoders must refuse it.
+ * ============================================================================ */
+
+/* 23 characters: the longest permitted ClientId. */
+#define SN_TEST_ID_23 "abcdefghijklmnopqrstuvw"
+/* 24 characters: one past the limit, sharing the 23-byte prefix. */
+#define SN_TEST_ID_24 "abcdefghijklmnopqrstuvwx"
+
+TEST(sn_encode_connect_client_id_too_long_rejected)
+{
+    byte buf[64];
+    SN_Connect connect;
+
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.protocol_level = SN_PROTOCOL_ID;
+    connect.keep_alive_sec = 60;
+    connect.client_id = SN_TEST_ID_24;
+
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG,
+        SN_Encode_Connect(buf, (int)sizeof(buf), &connect));
+}
+
+TEST(sn_encode_connect_client_id_max_len_encoded)
+{
+    byte buf[64];
+    SN_Connect connect;
+    int rc;
+
+    XMEMSET(&connect, 0, sizeof(connect));
+    connect.protocol_level = SN_PROTOCOL_ID;
+    connect.keep_alive_sec = 60;
+    connect.client_id = SN_TEST_ID_23;
+
+    rc = SN_Encode_Connect(buf, (int)sizeof(buf), &connect);
+
+    /* MQTT-SN 1.2 section 5.4.4: Length(1) MsgType(1) Flags(1)
+     * ProtocolId(1) Duration(2) ClientId(23) = 29 bytes. */
+    ASSERT_EQ(29, rc);
+    ASSERT_EQ(29, buf[0]);
+    ASSERT_EQ(SN_MSG_TYPE_CONNECT, buf[1]);
+    ASSERT_MEM_EQ(SN_TEST_ID_23, &buf[6], 23);
+}
+
+TEST(sn_encode_pingreq_client_id_too_long_rejected)
+{
+    byte buf[64];
+    SN_PingReq ping;
+    char id[] = SN_TEST_ID_24;
+
+    XMEMSET(&ping, 0, sizeof(ping));
+    ping.clientId = id;
+
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG,
+        SN_Encode_Ping(buf, (int)sizeof(buf), &ping, SN_MSG_TYPE_PING_REQ));
+}
+
+TEST(sn_encode_pingreq_client_id_max_len_encoded)
+{
+    byte buf[64];
+    SN_PingReq ping;
+    char id[] = SN_TEST_ID_23;
+    int rc;
+
+    XMEMSET(&ping, 0, sizeof(ping));
+    ping.clientId = id;
+
+    rc = SN_Encode_Ping(buf, (int)sizeof(buf), &ping, SN_MSG_TYPE_PING_REQ);
+
+    /* MQTT-SN 1.2 section 5.4.19: Length(1) MsgType(1) ClientId(23). */
+    ASSERT_EQ(25, rc);
+    ASSERT_EQ(25, buf[0]);
+    ASSERT_EQ(SN_MSG_TYPE_PING_REQ, buf[1]);
+    ASSERT_MEM_EQ(SN_TEST_ID_23, &buf[2], 23);
+}
+
+/* ============================================================================
  * SN_Encode_Publish
  *
  * publish->total_len is a caller-supplied word32 payload length. The encoder
@@ -972,6 +1117,32 @@ TEST(sn_encode_publish_short_topic_valid)
     ASSERT_EQ(0x34, tx_buf[6]);
     ASSERT_EQ('h', tx_buf[7]);
     ASSERT_EQ('i', tx_buf[8]);
+}
+
+/* MQTT-SN 1.2 section 5.3.4: TopicIdType 0b11 is reserved. A topic_type
+ * outside NORMAL/PREDEF/SHORT must be rejected, not masked into the flags. */
+TEST(sn_encode_publish_reserved_topic_type_rejected)
+{
+    byte tx_buf[32];
+    char topic[2] = { 't', 'p' };
+    byte payload[2] = { 'h', 'i' };
+    SN_Publish publish;
+    int rc;
+
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos        = MQTT_QOS_1;
+    publish.topic_type = 3;
+    publish.topic_name = topic;
+    publish.packet_id  = 0x1234;
+    publish.buffer     = payload;
+    publish.total_len  = sizeof(payload);
+
+    rc = SN_Encode_Publish(tx_buf, (int)sizeof(tx_buf), &publish);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+
+    publish.topic_type = 4;
+    rc = SN_Encode_Publish(tx_buf, (int)sizeof(tx_buf), &publish);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
 }
 
 TEST(sn_encode_publish_ind_form_valid)
@@ -1444,6 +1615,28 @@ TEST(sn_encode_subscribe_short_topic_valid)
     ASSERT_EQ('p', tx_buf[6]);
 }
 
+/* MQTT-SN 1.2 section 5.3.4: TopicIdType 0b11 is reserved. A topic_type
+ * outside NORMAL/PREDEF/SHORT must be rejected, not masked into the flags. */
+TEST(sn_encode_subscribe_reserved_topic_type_rejected)
+{
+    byte tx_buf[32];
+    char topic[2] = { 't', 'p' };
+    SN_Subscribe subscribe;
+    int rc;
+
+    XMEMSET(&subscribe, 0, sizeof(subscribe));
+    subscribe.topic_type = 3;
+    subscribe.topicNameId = topic;
+    subscribe.packet_id = 0x1234;
+
+    rc = SN_Encode_Subscribe(tx_buf, (int)sizeof(tx_buf), &subscribe);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+
+    subscribe.topic_type = 4;
+    rc = SN_Encode_Subscribe(tx_buf, (int)sizeof(tx_buf), &subscribe);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+}
+
 /* ============================================================================
  * SN_Encode_Unsubscribe
  *
@@ -1550,6 +1743,28 @@ TEST(sn_encode_unsubscribe_short_topic_valid)
     ASSERT_EQ(0x34, tx_buf[4]);
     ASSERT_EQ('t', tx_buf[5]);
     ASSERT_EQ('p', tx_buf[6]);
+}
+
+/* MQTT-SN 1.2 section 5.3.4: TopicIdType 0b11 is reserved. A topic_type
+ * outside NORMAL/PREDEF/SHORT must be rejected, not masked into the flags. */
+TEST(sn_encode_unsubscribe_reserved_topic_type_rejected)
+{
+    byte tx_buf[32];
+    char topic[2] = { 't', 'p' };
+    SN_Unsubscribe unsubscribe;
+    int rc;
+
+    XMEMSET(&unsubscribe, 0, sizeof(unsubscribe));
+    unsubscribe.topic_type = 3;
+    unsubscribe.topicNameId = topic;
+    unsubscribe.packet_id = 0x1234;
+
+    rc = SN_Encode_Unsubscribe(tx_buf, (int)sizeof(tx_buf), &unsubscribe);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
+
+    unsubscribe.topic_type = 4;
+    rc = SN_Encode_Unsubscribe(tx_buf, (int)sizeof(tx_buf), &unsubscribe);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
 }
 
 /* ============================================================================
@@ -1750,6 +1965,115 @@ TEST(sn_encode_willmsgupd_null_msg_buffer_rejected)
  * 2330.
  * ============================================================================ */
 
+/* MQTT-SN 1.2 section 5.3.10 Table 5 defines ReturnCode values 0x00 to
+ * 0x03; 0x04 to 0xFF are reserved. Each response decoder must reject a
+ * reserved value rather than hand it to the client as a rejection. */
+/* MQTT-SN 1.2 section 6.8: a QoS -1 PUBLISH uses a predefined or short Topic
+ * Id and MsgId 0x0000. The encoder must not emit any other combination. */
+TEST(sn_encode_publish_qos_m1_invalid_combinations_rejected)
+{
+    byte tx_buf[32];
+    byte payload[1] = { 'x' };
+    char topic[2] = { 0x00, 0x01 };
+    SN_Publish pub;
+
+    XMEMSET(&pub, 0, sizeof(pub));
+    pub.qos = MQTT_QOS_3;
+    pub.topic_type = SN_TOPIC_ID_TYPE_NORMAL;
+    pub.topic_name = topic;
+    pub.buffer = payload;
+    pub.total_len = (word32)sizeof(payload);
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, SN_Encode_Publish(tx_buf,
+        (int)sizeof(tx_buf), &pub));
+
+    pub.topic_type = SN_TOPIC_ID_TYPE_PREDEF;
+    pub.packet_id = 1;
+    ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, SN_Encode_Publish(tx_buf,
+        (int)sizeof(tx_buf), &pub));
+
+    /* Control: predefined Topic Id with MsgId 0 is valid */
+    pub.packet_id = 0;
+    ASSERT_TRUE(SN_Encode_Publish(tx_buf, (int)sizeof(tx_buf), &pub) > 0);
+}
+
+/* MQTT-SN 1.2 section 5.4.12: the PUBLISH TopicId is two bytes, most
+ * significant first. SN_Publish.topic_name carries those two bytes as-is for
+ * every Topic Id type, so a decoded PUBLISH can be re-published unchanged.
+ * Fixture: Length 8, PUBLISH, Flags NORMAL QoS 0 (0x00), TopicId 0x0102,
+ * MsgId 0, Data 'x'. */
+TEST(sn_publish_normal_topic_id_is_big_endian_both_ways)
+{
+    static const byte wire[] = { 0x08, SN_MSG_TYPE_PUBLISH, 0x00, 0x01,
+                                 0x02, 0x00, 0x00, 'x' };
+    byte rx[sizeof(wire)];
+    byte tx_buf[32];
+    char topic[2] = { 0x01, 0x02 };
+    byte payload[1] = { 'x' };
+    SN_Publish pub;
+    int rc;
+
+    XMEMSET(&pub, 0, sizeof(pub));
+    pub.qos = MQTT_QOS_0;
+    pub.topic_type = SN_TOPIC_ID_TYPE_NORMAL;
+    pub.topic_name = topic;
+    pub.buffer = payload;
+    pub.total_len = (word32)sizeof(payload);
+    rc = SN_Encode_Publish(tx_buf, (int)sizeof(tx_buf), &pub);
+    ASSERT_EQ((int)sizeof(wire), rc);
+    ASSERT_MEM_EQ(wire, tx_buf, sizeof(wire));
+
+    XMEMCPY(rx, wire, sizeof(wire));
+    XMEMSET(&pub, 0, sizeof(pub));
+    rc = SN_Decode_Publish(rx, (int)sizeof(rx), &pub);
+    ASSERT_EQ((int)sizeof(wire), rc);
+    ASSERT_EQ(SN_TOPIC_ID_TYPE_NORMAL, pub.topic_type);
+    ASSERT_EQ(0x01, (byte)pub.topic_name[0]);
+    ASSERT_EQ(0x02, (byte)pub.topic_name[1]);
+}
+
+TEST(sn_decode_reserved_return_code_rejected)
+{
+    /* Length, MsgType, ReturnCode 0x04 */
+    byte connack[] = { 0x03, SN_MSG_TYPE_CONNACK, 0x04 };
+    byte willtopicresp[] = { 0x03, SN_MSG_TYPE_WILLTOPICRESP, 0x04 };
+    byte willmsgresp[] = { 0x03, SN_MSG_TYPE_WILLMSGRESP, 0x04 };
+    /* Length, MsgType, TopicId 1, MsgId 1, ReturnCode 0x04 */
+    byte regack[] = { 0x07, SN_MSG_TYPE_REGACK, 0x00, 0x01, 0x00, 0x01,
+        0x04 };
+    byte puback[] = { 0x07, SN_MSG_TYPE_PUBACK, 0x00, 0x01, 0x00, 0x01,
+        0x04 };
+    /* Length, MsgType, Flags, TopicId 1, MsgId 1, ReturnCode 0x04 */
+    byte suback[] = { 0x08, SN_MSG_TYPE_SUBACK, 0x00, 0x00, 0x01, 0x00,
+        0x01, 0x04 };
+    SN_ConnectAck ca;
+    SN_RegAck ra;
+    SN_SubAck sa;
+    SN_PublishResp pr;
+    byte ret_code = 0;
+
+    XMEMSET(&ca, 0, sizeof(ca));
+    XMEMSET(&ra, 0, sizeof(ra));
+    XMEMSET(&sa, 0, sizeof(sa));
+    XMEMSET(&pr, 0, sizeof(pr));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_ConnectAck(connack,
+        (int)sizeof(connack), &ca));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_WillTopicResponse(
+        willtopicresp, (int)sizeof(willtopicresp), &ret_code));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_WillMsgResponse(
+        willmsgresp, (int)sizeof(willmsgresp), &ret_code));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_RegAck(regack,
+        (int)sizeof(regack), &ra));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_SubscribeAck(suback,
+        (int)sizeof(suback), &sa));
+    ASSERT_EQ(MQTT_CODE_ERROR_MALFORMED_DATA, SN_Decode_PublishResp(puback,
+        (int)sizeof(puback), SN_MSG_TYPE_PUBACK, &pr));
+
+    /* Control: the highest defined code (Not supported) still decodes */
+    connack[2] = SN_RC_NOTSUPPORTED;
+    ASSERT_EQ(3, SN_Decode_ConnectAck(connack, (int)sizeof(connack), &ca));
+    ASSERT_EQ(SN_RC_NOTSUPPORTED, ca.return_code);
+}
+
 TEST(sn_encode_register_null_topic_string_rejected)
 {
     /* Regression for report 2330: a zero-initialized SN_Register is non-NULL
@@ -1884,12 +2208,16 @@ int main(int argc, char** argv)
     RUN_TEST(sn_connack_rejected_valid);
     RUN_TEST(sn_connack_short_len_rejected);
     RUN_TEST(sn_connack_long_len_rejected);
+    RUN_TEST(sn_suback_wrong_len_rejected);
+    RUN_TEST(sn_regack_wrong_len_rejected);
+    RUN_TEST(sn_puback_wrong_len_rejected);
     RUN_TEST(sn_connack_total_len_exceeds_buffer_rejected);
     RUN_TEST(sn_connack_wrong_type_rejected);
     RUN_TEST(sn_connack_null_buf_rejected);
 
     /* SN_Encode_Publish */
     RUN_TEST(sn_encode_publish_short_topic_valid);
+    RUN_TEST(sn_encode_publish_reserved_topic_type_rejected);
     RUN_TEST(sn_encode_publish_ind_form_valid);
     RUN_TEST(sn_encode_publish_oversized_total_len_rejected);
     RUN_TEST(sn_encode_publish_total_len_int_max_rejected);
@@ -1918,6 +2246,7 @@ int main(int argc, char** argv)
     RUN_TEST(sn_encode_subscribe_null_args_rejected);
     RUN_TEST(sn_encode_subscribe_normal_topic_valid);
     RUN_TEST(sn_encode_subscribe_short_topic_valid);
+    RUN_TEST(sn_encode_subscribe_reserved_topic_type_rejected);
 
     /* SN_Encode_Unsubscribe */
     RUN_TEST(sn_encode_unsubscribe_null_topic_normal_rejected);
@@ -1925,6 +2254,7 @@ int main(int argc, char** argv)
     RUN_TEST(sn_encode_unsubscribe_null_args_rejected);
     RUN_TEST(sn_encode_unsubscribe_normal_topic_valid);
     RUN_TEST(sn_encode_unsubscribe_short_topic_valid);
+    RUN_TEST(sn_encode_unsubscribe_reserved_topic_type_rejected);
 
     /* SN_Encode_WillTopic */
     RUN_TEST(sn_encode_willtopic_null_topic_string_rejected);
@@ -1941,6 +2271,9 @@ int main(int argc, char** argv)
     RUN_TEST(sn_encode_willmsg_null_msg_buffer_rejected);
     RUN_TEST(sn_encode_willmsgupd_null_msg_buffer_rejected);
 
+    RUN_TEST(sn_decode_reserved_return_code_rejected);
+    RUN_TEST(sn_publish_normal_topic_id_is_big_endian_both_ways);
+    RUN_TEST(sn_encode_publish_qos_m1_invalid_combinations_rejected);
     RUN_TEST(sn_encode_register_null_topic_string_rejected);
     RUN_TEST(sn_encode_register_null_args_rejected);
     RUN_TEST(sn_encode_register_topic_valid);
@@ -1952,6 +2285,10 @@ int main(int argc, char** argv)
     RUN_TEST(sn_typedesc_pubrec);
     RUN_TEST(sn_typedesc_unknown_type);
 #endif
+    RUN_TEST(sn_encode_connect_client_id_too_long_rejected);
+    RUN_TEST(sn_encode_connect_client_id_max_len_encoded);
+    RUN_TEST(sn_encode_pingreq_client_id_too_long_rejected);
+    RUN_TEST(sn_encode_pingreq_client_id_max_len_encoded);
 
     TEST_SUITE_END();
 
