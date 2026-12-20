@@ -3851,6 +3851,7 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
         } while (publish->buffer_pos < publish->total_len);
     }
     else if (publish->buffer_pos < publish->total_len) {
+    #ifdef WOLFMQTT_NONBLOCK
         if (publish->buffer_pos > 0) {
             client->write.len = (publish->total_len - publish->buffer_pos);
             if (client->write.len > client->tx_buf_len) {
@@ -3859,14 +3860,8 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
 
             XMEMCPY(client->tx_buf, &publish->buffer[publish->buffer_pos],
                 client->write.len);
-
-        #ifndef WOLFMQTT_NONBLOCK
-            publish->intBuf_pos += client->write.len;
-        #endif
         }
 
-        /* Send packet and payload */
-    #ifdef WOLFMQTT_NONBLOCK
             rc = MqttPacket_Write(client, client->tx_buf, client->write.len);
             if (rc < 0) {
                 return rc;
@@ -3890,35 +3885,34 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
             }
         #endif
     #else
-        do {
+        word32 payload_end = publish->buffer_len;
+        if (payload_end > publish->total_len) {
+            payload_end = publish->total_len;
+        }
+
+        while (publish->buffer_pos < payload_end) {
+            word32 remaining = payload_end - publish->buffer_pos;
+
+            client->write.len = client->tx_buf_len;
+            if (remaining < (word32)client->write.len) {
+                client->write.len = (int)remaining;
+            }
+            XMEMCPY(client->tx_buf, &publish->buffer[publish->buffer_pos],
+                client->write.len);
+
             rc = MqttPacket_Write(client, client->tx_buf, client->write.len);
             if (rc < 0) {
                 return rc;
             }
-
-            publish->intBuf_pos += publish->intBuf_len;
-            publish->intBuf_len = 0;
-
-            /* Check if we are done sending publish message */
-            if (publish->intBuf_pos >= publish->buffer_len) {
-                rc = MQTT_CODE_SUCCESS;
-                break;
+            if (rc != client->write.len) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
             }
-
-            /* Build packet payload to send */
-            client->write.len = (publish->buffer_len - publish->intBuf_pos);
-            if (client->write.len > client->tx_buf_len) {
-                client->write.len = client->tx_buf_len;
-            }
-            publish->intBuf_len = client->write.len;
-            XMEMCPY(client->tx_buf, &publish->buffer[publish->intBuf_pos],
-                client->write.len);
-        } while (publish->intBuf_pos < publish->buffer_len);
+            publish->buffer_pos += (word32)rc;
+        }
+        rc = MQTT_CODE_SUCCESS;
     #endif
 
         if (rc >= 0) {
-            /* If transferring more chunks */
-            publish->buffer_pos += publish->intBuf_pos;
             if (publish->buffer_pos < publish->total_len) {
             #ifdef WOLFMQTT_DEBUG_CLIENT
                 PRINTF("Publish Write: chunk (%d remain)",
@@ -4041,6 +4035,12 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
             /* Encode the publish packet */
             rc = MqttEncode_Publish(client->tx_buf, client->tx_buf_len,
                     publish, pubCb ? 1 : 0);
+        #ifndef WOLFMQTT_NONBLOCK
+            if (pubCb == NULL) {
+                /* The encoded payload is committed after the header write. */
+                publish->buffer_pos = 0;
+            }
+        #endif
         #ifdef WOLFMQTT_DEBUG_CLIENT
             PRINTF("MqttClient_EncodePacket: Len %d, Type %s (%d), ID %d,"
                     " QoS %d",
@@ -4196,6 +4196,12 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
                 return rc;
             }
 
+        #ifndef WOLFMQTT_NONBLOCK
+            if (pubCb == NULL) {
+                publish->buffer_pos = publish->intBuf_len;
+                publish->intBuf_len = 0;
+            }
+        #endif
             /* advance state */
             publish->stat.write = MQTT_MSG_PAYLOAD;
         }

@@ -4454,6 +4454,40 @@ static int mock_net_write_accum(void *context, const byte* buf, int buf_len,
     return buf_len; /* accept the whole chunk */
 }
 
+#ifndef WOLFMQTT_NONBLOCK
+TEST(publish_blocking_buffer_position)
+{
+    MqttPublish publish;
+    int payload_offset;
+    int i;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    pub_stream_wire_len = 0;
+    test_net.write = mock_net_write_accum;
+
+    for (i = 0; i < PUB_STREAM_VALID_LEN; i++) {
+        pub_stream_backing[i] = (byte)i;
+    }
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos = MQTT_QOS_0;
+    publish.topic_name = "t";
+    publish.buffer = pub_stream_backing;
+    publish.buffer_len = PUB_STREAM_VALID_LEN;
+    publish.total_len = PUB_STREAM_VALID_LEN;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, MqttClient_Publish(&test_client, &publish));
+    ASSERT_EQ(PUB_STREAM_VALID_LEN, publish.buffer_pos);
+
+    payload_offset = pub_stream_wire_len - PUB_STREAM_VALID_LEN;
+    ASSERT_TRUE(payload_offset > 0);
+    ASSERT_TRUE(payload_offset < pub_stream_hdr_len);
+    ASSERT_TRUE(pub_stream_hdr_len < pub_stream_wire_len);
+    ASSERT_EQ(0, XMEMCMP(pub_stream_backing,
+        pub_stream_wire + payload_offset, PUB_STREAM_VALID_LEN));
+}
+#endif
+
 /* Fills up to buffer_len bytes per call, tracking the total already sent via
  * publish->buffer_pos, so a payload larger than the fill buffer drives multiple
  * callback invocations (the outer streaming loop). */
@@ -7691,6 +7725,9 @@ void run_mqtt_client_tests(void)
     /* MqttClient_Publish tests */
     RUN_TEST(publish_null_client);
     RUN_TEST(publish_null_publish);
+#ifndef WOLFMQTT_NONBLOCK
+    RUN_TEST(publish_blocking_buffer_position);
+#endif
     RUN_TEST(publish_stream_cb_final_chunk_no_overrun);
     RUN_TEST(publish_stream_cb_multifill_full_payload);
     RUN_TEST(publish_stream_cb_overreturn_clamped_to_total);
