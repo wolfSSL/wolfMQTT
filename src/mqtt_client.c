@@ -5312,6 +5312,12 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
     {
         case MQTT_MSG_BEGIN:
         {
+        #ifndef WOLFMQTT_NONBLOCK
+            if (pubCb == NULL && publish->buffer == NULL &&
+                    publish->total_len > 0) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+            }
+        #endif
         #if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY)
             /* [MQTT-4.6.0-1] Resumed-Session messages still waiting for
              * Receive Maximum quota go out before this new one. */

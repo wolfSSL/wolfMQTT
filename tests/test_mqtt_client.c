@@ -7564,6 +7564,29 @@ static int mock_net_write_accum(void *context, const byte* buf, int buf_len,
 }
 
 #ifndef WOLFMQTT_NONBLOCK
+TEST(publish_blocking_null_payload_rejected_before_write)
+{
+    MqttPublish publish;
+    word32 buffer_len;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, test_init_client());
+    test_client_connect_sent();
+    test_net.write = mock_net_write_accum;
+
+    for (buffer_len = 0; buffer_len <= 1; buffer_len++) {
+        pub_stream_wire_len = 0;
+        XMEMSET(&publish, 0, sizeof(publish));
+        publish.qos = MQTT_QOS_0;
+        publish.topic_name = "t";
+        publish.buffer_len = buffer_len;
+        publish.total_len = 1;
+
+        ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG,
+            MqttClient_Publish(&test_client, &publish));
+        ASSERT_EQ(0, pub_stream_wire_len);
+    }
+}
+
 TEST(publish_blocking_buffer_position)
 {
     MqttPublish publish;
@@ -13224,6 +13247,7 @@ void run_mqtt_client_tests(void)
     RUN_TEST(publish_null_publish);
 #ifndef WOLFMQTT_NONBLOCK
     RUN_TEST(publish_blocking_buffer_position);
+    RUN_TEST(publish_blocking_null_payload_rejected_before_write);
 #endif
     RUN_TEST(publish_stream_cb_final_chunk_no_overrun);
     RUN_TEST(publish_stream_cb_multifill_full_payload);
