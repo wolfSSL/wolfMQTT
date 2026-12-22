@@ -125,7 +125,7 @@ Support for Zephyr is available in the [zephyr](zephyr) directory. For instructi
 
 ### SBOM
 
-`make sbom` (Autotools) and `cmake --build build --target sbom` (CMake) write a CycloneDX 1.6 file and an SPDX 2.3 file for `libwolfmqtt`. See [docs/SBOM.md](docs/SBOM.md). The command needs `python3` and `pyspdxtools` (`pip install spdx-tools`).
+`make sbom` (Autotools) and `cmake --build build --target sbom` (CMake) write a CycloneDX 1.6 file and an SPDX 2.3 file for `libwolfmqtt`. The generator is read from `WOLFSSL_DIR/tools/sbom`, with `SBOM_TOOLKIT` as the override. See [docs/SBOM.md](docs/SBOM.md). The command needs `python3` and `pyspdxtools` (`pip install spdx-tools`).
 
 ## Architecture
 

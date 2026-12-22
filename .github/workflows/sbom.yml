@@ -1,6 +1,9 @@
 name: SBOM Test
 
-# Exercises each wolfMQTT SBOM route:
+# Exercises each wolfMQTT SBOM route. The toolkit is read from
+# WOLFSSL_DIR/tools/sbom, with SBOM_TOOLKIT as the override; the CI jobs
+# check out wolfssl-compliance-tooling for the SBOM_TOOLKIT route and use
+# the wolfSSL tree for the WOLFSSL_DIR route.
 #   * Autotools  -> make sbom
 #   * CMake      -> cmake --build --target sbom, install-sbom, uninstall-sbom
 #   * TLS        -> make sbom with a wolfSSL build, dependency recorded
@@ -51,24 +54,34 @@ jobs:
           "$RUNNER_TEMP/sbom-venv/bin/pip" install --quiet spdx-tools
           echo "$RUNNER_TEMP/sbom-venv/bin" >> "$GITHUB_PATH"
 
-      - name: Vendored generator is present
-        run: test -x tools/sbom/gen-sbom && test -x tools/sbom/sbom-driver
+      - name: Check out the SBOM toolkit
+        if: matrix.kind != 'tls'
+        uses: actions/checkout@v4
+        with:
+          repository: wolfSSL/wolfssl-compliance-tooling
+          path: toolkit
 
       - name: Autotools SBOM (no TLS)
         if: matrix.kind == 'autotools'
         run: |
           ./autogen.sh
           ./configure --disable-tls --disable-examples
-          make -j"$(nproc)" sbom
-          python3 tools/sbom/validate_sbom.py \
+          if make sbom 2>no-toolkit.out; then
+            echo "ERROR: make sbom accepted a missing toolkit." >&2
+            exit 1
+          fi
+          grep -q "SBOM toolkit is not in this tree" no-toolkit.out
+          rm -f no-toolkit.out
+          make -j"$(nproc)" sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
+          python3 toolkit/share/validate_sbom.py \
             --name-prefix wolfmqtt \
             wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json
           test -f wolfmqtt-*.spdx
           rm -f wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json wolfmqtt-*.spdx
-          SOURCE_DATE_EPOCH=1700000000 make sbom
+          SOURCE_DATE_EPOCH=1700000000 make sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
           sha256sum wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json > /tmp/a.sums
           rm -f wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json wolfmqtt-*.spdx
-          SOURCE_DATE_EPOCH=1700000000 make sbom
+          SOURCE_DATE_EPOCH=1700000000 make sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
           sha256sum wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json > /tmp/b.sums
           diff /tmp/a.sums /tmp/b.sums
 
@@ -76,9 +89,10 @@ jobs:
         if: matrix.kind == 'cmake'
         run: |
           cmake -S . -B build -DWOLFMQTT_TLS=no -DWOLFMQTT_EXAMPLES=no \
-            -DWOLFMQTT_UNIT_TESTS=no
+            -DWOLFMQTT_UNIT_TESTS=no \
+            -DSBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
           cmake --build build --target sbom
-          python3 tools/sbom/validate_sbom.py \
+          python3 toolkit/share/validate_sbom.py \
             --name-prefix wolfmqtt \
             build/wolfmqtt-*.cdx.json build/wolfmqtt-*.spdx.json
           stage="$PWD/stage"
@@ -114,7 +128,7 @@ jobs:
           ./configure --disable-examples \
             --with-libwolfssl-prefix="$RUNNER_TEMP/wolfssl-inst"
           make -j"$(nproc)" sbom WOLFSSL_DIR="$RUNNER_TEMP/wolfssl"
-          python3 tools/sbom/validate_sbom.py \
+          python3 "$RUNNER_TEMP/wolfssl/tools/sbom/validate_sbom.py" \
             --name-prefix wolfmqtt \
             wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json
           python3 - <<'PY'
@@ -134,31 +148,3 @@ jobs:
           print("tls dependency ok", m["name"], m.get("version"))
           PY
 
-  compliance_tooling_drift:
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Read the pinned wolfssl-compliance-tooling revision
-        id: pin
-        run: |
-          rev="$(tr -d '[:space:]' < tools/sbom/.wolfssl-compliance-tooling-rev)"
-          if [ -z "$rev" ]; then
-            echo "ERROR: tools/sbom/.wolfssl-compliance-tooling-rev is empty." >&2
-            exit 1
-          fi
-          echo "rev=$rev" >> "$GITHUB_OUTPUT"
-
-      - name: Check out wolfssl-compliance-tooling at the pinned revision
-        uses: actions/checkout@v4
-        with:
-          repository: wolfSSL/wolfssl-compliance-tooling
-          ref: ${{ steps.pin.outputs.rev }}
-          path: .wolfssl-compliance-tooling-src
-
-      - name: Drift check
-        run: |
-          git config --global --add safe.directory "$GITHUB_WORKSPACE/.wolfssl-compliance-tooling-src"
-          python3 .wolfssl-compliance-tooling-src/tools/wolfssl-compliance-tooling-sync \
-            --check --src .wolfssl-compliance-tooling-src --dest .

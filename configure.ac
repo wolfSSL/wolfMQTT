@@ -574,7 +574,7 @@ AC_SUBST([AM_CPPFLAGS])
 AC_SUBST([AM_CFLAGS])
 AC_SUBST([AM_LDFLAGS])
 
-# Tools for the SBOM targets in tools/sbom/sbom.am. GIT sets
+# Tools for the SBOM targets in mk/sbom.mk. GIT sets
 # SOURCE_DATE_EPOCH. Each one is optional. The sbom target reports a
 # clear error when a required tool is missing.
 AC_PATH_PROG([PYTHON3], [python3])
