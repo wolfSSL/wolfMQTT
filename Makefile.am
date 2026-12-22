@@ -136,6 +136,40 @@ merge-clean:
 	@find ./ | $(GREP) \.BASE | xargs rm -f
 	@find ./ | $(GREP) \~$$ | xargs rm -f
 
+# SBOM. The toolkit is not in this tree. mk/sbom.mk reads it from
+# WOLFSSL_DIR/tools/sbom, with SBOM_TOOLKIT as the override. See
+# docs/SBOM.md. wolfMQTT is a library that links wolfSSL when TLS is
+# enabled. Feature macros live in the generated wolfmqtt/options.h.
+SBOM_PKGNAME      = wolfmqtt
+SBOM_LICENSE_FILE = $(srcdir)/LICENSE
+SBOM_OPTIONS_H    = $(abs_builddir)/wolfmqtt/options.h
+# Per-file headers grant GPL version 3 or any later version. The LICENSE
+# file is the GPL-3 text, which does not say "or later", so name the
+# expression here. A commercial build can override this.
+SBOM_LICENSE_OVERRIDE ?= GPL-3.0-or-later
+# ENABLE_MQTT_CURL builds the socket backend on libcurl. That configuration
+# defines ENABLE_MQTT_TLS and does not reference a wolfSSL symbol, so the
+# SBOM must not record a wolfSSL component. The generator has no libcurl
+# dependency slot yet.
+if HAVE_LIBCURL
+SBOM_DEP_WOLFSSL = no
+else
+if HAVE_LIBWOLFSSL
+SBOM_DEP_WOLFSSL = yes
+else
+SBOM_DEP_WOLFSSL = no
+endif
+endif
+# The configured installation may differ from the toolkit tree.
+WOLFSSL_PREFIX = @WOLFSSL_PREFIX@
+SBOM_WOLFSSL_VERSION = $(shell sed -n 's/.*LIBWOLFSSL_VERSION_STRING[[:space:]]*"\([^"]*\)".*/\1/p' '$(WOLFSSL_PREFIX)/include/wolfssl/version.h' 2>/dev/null)
+
+EXTRA_DIST += docs/SBOM.md
+EXTRA_DIST += mk/sbom.mk
+EXTRA_DIST += mk/sbom-no-toolkit.mk
+
+include mk/sbom.mk
+
 # Make sure these directories exist
 dist-hook:
 	$(MKDIR_P) $(distdir)/examples/mqttsimple
@@ -148,3 +182,8 @@ dist-hook:
 	$(MKDIR_P) $(distdir)/examples/pub-sub
 	$(MKDIR_P) $(distdir)/examples/websocket
 	$(MKDIR_P) $(distdir)/tests/fuzz
+
+# Automake cannot see the cleanup rules in the dynamically included sbom.am.
+CLEANFILES += wolfmqtt-$(PACKAGE_VERSION).cdx.json \
+    wolfmqtt-$(PACKAGE_VERSION).spdx.json wolfmqtt-$(PACKAGE_VERSION).spdx
+uninstall-hook: uninstall-sbom

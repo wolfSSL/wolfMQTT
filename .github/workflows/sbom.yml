@@ -1,0 +1,167 @@
+name: SBOM Test
+
+# Exercises each wolfMQTT SBOM route. The toolkit is read from
+# WOLFSSL_DIR/tools/sbom, with SBOM_TOOLKIT as the override; the CI jobs
+# check out wolfssl-compliance-tooling for the SBOM_TOOLKIT route and use
+# the wolfSSL tree for the WOLFSSL_DIR route.
+#   * Autotools  -> make sbom
+#   * CMake      -> cmake --build --target sbom, install-sbom, uninstall-sbom
+#   * TLS        -> make sbom with a wolfSSL build, dependency recorded
+#
+# The library hash depends on the compiler. gcc and clang do not produce
+# byte-identical documents on the --lib path. The same compiler and the same
+# SOURCE_DATE_EPOCH do.
+
+on:
+  push:
+    branches: [ 'master', 'main', 'release/**' ]
+  pull_request:
+    branches: [ '**' ]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sbom:
+    name: wolfMQTT SBOM (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: autotools
+            kind: autotools
+          - name: cmake
+            kind: cmake
+          - name: tls
+            kind: tls
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential autoconf automake libtool pkg-config cmake \
+            python3 python3-venv python3-pip
+          python3 -m venv "$RUNNER_TEMP/sbom-venv"
+          "$RUNNER_TEMP/sbom-venv/bin/pip" install --quiet spdx-tools
+          echo "$RUNNER_TEMP/sbom-venv/bin" >> "$GITHUB_PATH"
+
+      - name: Check out the SBOM toolkit
+        if: matrix.kind != 'tls'
+        uses: actions/checkout@v4
+        with:
+          repository: wolfSSL/wolfssl-compliance-tooling
+          ref: 81e78cad4e981ca2ff5e27fe4b414dbdfebefb2c
+          path: toolkit
+
+      - name: Autotools SBOM (no TLS)
+        if: matrix.kind == 'autotools'
+        run: |
+          ./autogen.sh
+          ./configure --disable-tls --disable-examples
+          if make sbom 2>no-toolkit.out; then
+            echo "ERROR: make sbom accepted a missing toolkit." >&2
+            exit 1
+          fi
+          grep -q "SBOM toolkit is not in this tree" no-toolkit.out
+          rm -f no-toolkit.out
+          make -j"$(nproc)" sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
+          python3 toolkit/share/validate_sbom.py \
+            --name-prefix wolfmqtt \
+            wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json
+          test -f wolfmqtt-*.spdx
+          rm -f wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json wolfmqtt-*.spdx
+          SOURCE_DATE_EPOCH=1700000000 make sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
+          sha256sum wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json > /tmp/a.sums
+          rm -f wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json wolfmqtt-*.spdx
+          SOURCE_DATE_EPOCH=1700000000 make sbom SBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
+          sha256sum wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json > /tmp/b.sums
+          diff /tmp/a.sums /tmp/b.sums
+
+      - name: CMake SBOM
+        if: matrix.kind == 'cmake'
+        run: |
+          cmake -S . -B build -DWOLFMQTT_TLS=no -DWOLFMQTT_EXAMPLES=no \
+            -DWOLFMQTT_UNIT_TESTS=no \
+            -DSBOM_TOOLKIT="$GITHUB_WORKSPACE/toolkit"
+          cmake --build build --target sbom
+          python3 toolkit/share/validate_sbom.py \
+            --name-prefix wolfmqtt \
+            build/wolfmqtt-*.cdx.json build/wolfmqtt-*.spdx.json
+          stage="$PWD/stage"
+          DESTDIR="$stage" cmake --build build --target install-sbom
+          docs="$(find "$stage" -type f \
+            \( -name 'wolfmqtt-*.cdx.json' -o -name 'wolfmqtt-*.spdx.json' \
+               -o -name 'wolfmqtt-*.spdx' \) | wc -l)"
+          if [ "$docs" -ne 3 ]; then
+            echo "ERROR: install-sbom did not install the three SBOM files." >&2
+            find "$stage" -type f >&2 || true
+            exit 1
+          fi
+          DESTDIR="$stage" cmake --build build --target uninstall-sbom
+          left="$(find "$stage" -type f | wc -l)"
+          if [ "$left" -ne 0 ]; then
+            echo "ERROR: uninstall-sbom left files under $stage." >&2
+            find "$stage" -type f >&2
+            exit 1
+          fi
+
+      - name: Build wolfSSL and record it as a dependency
+        if: matrix.kind == 'tls'
+        run: |
+          git init "$RUNNER_TEMP/wolfssl"
+          git -C "$RUNNER_TEMP/wolfssl" fetch --depth 1 https://github.com/wolfSSL/wolfssl.git be2f94409dd20193d674e54a68074f1a758e80fd
+          git -C "$RUNNER_TEMP/wolfssl" checkout --detach FETCH_HEAD
+          cd "$RUNNER_TEMP/wolfssl"
+          ./autogen.sh
+          ./configure --prefix="$RUNNER_TEMP/wolfssl-inst" \
+            --disable-examples --disable-crypttests --disable-asm
+          make -j"$(nproc)"
+          make install
+          # Give the toolkit a distinct version without changing the installation.
+          export WOLFSSL_DIR="$RUNNER_TEMP/toolkit-tree"
+          mkdir -p "$WOLFSSL_DIR/wolfssl"
+          ln -s "$PWD/tools" "$WOLFSSL_DIR/tools"
+          echo '#define LIBWOLFSSL_VERSION_STRING "0.0.1"' > "$WOLFSSL_DIR/wolfssl/version.h"
+          cd "$GITHUB_WORKSPACE"
+          cmake -S . -B build -DWOLFMQTT_TLS=yes -DWOLFMQTT_EXAMPLES=no \
+            -DWOLFMQTT_UNIT_TESTS=no -DWITH_WOLFSSL="$RUNNER_TEMP/wolfssl-inst" \
+            -DWOLFSSL_DIR="$WOLFSSL_DIR"
+          cmake --build build --target sbom
+          ./autogen.sh
+          ./configure --disable-examples \
+            --with-libwolfssl-prefix="$RUNNER_TEMP/wolfssl-inst"
+          make -j"$(nproc)" sbom WOLFSSL_DIR="$WOLFSSL_DIR"
+          python3 "$RUNNER_TEMP/wolfssl/tools/sbom/validate_sbom.py" \
+            --name-prefix wolfmqtt \
+            wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json
+          python3 - <<'PY'
+          import glob, json, os, re
+          from pathlib import Path
+          header = Path(os.environ["RUNNER_TEMP"]) / "wolfssl-inst/include/wolfssl/version.h"
+          expected = re.search(r'LIBWOLFSSL_VERSION_STRING\s+"([^"]+)"', header.read_text())[1]
+          assert expected != "0.0.1"
+          for directory in (Path("."), Path("build")):
+              doc, = directory.glob("wolfmqtt-*.spdx.json")
+              d = json.loads(doc.read_text())
+              dep, = [p for p in d["packages"] if p["name"] == "wolfssl"]
+              assert dep["versionInfo"] == expected, (doc, dep["versionInfo"], expected)
+              rels = [(r["spdxElementId"], r["relationshipType"], r["relatedSpdxElement"])
+                      for r in d["relationships"]]
+              assert ("SPDXRef-Package-wolfmqtt", "DEPENDS_ON",
+                      "SPDXRef-Package-wolfssl") in rels, rels
+          cdx = json.load(open(glob.glob("wolfmqtt-*.cdx.json")[0]))
+          m = cdx["metadata"]["component"]
+          ids = [lic.get("license", {}).get("id") for lic in m.get("licenses", [])]
+          assert "GPL-3.0-or-later" in ids, ids
+          assert m.get("hashes"), "library hash missing"
+          print("tls dependency ok", m["name"], m.get("version"))
+          PY
