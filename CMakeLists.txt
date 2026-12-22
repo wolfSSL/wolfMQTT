@@ -447,12 +447,14 @@ message("-----------------------------------------------")
 # disabled cannot stage the library, so it has no sbom target either.
 # The curl backend defines ENABLE_MQTT_TLS and links libcurl. It does not
 # reference a wolfSSL symbol.
+if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
+        AND NOT CMAKE_SKIP_INSTALL_RULES)
 set(SBOM_TOOLKIT "" CACHE PATH
     "wolfssl-compliance-tooling checkout for the sbom target; overrides WOLFSSL_DIR")
 set(_wolfmqtt_sbom_build "")
 if(SBOM_TOOLKIT)
     set(_wolfmqtt_sbom_build "${SBOM_TOOLKIT}/share/build")
-elseif(WOLFSSL_DIR)
+elseif(WOLFSSL_DIR AND EXISTS "${WOLFSSL_DIR}/tools/sbom/build/sbom.cmake")
     set(_wolfmqtt_sbom_build "${WOLFSSL_DIR}/tools/sbom/build")
 endif()
 if(_wolfmqtt_sbom_build AND NOT EXISTS "${_wolfmqtt_sbom_build}/sbom.cmake")
@@ -460,8 +462,6 @@ if(_wolfmqtt_sbom_build AND NOT EXISTS "${_wolfmqtt_sbom_build}/sbom.cmake")
         "sbom: ${_wolfmqtt_sbom_build}/sbom.cmake does not exist. "
         "See docs/SBOM.md.")
 endif()
-if(CMAKE_SOURCE_DIR STREQUAL CMAKE_CURRENT_SOURCE_DIR
-        AND NOT CMAKE_SKIP_INSTALL_RULES)
 if(NOT _wolfmqtt_sbom_build)
     message(STATUS
         "sbom: no target. Set WOLFSSL_DIR to a wolfSSL tree with "
@@ -496,14 +496,15 @@ endif()
 # an install prefix. pkg-config supplies WOLFSSL_VERSION for the other path.
 if(_WOLFMQTT_SBOM_DEP_WOLFSSL STREQUAL "yes")
     set(_WOLFMQTT_WOLFSSL_VERSION_H "")
-    if(WOLFSSL_DIR AND EXISTS "${WOLFSSL_DIR}/wolfssl/version.h")
-        set(_WOLFMQTT_WOLFSSL_VERSION_H "${WOLFSSL_DIR}/wolfssl/version.h")
-    elseif(WITH_WOLFSSL_TREE AND EXISTS "${WITH_WOLFSSL_TREE}/wolfssl/version.h")
-        set(_WOLFMQTT_WOLFSSL_VERSION_H "${WITH_WOLFSSL_TREE}/wolfssl/version.h")
-    elseif(WITH_WOLFSSL AND EXISTS "${WITH_WOLFSSL}/include/wolfssl/version.h")
+    if(WITH_WOLFSSL AND EXISTS "${WITH_WOLFSSL}/include/wolfssl/version.h")
         set(_WOLFMQTT_WOLFSSL_VERSION_H "${WITH_WOLFSSL}/include/wolfssl/version.h")
     elseif(WITH_WOLFSSL AND EXISTS "${WITH_WOLFSSL}/wolfssl/version.h")
         set(_WOLFMQTT_WOLFSSL_VERSION_H "${WITH_WOLFSSL}/wolfssl/version.h")
+    elseif(WITH_WOLFSSL_TREE AND EXISTS "${WITH_WOLFSSL_TREE}/wolfssl/version.h")
+        set(_WOLFMQTT_WOLFSSL_VERSION_H "${WITH_WOLFSSL_TREE}/wolfssl/version.h")
+    elseif(NOT wolfssl_VERSION AND NOT WOLFSSL_VERSION AND WOLFSSL_DIR
+            AND EXISTS "${WOLFSSL_DIR}/wolfssl/version.h")
+        set(_WOLFMQTT_WOLFSSL_VERSION_H "${WOLFSSL_DIR}/wolfssl/version.h")
     endif()
     if(_WOLFMQTT_WOLFSSL_VERSION_H)
         file(STRINGS "${_WOLFMQTT_WOLFSSL_VERSION_H}" _WOLFMQTT_WOLFSSL_VERSION_LINE

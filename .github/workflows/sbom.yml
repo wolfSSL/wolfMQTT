@@ -59,6 +59,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: wolfSSL/wolfssl-compliance-tooling
+          ref: 81e78cad4e981ca2ff5e27fe4b414dbdfebefb2c
           path: toolkit
 
       - name: Autotools SBOM (no TLS)
@@ -116,30 +117,47 @@ jobs:
       - name: Build wolfSSL and record it as a dependency
         if: matrix.kind == 'tls'
         run: |
-          git clone --depth 1 https://github.com/wolfSSL/wolfssl.git "$RUNNER_TEMP/wolfssl"
+          git init "$RUNNER_TEMP/wolfssl"
+          git -C "$RUNNER_TEMP/wolfssl" fetch --depth 1 https://github.com/wolfSSL/wolfssl.git be2f94409dd20193d674e54a68074f1a758e80fd
+          git -C "$RUNNER_TEMP/wolfssl" checkout --detach FETCH_HEAD
           cd "$RUNNER_TEMP/wolfssl"
           ./autogen.sh
           ./configure --prefix="$RUNNER_TEMP/wolfssl-inst" \
             --disable-examples --disable-crypttests --disable-asm
           make -j"$(nproc)"
           make install
+          # Give the toolkit a distinct version without changing the installation.
+          export WOLFSSL_DIR="$RUNNER_TEMP/toolkit-tree"
+          mkdir -p "$WOLFSSL_DIR/wolfssl"
+          ln -s "$PWD/tools" "$WOLFSSL_DIR/tools"
+          echo '#define LIBWOLFSSL_VERSION_STRING "0.0.1"' > "$WOLFSSL_DIR/wolfssl/version.h"
           cd "$GITHUB_WORKSPACE"
+          cmake -S . -B build -DWOLFMQTT_TLS=yes -DWOLFMQTT_EXAMPLES=no \
+            -DWOLFMQTT_UNIT_TESTS=no -DWITH_WOLFSSL="$RUNNER_TEMP/wolfssl-inst" \
+            -DWOLFSSL_DIR="$WOLFSSL_DIR"
+          cmake --build build --target sbom
           ./autogen.sh
           ./configure --disable-examples \
             --with-libwolfssl-prefix="$RUNNER_TEMP/wolfssl-inst"
-          make -j"$(nproc)" sbom WOLFSSL_DIR="$RUNNER_TEMP/wolfssl"
+          make -j"$(nproc)" sbom WOLFSSL_DIR="$WOLFSSL_DIR"
           python3 "$RUNNER_TEMP/wolfssl/tools/sbom/validate_sbom.py" \
             --name-prefix wolfmqtt \
             wolfmqtt-*.cdx.json wolfmqtt-*.spdx.json
           python3 - <<'PY'
-          import glob, json
-          d = json.load(open(glob.glob("wolfmqtt-*.spdx.json")[0]))
-          names = {p["name"] for p in d["packages"]}
-          assert "wolfssl" in names, names
-          rels = [(r["spdxElementId"], r["relationshipType"], r["relatedSpdxElement"])
-                  for r in d["relationships"]]
-          assert ("SPDXRef-Package-wolfmqtt", "DEPENDS_ON",
-                  "SPDXRef-Package-wolfssl") in rels, rels
+          import glob, json, os, re
+          from pathlib import Path
+          header = Path(os.environ["RUNNER_TEMP"]) / "wolfssl-inst/include/wolfssl/version.h"
+          expected = re.search(r'LIBWOLFSSL_VERSION_STRING\s+"([^"]+)"', header.read_text())[1]
+          assert expected != "0.0.1"
+          for directory in (Path("."), Path("build")):
+              doc, = directory.glob("wolfmqtt-*.spdx.json")
+              d = json.loads(doc.read_text())
+              dep, = [p for p in d["packages"] if p["name"] == "wolfssl"]
+              assert dep["versionInfo"] == expected, (doc, dep["versionInfo"], expected)
+              rels = [(r["spdxElementId"], r["relationshipType"], r["relatedSpdxElement"])
+                      for r in d["relationships"]]
+              assert ("SPDXRef-Package-wolfmqtt", "DEPENDS_ON",
+                      "SPDXRef-Package-wolfssl") in rels, rels
           cdx = json.load(open(glob.glob("wolfmqtt-*.cdx.json")[0]))
           m = cdx["metadata"]["component"]
           ids = [lic.get("license", {}).get("id") for lic in m.get("licenses", [])]
@@ -147,4 +165,3 @@ jobs:
           assert m.get("hashes"), "library hash missing"
           print("tls dependency ok", m["name"], m.get("version"))
           PY
-

@@ -19,7 +19,7 @@ When `WOLFSSL_DIR` has no `tools/sbom`, or when there is no wolfSSL tree, point 
 
     make sbom SBOM_TOOLKIT=/path/to/wolfssl-compliance-tooling
 
-With no `WOLFSSL_DIR`, the wolfSSL version is read from the prefix that `./configure` used (`--with-libwolfssl-prefix`, or the default prefix). Otherwise it comes from `WOLFSSL_DIR`.
+Autotools reads the linked wolfSSL version from `<prefix>/include/wolfssl/version.h` under the configured prefix, even when `WOLFSSL_DIR` points to a separate toolkit tree. If the header is unavailable, the generator handles version discovery.
 
 CMake, including the Visual Studio and Ninja generators:
 
@@ -29,7 +29,7 @@ CMake, including the Visual Studio and Ninja generators:
 
 `-DSBOM_TOOLKIT=/path/to/wolfssl-compliance-tooling` is the override. A build with neither variable has no `sbom` target.
 
-The `sbom` target is created only for a top-level build that installs the library. A parent project that adds wolfMQTT with `add_subdirectory()` keeps its own `sbom` target. `-DWOLFMQTT_CURL=yes` records no transport dependency because the generator does not yet report libcurl. The vcpkg `find_package(wolfssl CONFIG)` path records `wolfssl_VERSION`.
+The `sbom` target is created only for a top-level build that installs the library. A parent project that adds wolfMQTT with `add_subdirectory()` keeps its own `sbom` target. `-DWOLFMQTT_CURL=yes` records no transport dependency because the generator does not yet report libcurl. A missing toolkit under `WOLFSSL_DIR` skips the target. An invalid explicit `SBOM_TOOLKIT` fails configuration for eligible builds. CMake checks `WITH_WOLFSSL`, then `WITH_WOLFSSL_TREE`, then package metadata before falling back to `WOLFSSL_DIR`. The vcpkg `find_package(wolfssl CONFIG)` path records `wolfssl_VERSION`.
 
 Outputs:
 
