@@ -5131,8 +5131,8 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
         } while (publish->buffer_pos < publish->total_len);
     }
     else if (publish->buffer_pos < publish->total_len) {
-        /* buffer_pos is 0 when the header filled tx_buf; build the first
-         * payload chunk then too. */
+    #ifdef WOLFMQTT_NONBLOCK
+        /* The header can fill tx_buf without carrying any payload. */
         if (publish->buffer != NULL) {
             client->write.len = (publish->total_len - publish->buffer_pos);
             if (client->write.len > client->tx_buf_len) {
@@ -5141,14 +5141,8 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
 
             XMEMCPY(client->tx_buf, &publish->buffer[publish->buffer_pos],
                 client->write.len);
-
-        #ifndef WOLFMQTT_NONBLOCK
-            publish->intBuf_pos += client->write.len;
-        #endif
         }
 
-        /* Send packet and payload */
-    #ifdef WOLFMQTT_NONBLOCK
             rc = MqttPacket_Write(client, client->tx_buf, client->write.len);
             if (rc < 0) {
                 return rc;
@@ -5173,56 +5167,27 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
             }
         #endif
     #else
-        do {
+        while (publish->buffer_pos < publish->total_len) {
+            word32 remaining = publish->total_len - publish->buffer_pos;
+
+            client->write.len = client->tx_buf_len;
+            if (remaining < (word32)client->write.len) {
+                client->write.len = (int)remaining;
+            }
+            XMEMCPY(client->tx_buf, &publish->buffer[publish->buffer_pos],
+                client->write.len);
+
             rc = MqttPacket_Write(client, client->tx_buf, client->write.len);
             if (rc < 0) {
                 return rc;
             }
-
-            publish->intBuf_pos += publish->intBuf_len;
-            publish->intBuf_len = 0;
-
-            /* Check if we are done sending publish message. The payload
-             * ends at total_len, which the Remaining Length counts; buffer_len
-             * may be the larger buffer capacity (MQTT 3.1.1 section 2.2.3). */
-            if (publish->intBuf_pos >= publish->total_len) {
-                rc = MQTT_CODE_SUCCESS;
-                break;
+            if (rc != client->write.len) {
+                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK);
             }
-
-            /* Build packet payload to send */
-            client->write.len = (publish->total_len - publish->intBuf_pos);
-            if (client->write.len > client->tx_buf_len) {
-                client->write.len = client->tx_buf_len;
-            }
-            publish->intBuf_len = client->write.len;
-            XMEMCPY(client->tx_buf, &publish->buffer[publish->intBuf_pos],
-                client->write.len);
-        } while (publish->intBuf_pos < publish->total_len);
-    #endif
-
-        if (rc >= 0) {
-            /* If transferring more chunks */
-            publish->buffer_pos += publish->intBuf_pos;
-            if (publish->buffer_pos < publish->total_len) {
-            #ifdef WOLFMQTT_DEBUG_CLIENT
-                PRINTF("Publish Write: chunk (%d remain)",
-                    publish->total_len - publish->buffer_pos);
-            #endif
-
-                /* Build next payload to send */
-                client->write.len = (publish->total_len - publish->buffer_pos);
-                if (client->write.len > client->tx_buf_len) {
-                    client->write.len = client->tx_buf_len;
-                }
-                rc = MQTT_CODE_PUB_CONTINUE;
-            }
-        #ifdef WOLFMQTT_DEBUG_CLIENT
-            else {
-                PRINTF("Publish Write: chunked done");
-            }
-        #endif
+            publish->buffer_pos += (word32)rc;
         }
+        rc = MQTT_CODE_SUCCESS;
+    #endif
     }
     return rc;
 }
@@ -5266,8 +5231,9 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
      * must hold all total_len bytes; continuation copies would otherwise read
      * past it. buffer_len 0 means the buffer holds total_len. */
     if (pubCb == NULL && publish->stat.write == MQTT_MSG_BEGIN &&
-            publish->buffer != NULL && publish->buffer_len > 0 &&
-            publish->buffer_len < publish->total_len) {
+            publish->total_len > 0 && (publish->buffer == NULL ||
+            (publish->buffer_len > 0 &&
+             publish->buffer_len < publish->total_len))) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
 
@@ -5370,6 +5336,12 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
             /* Encode the publish packet */
             rc = MqttEncode_Publish(client->tx_buf, client->tx_buf_len,
                     publish, pubCb ? 1 : 0);
+        #ifndef WOLFMQTT_NONBLOCK
+            if (pubCb == NULL) {
+                /* The encoded payload is committed after the header write. */
+                publish->buffer_pos = 0;
+            }
+        #endif
         #ifdef WOLFMQTT_DEBUG_CLIENT
             PRINTF("MqttClient_EncodePacket: Len %d, Type %s (%d), ID %d,"
                     " QoS %d",
@@ -5539,6 +5511,12 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
                 return rc;
             }
 
+        #ifndef WOLFMQTT_NONBLOCK
+            if (pubCb == NULL) {
+                publish->buffer_pos = publish->intBuf_len;
+                publish->intBuf_len = 0;
+            }
+        #endif
             /* advance state */
             publish->stat.write = MQTT_MSG_PAYLOAD;
         }
