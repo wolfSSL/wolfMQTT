@@ -5167,13 +5167,8 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
             }
         #endif
     #else
-        word32 payload_end = publish->buffer_len;
-        if (payload_end > publish->total_len) {
-            payload_end = publish->total_len;
-        }
-
-        while (publish->buffer_pos < payload_end) {
-            word32 remaining = payload_end - publish->buffer_pos;
+        while (publish->buffer_pos < publish->total_len) {
+            word32 remaining = publish->total_len - publish->buffer_pos;
 
             client->write.len = client->tx_buf_len;
             if (remaining < (word32)client->write.len) {
@@ -5193,27 +5188,6 @@ static int MqttClient_Publish_WritePayload(MqttClient *client,
         }
         rc = MQTT_CODE_SUCCESS;
     #endif
-
-        if (rc >= 0) {
-            if (publish->buffer_pos < publish->total_len) {
-            #ifdef WOLFMQTT_DEBUG_CLIENT
-                PRINTF("Publish Write: chunk (%d remain)",
-                    publish->total_len - publish->buffer_pos);
-            #endif
-
-                /* Build next payload to send */
-                client->write.len = (publish->total_len - publish->buffer_pos);
-                if (client->write.len > client->tx_buf_len) {
-                    client->write.len = client->tx_buf_len;
-                }
-                rc = MQTT_CODE_PUB_CONTINUE;
-            }
-        #ifdef WOLFMQTT_DEBUG_CLIENT
-            else {
-                PRINTF("Publish Write: chunked done");
-            }
-        #endif
-        }
     }
     return rc;
 }
@@ -5257,8 +5231,9 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
      * must hold all total_len bytes; continuation copies would otherwise read
      * past it. buffer_len 0 means the buffer holds total_len. */
     if (pubCb == NULL && publish->stat.write == MQTT_MSG_BEGIN &&
-            publish->buffer != NULL && publish->buffer_len > 0 &&
-            publish->buffer_len < publish->total_len) {
+            publish->total_len > 0 && (publish->buffer == NULL ||
+            (publish->buffer_len > 0 &&
+             publish->buffer_len < publish->total_len))) {
         return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
     }
 
@@ -5312,12 +5287,6 @@ static int MqttPublishMsg(MqttClient *client, MqttPublish *publish,
     {
         case MQTT_MSG_BEGIN:
         {
-        #ifndef WOLFMQTT_NONBLOCK
-            if (pubCb == NULL && publish->buffer == NULL &&
-                    publish->total_len > 0) {
-                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
-            }
-        #endif
         #if defined(WOLFMQTT_V5) && !defined(WOLFMQTT_NO_SESSION_REPLAY)
             /* [MQTT-4.6.0-1] Resumed-Session messages still waiting for
              * Receive Maximum quota go out before this new one. */
