@@ -1318,6 +1318,34 @@ TEST(sn_encode_publish_null_args_rejected)
     ASSERT_EQ(MQTT_CODE_ERROR_BAD_ARG, rc);
 }
 
+TEST(sn_encode_publish_zero_len_null_buffer_valid)
+{
+    /* Zero-length PUBLISH with buffer == NULL is valid and must not pass
+     * NULL to XMEMCPY (undefined behavior under C11 7.24.1p2 / UBSan). */
+    byte tx_buf[32];
+    char topic[2] = { 't', 'p' };
+    SN_Publish publish;
+    int rc;
+
+    XMEMSET(&publish, 0, sizeof(publish));
+    publish.qos        = MQTT_QOS_0;
+    publish.topic_type = SN_TOPIC_ID_TYPE_SHORT;
+    publish.topic_name = topic;
+    publish.packet_id  = 0;
+    publish.buffer     = NULL;
+    publish.total_len  = 0;
+
+    rc = SN_Encode_Publish(tx_buf, (int)sizeof(tx_buf), &publish);
+    ASSERT_EQ(7, rc);
+    ASSERT_EQ(7, tx_buf[0]);
+    ASSERT_EQ(SN_MSG_TYPE_PUBLISH, tx_buf[1]);
+    ASSERT_EQ(SN_TOPIC_ID_TYPE_SHORT, tx_buf[2]);
+    ASSERT_EQ('t', tx_buf[3]);
+    ASSERT_EQ('p', tx_buf[4]);
+    ASSERT_EQ(0x00, tx_buf[5]);
+    ASSERT_EQ(0x00, tx_buf[6]);
+}
+
 /* ============================================================================
  * SN_Decode_Publish
  *
@@ -2226,6 +2254,7 @@ int main(int argc, char** argv)
     RUN_TEST(sn_encode_publish_buffer_too_small_rejected);
     RUN_TEST(sn_encode_publish_negative_buf_len_rejected);
     RUN_TEST(sn_encode_publish_null_args_rejected);
+    RUN_TEST(sn_encode_publish_zero_len_null_buffer_valid);
 
     /* SN_Decode_Publish */
     RUN_TEST(sn_decode_publish_reserved_topic_type_rejected);

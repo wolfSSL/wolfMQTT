@@ -1332,11 +1332,13 @@ int SN_Encode_Publish(byte *tx_buf, int tx_buf_len, SN_Publish *publish)
     tx_payload += MqttEncode_Num(tx_payload, publish->packet_id);
 
     /* Encode payload */
-    if (publish->total_len > 0 && publish->buffer == NULL) {
-        return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+    if (publish->total_len > 0) {
+        if (publish->buffer == NULL) {
+            return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_BAD_ARG);
+        }
+        XMEMCPY(tx_payload, publish->buffer, publish->total_len);
+        tx_payload += publish->total_len;
     }
-    XMEMCPY(tx_payload, publish->buffer, publish->total_len);
-    tx_payload += publish->total_len;
 
     (void)tx_payload;
 
