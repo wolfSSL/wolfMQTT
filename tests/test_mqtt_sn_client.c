@@ -3863,6 +3863,50 @@ TEST(sn_packet_read_zero_length_resume_errors)
     ASSERT_EQ(0xA5, guarded[sizeof(guarded) - 1]);
 }
 
+#ifdef WOLFMQTT_NONBLOCK
+/* On DTLS non-blocking transports, an extended header (SN_PACKET_LEN_IND)
+ * requires two 2-byte MqttSocket_Read() calls. If the second call returns
+ * MQTT_CODE_CONTINUE, SN_Packet_Read() must resume in MQTT_PK_READ_HEAD and
+ * read bytes [2..3] into rx_buf + 2 instead of re-entering MQTT_PK_BEGIN and
+ * overwriting rx_buf[0..1]. */
+TEST(sn_packet_read_dtls_nonblock_extended_header_resume)
+{
+    static byte frame[260];
+    byte rx_buf[300];
+    int rc;
+
+    XMEMSET(frame, 'A', sizeof(frame));
+    frame[0] = SN_PACKET_LEN_IND;
+    frame[1] = 0x01; /* total_len = 0x0104 = 260 */
+    frame[2] = 0x04;
+    frame[3] = SN_MSG_TYPE_PUBLISH;
+    frame[4] = SN_TOPIC_ID_TYPE_SHORT;
+    frame[5] = 't';
+    frame[6] = 'p';
+    frame[7] = 0x00;
+    frame[8] = 0x01;
+
+    ASSERT_EQ(MQTT_CODE_SUCCESS, sn_client_init(0));
+    /* First 2-byte read returns frame[0..1]; next read returns CONTINUE
+     * because frame 1 starts with continues == 1. */
+    mock_net_push(&g_mock, frame, 2);
+    mock_net_push(&g_mock, &frame[2], (int)sizeof(frame) - 2);
+    g_mock.continues_cfg = 1;
+    g_mock.continues = 0;
+
+    XMEMSET(rx_buf, 0, sizeof(rx_buf));
+
+    rc = SN_Packet_Read(&g_client, rx_buf, (int)sizeof(rx_buf), 100);
+    ASSERT_EQ(MQTT_CODE_CONTINUE, rc);
+    ASSERT_EQ(MQTT_PK_READ_HEAD, g_client.packet.stat);
+
+    rc = SN_Packet_Read(&g_client, rx_buf, (int)sizeof(rx_buf), 100);
+    ASSERT_EQ((int)sizeof(frame), rc);
+    ASSERT_EQ(MQTT_PK_BEGIN, g_client.packet.stat);
+    ASSERT_MEM_EQ(frame, rx_buf, sizeof(frame));
+}
+#endif /* WOLFMQTT_NONBLOCK */
+
 #ifndef WOLFMQTT_NONBLOCK
 /* A read callback that returns zero makes no progress. The blocking
  * MqttSocket_Read passes that zero straight back, so SN_Packet_Read must
@@ -4012,6 +4056,9 @@ int main(int argc, char** argv)
     RUN_TEST(sn_socket_peek_ignores_stale_read_pos);
     RUN_TEST(sn_nondtls_zero_length_frame_does_not_spin);
     RUN_TEST(sn_packet_read_zero_length_resume_errors);
+#ifdef WOLFMQTT_NONBLOCK
+    RUN_TEST(sn_packet_read_dtls_nonblock_extended_header_resume);
+#endif
 #ifndef WOLFMQTT_NONBLOCK
     RUN_TEST(sn_zero_read_returns_network_error);
     RUN_TEST(sn_undersized_length_failed_drain_returns_network_error);

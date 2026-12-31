@@ -1836,21 +1836,17 @@ int SN_Packet_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
             }
 
             len = rc;
+            client->packet.header_len = len;
 
-            if (rx_buf[0] == SN_PACKET_LEN_IND){
-                /* Read length stored in first three bytes, type in fourth */
-                if (MqttClient_Flags(client,0,0) & MQTT_CLIENT_FLAG_IS_DTLS) {
-                    rc = MqttSocket_Read(client, rx_buf+len, 2, timeout_ms);
-                    if (rc < 0) {
-                        return MqttPacket_HandleNetError(client, rc);
-                    }
-                    else if (rc != 2) {
-                        return MqttPacket_HandleNetError(client,
-                                 MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK));
-                    }
-                    len += rc;
-                }
-                else {
+            if (MqttClient_Flags(client,0,0) & MQTT_CLIENT_FLAG_IS_DTLS) {
+                /* DTLS consumes the first 2 header bytes on read, so move to
+                 * MQTT_PK_READ_HEAD before reading any remaining extended
+                 * header bytes to avoid re-reading offset 0 on CONTINUE. */
+                client->packet.stat = MQTT_PK_READ_HEAD;
+            }
+            else {
+                if (rx_buf[0] == SN_PACKET_LEN_IND) {
+                    /* Read length in first three bytes, type in fourth */
                     rc = MqttSocket_Peek(client, rx_buf, 4, timeout_ms);
                     if (rc < 0) {
                         return MqttPacket_HandleNetError(client, rc);
@@ -1860,27 +1856,25 @@ int SN_Packet_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
                                  MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK));
                     }
                     len = rc;
+
+                    rc = MqttDecode_Num(&rx_buf[1], &total_len,
+                        (word32)(rx_buf_len - 1));
+                    if (rc < 0) {
+                        return MqttPacket_HandleNetError(client, rc);
+                    }
+                    client->packet.header_len = len;
+                }
+                else {
+                    /* Length is stored in first byte, type in second */
+                    total_len = rx_buf[0];
+                    client->packet.header_len = len;
                 }
 
-                rc = MqttDecode_Num(&rx_buf[1], &total_len, (word32)(rx_buf_len - 1));
-                if (rc < 0) {
-                    return MqttPacket_HandleNetError(client, rc);
-                }
-                client->packet.header_len = len;
-            }
-            else {
-                /* Length is stored in first byte, type in second */
-                total_len = rx_buf[0];
-                client->packet.header_len = len;
-            }
-
-            /* The Length field counts itself, so a frame that claims fewer
-             * bytes than the header just parsed is malformed. The non-DTLS
-             * path only peeked the header, so such a frame would consume
-             * nothing and the caller would wait on it again forever. */
-            if (total_len < client->packet.header_len) {
-                if ((MqttClient_Flags(client,0,0) &
-                        MQTT_CLIENT_FLAG_IS_DTLS) == 0) {
+                /* The Length field counts itself, so a frame that claims fewer
+                 * bytes than the header just parsed is malformed. The non-DTLS
+                 * path only peeked the header, so such a frame would consume
+                 * nothing and the caller would wait on it again forever. */
+                if (total_len < client->packet.header_len) {
                     /* Consume the peeked datagram so it cannot be re-read */
                     rc = MqttSocket_Read(client, rx_buf, len, timeout_ms);
                     if (rc < 0) {
@@ -1893,8 +1887,8 @@ int SN_Packet_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
                         return MqttPacket_HandleNetError(client,
                                  MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK));
                     }
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
                 }
-                return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
             }
         }
         FALL_THROUGH;
@@ -1904,6 +1898,51 @@ int SN_Packet_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
             client->packet.stat = MQTT_PK_READ_HEAD;
 
             if (MqttClient_Flags(client,0,0) & MQTT_CLIENT_FLAG_IS_DTLS) {
+                /* Make sure header_len does not overflow rx_buf. header_len is
+                 * carried in client state across calls, so a resume that
+                 * enters here can hold a length the caller's buffer cannot
+                 * cover; the entry check above does not bound it. */
+                if (client->packet.header_len < 0 ||
+                    rx_buf_len < client->packet.header_len) {
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
+                }
+                len = client->packet.header_len;
+                if (rx_buf[0] == SN_PACKET_LEN_IND) {
+                    /* Read remaining 2 bytes of extended header (length LSB
+                     * and type) when only the initial 2 bytes were read. */
+                    if (len < MQTT_PACKET_HEADER_MIN_SIZE +
+                              MQTT_DATA_LEN_SIZE) {
+                        int rem_hdr = (MQTT_PACKET_HEADER_MIN_SIZE +
+                                       MQTT_DATA_LEN_SIZE) - len;
+                        rc = MqttSocket_Read(client, rx_buf + len, rem_hdr,
+                            timeout_ms);
+                        if (rc < 0) {
+                            return MqttPacket_HandleNetError(client, rc);
+                        }
+                        else if (rc != rem_hdr) {
+                            return MqttPacket_HandleNetError(client,
+                                     MQTT_TRACE_ERROR(MQTT_CODE_ERROR_NETWORK));
+                        }
+                        len += rc;
+                        client->packet.header_len = len;
+                    }
+
+                    rc = MqttDecode_Num(&rx_buf[1], &total_len,
+                        (word32)(rx_buf_len - 1));
+                    if (rc < 0) {
+                        return MqttPacket_HandleNetError(client, rc);
+                    }
+                }
+                else {
+                    /* Length is stored in first byte, type in second */
+                    total_len = rx_buf[0];
+                }
+
+                if (total_len < client->packet.header_len) {
+                    client->packet.stat = MQTT_PK_BEGIN;
+                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_MALFORMED_DATA);
+                }
+
                 /* DTLS reads (not peeks) the header, so those bytes are
                  * already consumed and only the remainder is read at offset
                  * header_len. */
@@ -1914,13 +1953,6 @@ int SN_Packet_Read(MqttClient *client, byte* rx_buf, int rx_buf_len,
                     client->packet.remain_len = 0;
                 }
 
-                /* Make sure it does not overflow rx_buf. header_len is
-                 * carried in client state across calls, so a resume that
-                 * enters here can hold a length the caller's buffer cannot
-                 * cover; the entry check above does not bound it. */
-                if (rx_buf_len < client->packet.header_len) {
-                    return MQTT_TRACE_ERROR(MQTT_CODE_ERROR_OUT_OF_BUFFER);
-                }
                 if (client->packet.remain_len >
                     (rx_buf_len - client->packet.header_len)) {
                     client->packet.remain_len = rx_buf_len -
